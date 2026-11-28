@@ -158,6 +158,21 @@ export interface EditedOnlineNote {
   root_local_paths?: Record<string, string>;
 }
 
+/** The answer of PUT /api/mcp/notes/:id/title (TCK-1987). */
+export interface NoteTitleChange {
+  id: number;
+  old_title: string | null;
+  title: string;
+  h1_changed: boolean;
+  frontmatter_changed: boolean;
+  unchanged: boolean;
+}
+
+/** What updateNoteMetadata reports: the server's error, or whether a suggested title was skipped. */
+export type MetadataUpdateResult =
+  | { ok: true; titleSkipped: 'frontmatter' | null }
+  | { ok: false; error: string };
+
 export interface SearchResult {
   id: number;
   title: string;
@@ -1066,6 +1081,11 @@ export class NoesisClient {
     }
   }
 
+  /**
+   * Apply metadata suggestions. The server's own message and error_code come back on a failure
+   * (TCK-1987: they used to be swallowed into "Note may not exist"), and titleSkipped says that a
+   * suggested title was not applied because the note's title comes from its frontmatter.
+   */
   async updateNoteMetadata(
     id: number,
     metadata: {
@@ -1074,13 +1094,21 @@ export class NoesisClient {
       keywords?: string[];
       aliases?: string[];
     }
-  ): Promise<boolean> {
+  ): Promise<MetadataUpdateResult> {
     try {
-      await this.request('PUT', `/api/mcp/notes/${id}/metadata`, metadata);
-      return true;
-    } catch {
-      return false;
+      const result = await this.requestWithCode<{ success?: boolean; title_skipped?: string }>('PUT', `/api/mcp/notes/${id}/metadata`, metadata);
+      return { ok: true, titleSkipped: result.title_skipped === 'frontmatter' ? 'frontmatter' : null };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
+  }
+
+  /**
+   * Rename a note: the server writes the title column, the frontmatter title and the first H1
+   * (PUT /api/mcp/notes/:id/title, TCK-1987). Throws with the server's message and error_code.
+   */
+  async setNoteTitle(id: number, title: string): Promise<{ note: NoteTitleChange }> {
+    return this.requestWithCode<{ note: NoteTitleChange }>('PUT', `/api/mcp/notes/${id}/title`, { title });
   }
 
   /**

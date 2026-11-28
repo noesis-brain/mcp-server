@@ -255,6 +255,7 @@ The server exposes 19 MCP tools, grouped by domain:
 
 - `sync_notes` — bidirectional sync between local disk and Noesis cloud, with conflict resolution
 - `enhance_note_metadata` — regenerate AI title / description / keywords for a note
+- `set_note_title` — rename a note: the title, the frontmatter `title:` and the first H1, so the next `sync_notes` keeps it
 - `move_note` — move a note's file path
 - `trash_note` — soft-delete (recoverable)
 - `set_note_catalogs` — assign catalog tags

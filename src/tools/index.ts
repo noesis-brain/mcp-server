@@ -23,6 +23,7 @@ import { registerLiveChatTools } from './liveChat.js';
 import { registerBacklogTools } from './backlog.js';
 import { registerCoordTools } from './coord.js';
 import { registerExamTools } from './exam.js';
+import { registerNoteTitleTools, metadataUpdateReply } from './noteTitle.js';
 import { suggestOtherOsPath } from '../utils/suggestPath.js';
 import { diff3Merge, diffPatch } from 'node-diff3';
 
@@ -260,6 +261,7 @@ export function registerTools(server: McpServer, services: ToolServices): void {
   registerSmartLinkTools(server, client);
   registerLiveChatTools(server, client);
   registerExamTools(server, client);
+  registerNoteTitleTools(server, client);
 
   // Register search_notes tool
   server.tool(
@@ -2022,7 +2024,7 @@ export function registerTools(server: McpServer, services: ToolServices): void {
   // Register enhance_note_metadata tool
   server.tool(
     'enhance_note_metadata',
-    'Get a note\'s content and current metadata for AI analysis. Use this to review and improve document metadata (title, description, keywords, aliases) for better searchability. Returns the note content so YOU (Claude) can analyze it and suggest improvements.',
+    'Get a note\'s content and current metadata for AI analysis. Use this to review and improve document metadata (title, description, keywords, aliases) for better searchability. Returns the note content so YOU (Claude) can analyze it and suggest improvements. A suggested title is not applied when the note\'s title comes from its frontmatter: to rename a note, use set_note_title.',
     {
       note_id: z.number().describe('The ID of the note to enhance'),
       apply_suggestions: z.object({
@@ -2035,33 +2037,11 @@ export function registerTools(server: McpServer, services: ToolServices): void {
     async (args) => {
       const { note_id, apply_suggestions } = args;
 
-      // If suggestions provided, apply them
+      // If suggestions provided, apply them. The answer gives the server's own error, and says
+      // when a suggested title was skipped because the note's title comes from its frontmatter.
       if (apply_suggestions) {
         const updated = await client.updateNoteMetadata(note_id, apply_suggestions);
-
-        if (!updated) {
-          return {
-            content: [{
-              type: 'text',
-              text: `Failed to update note ${note_id}. Note may not exist.`
-            }],
-            isError: true
-          };
-        }
-
-        // Build update summary
-        const updates: string[] = [];
-        if (apply_suggestions.title) updates.push(`title: "${apply_suggestions.title}"`);
-        if (apply_suggestions.description) updates.push(`description: "${apply_suggestions.description.substring(0, 50)}..."`);
-        if (apply_suggestions.keywords?.length) updates.push(`keywords: [${apply_suggestions.keywords.join(', ')}]`);
-        if (apply_suggestions.aliases?.length) updates.push(`aliases: [${apply_suggestions.aliases.join(', ')}]`);
-
-        return {
-          content: [{
-            type: 'text',
-            text: `✅ **Metadata updated for note ${note_id}**\n\nUpdates applied:\n${updates.map(u => `- ${u}`).join('\n')}\n\n_The FTS vector will be automatically regenerated on next search._`
-          }]
-        };
+        return metadataUpdateReply(note_id, apply_suggestions, updated);
       }
 
       // Otherwise, get note for analysis
