@@ -13,7 +13,7 @@ import { parseNoteReference, resolvePathReference, rootLocalBase } from '../reso
 import { formatRootsList } from '../resolve/rootsFormat.js';
 import type { SyncResult, SyncStatus, BidirectionalSyncResult } from '../types/index.js';
 import { initEmbeddingService, generateEmbedding, generateEmbeddingsBatch } from '../services/embedding.js';
-import { SyncStateManager, determineSyncDirection } from './SyncStateManager.js';
+import { SyncStateManager, determineSyncDirection, type BaselineMeta } from './SyncStateManager.js';
 import { currentSessionRef, upsertSessionFrontmatter, type ClaudeSessionRef } from './claudeSessions.js';
 import { buildIndex, matchSessions } from './sessionIndex.js';
 import { registerNaviTools } from './navis.js';
@@ -2566,9 +2566,14 @@ export function registerTools(server: McpServer, services: ToolServices): void {
         const oldRoot = roots.find(r => {
           return expandedOld.startsWith(normalizePath(expandHome(r.path)));
         });
+        let keptMeta: BaselineMeta | undefined;
+        let keptContent: string | undefined;
         if (oldRoot && oldRelativePath) {
           const oldMgr = new SyncStateManager(oldRoot.path);
           oldMgr.load();
+          // The base text moves with the note, so the next sync still merges against it (TCK-1996).
+          keptMeta = oldMgr.getBaselineMeta(oldRelativePath);
+          keptContent = oldMgr.getBaselineContent(oldRelativePath);
           oldMgr.removeBaseline(oldRelativePath);
           oldMgr.save();
         }
@@ -2581,9 +2586,13 @@ export function registerTools(server: McpServer, services: ToolServices): void {
           // Compute hash from file content if available (expandHome for the vault tilde path — H5)
           const filePath = normalizePath(expandHome(new_path));
           if (fs.existsSync(filePath)) {
-            const content = fs.readFileSync(filePath, 'utf-8');
-            const hash = NoesisClient.computeHash(content);
-            newMgr.setBaseline(moveResult.relative_path, hash);
+            if (keptMeta) {
+              newMgr.setBaseline(moveResult.relative_path, keptMeta, keptContent);
+            } else {
+              const content = fs.readFileSync(filePath, 'utf-8');
+              const hash = NoesisClient.computeHash(content);
+              newMgr.setBaseline(moveResult.relative_path, hash);
+            }
           }
           newMgr.save();
         }
@@ -3626,13 +3635,17 @@ export async function syncSpecificFiles(
           fs.writeFileSync(normalizedPath, cloudNote.content, 'utf-8');
           const stats = fs.statSync(normalizedPath);
           await client.updateFileMetadata({ rootId: matchingRoot.id, relativePath }, stats.size, cloudNote.hash);
-          // Set baseline
+          // Set baseline, with the base text a later conflict merges against (TCK-1996).
           if (!syncStateCache.has(matchingRoot.path)) {
             const mgr = new SyncStateManager(matchingRoot.path);
             mgr.load();
             syncStateCache.set(matchingRoot.path, mgr);
           }
-          syncStateCache.get(matchingRoot.path)!.setBaseline(relativePath, cloudNote.hash);
+          syncStateCache.get(matchingRoot.path)!.setBaseline(
+            relativePath,
+            { hash: cloudNote.hash, lastSyncedAt: cloudNote.modified_at },
+            cloudNote.content
+          );
           result.details.push({ file: relativePath, action: 'pulled_create' });
           result.pulled.created++;
           affectedRoots.add(matchingRoot.id);
