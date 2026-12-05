@@ -25,7 +25,7 @@ import { registerCoordTools } from './coord.js';
 import { registerExamTools } from './exam.js';
 import { registerNoteTitleTools, metadataUpdateReply } from './noteTitle.js';
 import { suggestOtherOsPath } from '../utils/suggestPath.js';
-import { diffPatch } from 'node-diff3';
+import { diff3Merge, diffPatch } from 'node-diff3';
 import { mergeLinesFine } from './textMerge.js';
 
 // ============================================
@@ -427,7 +427,7 @@ export function registerTools(server: McpServer, services: ToolServices): void {
         metadata += `\n**Edited Online At:** ${editedOnlineAt}`;
       }
       if (conflictMarker) {
-        warningPrefix += `⚠ This note has an unresolved sync conflict — run \`/noesis-sync\` or hand-edit the local file and re-run \`mcp__noesis__sync_notes\`.\n\n`;
+        warningPrefix += `⚠ This note has an unresolved sync conflict — run \`/noesis-sync\`, or edit the conflicting hunks in the local file and run \`mcp__noesis__sync_notes\` with \`files\` and \`resolved: true\`.\n\n`;
         metadata += `\n**Conflict Marker:** present`;
       }
 
@@ -1330,7 +1330,7 @@ export function registerTools(server: McpServer, services: ToolServices): void {
       regenerateMetadata: z.boolean().optional().describe('Regenerate all metadata using AI, overwriting existing values. Use when you want AI to improve/replace current title, description, and keywords (default: false)'),
       moveNewToNoesis: z.boolean().optional().describe('Move new local-only files to .noesis folder before syncing. Keeps ad-hoc notes separate from project files (default: false)'),
       stampSession: z.enum(['auto', 'always', 'never']).optional().describe("Record the calling Claude Code session (id + folder + last-active) in the note's `claude_sessions:` frontmatter, so the note can be traced back to the conversation that wrote it and resumed with `claude --resume`. 'auto' (default) stamps only on a real push; 'never' disables it; 'always' stamps even an otherwise-unchanged file, which turns that sync into a push."),
-      resolved: z.boolean().optional().describe('After sync_notes reported a conflict for a file: write the merged text into the local file, then call sync_notes again with files and resolved: true. It merges your file against the cloud text the conflict was reported on (not the old base), so a newer cloud change is merged in, never overwritten; then it pushes and clears the conflict. If the file equals the cloud, it only clears the conflict. Needs files; a file with no recorded conflict is refused and nothing changes.'),
+      resolved: z.boolean().optional().describe('After sync_notes reported a conflict for a file: the local file then holds every change that merged, with your LOCAL text in each conflicting hunk; edit those hunks, then call sync_notes again with files and resolved: true. It merges your file against the cloud text the conflict was reported on (not the old base), so a newer cloud change is merged in, never overwritten; then it pushes and clears the conflict. If the file equals the cloud, it only clears the conflict. Needs files; a file with no recorded conflict is refused and nothing changes.'),
       sessionId: z.string().optional().describe('Override the session id to record. Defaults to CLAUDE_CODE_SESSION_ID, which Claude Code injects into every MCP server it spawns. Use this only when that value is known to be wrong — e.g. after /clear, which rotates the id without respawning the MCP server.')
     },
     async (args) => {
@@ -1677,6 +1677,8 @@ export function registerTools(server: McpServer, services: ToolServices): void {
                 // "hash-ahead-of-content" divergence (cloud hash matches local but cloud content
                 // is stale); when detected we fall through to the push/three-way branch below.
                 if (!dryRun && localFile.hash) {
+                  // A recorded conflict whose file now equals the cloud is over (TCK-1996).
+                  if (stateMgr.getConflictCloud(relativePath)) await client.clearConflict(cloudNote.id);
                   stateMgr.setBaseline(
                     relativePath,
                     { hash: localFile.hash, lastSyncedAt: cloudNote.modified_at },
@@ -1936,7 +1938,7 @@ export function registerTools(server: McpServer, services: ToolServices): void {
         if (result.conflicts.length > 5) {
           message += `... and ${result.conflicts.length - 5} more conflicts\n`;
         }
-        message += '\n_Resolve: write the merged text into the local file, then run `mcp__noesis__sync_notes` with `files` and `resolved: true`. Or run `/noesis-sync`._\n';
+        message += '\n_Resolve: the local file holds every change that merged; edit its conflicting hunks (with no saved base text, write the whole merged note), then run `mcp__noesis__sync_notes` with `files` and `resolved: true`. Or run `/noesis-sync`._\n';
       }
 
       if (result.errors.length > 0) {
@@ -3762,6 +3764,9 @@ export async function syncSpecificFiles(
         // and skipping, so a diverged note can always be repaired. (force is intentionally NOT
         // part of this gate: a forced re-sync of genuinely-identical content should keep the
         // original same-hash/metadata behavior, not re-upload the whole body.) Metadata diff:
+        // A recorded conflict whose file now equals the cloud is over (TCK-1996). It is cleared first,
+        // so a failed clear reports only the error and keeps the record and the old baseline.
+        if (!dryRun && stateMgr.getConflictCloud(relativePath)) await client.clearConflict(cloudNote.id);
         const cloudKeywords = parseCloudKeywords(cloudNote.keywords);
 
         const metadataDiffers =
@@ -4067,7 +4072,7 @@ export async function syncSpecificFiles(
       const structured = (conflict as any).structuredText as string | undefined;
       if (structured) message += structured;
     }
-    message += '\n_Resolve: write the merged text into the local file, then run `mcp__noesis__sync_notes` with `files` and `resolved: true`. Or run `/noesis-sync`._\n';
+    message += '\n_Resolve: the local file holds every change that merged; edit its conflicting hunks (with no saved base text, write the whole merged note), then run `mcp__noesis__sync_notes` with `files` and `resolved: true`. Or run `/noesis-sync`._\n';
   }
 
   return {
@@ -4409,6 +4414,25 @@ function tierBDiff3(local: string, base: string, cloud: string): TierBResult | T
 }
 
 /**
+ * The merge draft of a conflicted file (TCK-1996): every region that merged (by node-diff3, by
+ * lines or by sentences), and the LOCAL lines of each region that still clashes. Tier C writes it
+ * into the local file, so the resolver edits only the hunks; `resolved: true` merges against the
+ * whole cloud text, and a cloud change missing from the file would be pushed as a deletion.
+ */
+function conflictDraft(local: string, base: string, cloud: string): string {
+  const out: string[] = [];
+  for (const r of diff3Merge<string>(local.split(/\r?\n/), base.split(/\r?\n/), cloud.split(/\r?\n/))) {
+    if (r.ok) {
+      out.push(...r.ok);
+    } else if (r.conflict) {
+      const fine = mergeLinesFine(r.conflict.a, r.conflict.o, r.conflict.b);
+      out.push(...(fine.ok ? fine.lines : r.conflict.a));
+    }
+  }
+  return out.join('\n');
+}
+
+/**
  * Format the structured BASE/LOCAL/CLOUD report for a conflicted file (tier C).
  * Goes into the sync_notes tool's text response so Claude (or the user) can act.
  */
@@ -4424,7 +4448,7 @@ function formatConflictText(relativePath: string, regions: TierCRegion[]): strin
     s += r.bLines.join('\n') + '\n';
     s += '>>>\n';
   });
-  s += `\nTo resolve: write the merged text into the local file, then run sync_notes(files: [<this file>], resolved: true). It merges your text against the CLOUD text above, pushes it and clears the conflict.\n`;
+  s += `\nThe local file now holds every change that merged from both sides; in each hunk above it keeps your LOCAL text. To resolve: edit those hunks in the local file (keep LOCAL, take CLOUD, or merge them), then run sync_notes(files: [<this file>], resolved: true). It merges the file against the whole cloud text, pushes it and clears the conflict.\n`;
   return s;
 }
 
@@ -4522,6 +4546,10 @@ async function runConflictCascade(opts: {
       if (!dryRun) {
         // The cloud text this conflict is reported on: `resolved: true` merges against it (TCK-1996).
         stateMgr.setConflictCloud(relativePath, cloudNote.hash, cloudNote.content);
+        // The merge draft goes into the local file, so the resolver edits only the hunks. A file that
+        // gains nothing keeps its own bytes (and its line breaks).
+        const draft = conflictDraft(localContent, baselineContent, cloudNote.content);
+        if (draft !== localContent.replace(/\r\n/g, '\n')) fs.writeFileSync(localPath, draft, 'utf-8');
         try {
           await client.markConflict(cloudNote.id, {
             relativePath,
