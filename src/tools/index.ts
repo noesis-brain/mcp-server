@@ -1330,10 +1330,15 @@ export function registerTools(server: McpServer, services: ToolServices): void {
       regenerateMetadata: z.boolean().optional().describe('Regenerate all metadata using AI, overwriting existing values. Use when you want AI to improve/replace current title, description, and keywords (default: false)'),
       moveNewToNoesis: z.boolean().optional().describe('Move new local-only files to .noesis folder before syncing. Keeps ad-hoc notes separate from project files (default: false)'),
       stampSession: z.enum(['auto', 'always', 'never']).optional().describe("Record the calling Claude Code session (id + folder + last-active) in the note's `claude_sessions:` frontmatter, so the note can be traced back to the conversation that wrote it and resumed with `claude --resume`. 'auto' (default) stamps only on a real push; 'never' disables it; 'always' stamps even an otherwise-unchanged file, which turns that sync into a push."),
+      resolved: z.boolean().optional().describe('After sync_notes reported a conflict for a file: write the merged text into the local file, then call sync_notes again with files and resolved: true. It merges your file against the cloud text the conflict was reported on (not the old base), so a newer cloud change is merged in, never overwritten; then it pushes and clears the conflict. If the file equals the cloud, it only clears the conflict. Needs files; a file with no recorded conflict is refused and nothing changes.'),
       sessionId: z.string().optional().describe('Override the session id to record. Defaults to CLAUDE_CODE_SESSION_ID, which Claude Code injects into every MCP server it spawns. Use this only when that value is known to be wrong — e.g. after /clear, which rotates the id without respawning the MCP server.')
     },
     async (args) => {
-      const { root, files, dryRun = false, force = false, regenerateMetadata = false, moveNewToNoesis = false, stampSession = 'auto', sessionId } = args;
+      const { root, files, dryRun = false, force = false, regenerateMetadata = false, moveNewToNoesis = false, stampSession = 'auto', sessionId, resolved = false } = args;
+
+      if (resolved && (!files || files.length === 0)) {
+        return { content: [{ type: 'text', text: 'resolved: true works with files only: name the resolved file(s), e.g. sync_notes({ files: ["/abs/path/note.md"], resolved: true }).' }], isError: true };
+      }
 
       // Resolved once per sync run, not per file: two bounded transcript reads (~300 KB total).
       const resolvedSession = stampSession === 'never' ? null : currentSessionRef(sessionId);
@@ -1412,7 +1417,7 @@ export function registerTools(server: McpServer, services: ToolServices): void {
 
       // Handle specific files sync mode (push-only for specific files)
       if (files && files.length > 0) {
-        return await syncSpecificFiles(files, dryRun, client, force, regenerateMetadata, stampSession, sessionId);
+        return await syncSpecificFiles(files, dryRun, client, force, regenerateMetadata, stampSession, sessionId, resolved);
       }
 
       // Filter to specific root if requested
@@ -1905,7 +1910,8 @@ export function registerTools(server: McpServer, services: ToolServices): void {
                       detail.action === 'pulled_create' ? '⬇️✨' :
                       detail.action === 'pulled_update' ? '⬇️🔄' :
                       detail.action === 'conflict' ? '⚠️' :
-                      detail.action === 'error' ? '❌' : '⏭️';
+                      detail.action === 'error' ? '❌' :
+                      detail.action === 'resolved' ? '✅' : '⏭️';
           message += `${icon} ${detail.file}`;
           if (detail.reason) message += ` (${detail.reason})`;
           message += '\n';
@@ -1930,7 +1936,7 @@ export function registerTools(server: McpServer, services: ToolServices): void {
         if (result.conflicts.length > 5) {
           message += `... and ${result.conflicts.length - 5} more conflicts\n`;
         }
-        message += '\n_Resolve via Path 1 (edit the local file and re-run `mcp__noesis__sync_notes`) or Path 2 (run `/noesis-sync`)._\n';
+        message += '\n_Resolve: write the merged text into the local file, then run `mcp__noesis__sync_notes` with `files` and `resolved: true`. Or run `/noesis-sync`._\n';
       }
 
       if (result.errors.length > 0) {
@@ -3502,7 +3508,8 @@ export async function syncSpecificFiles(
   force: boolean = false,
   regenerateMetadata: boolean = false,
   stampSession: 'auto' | 'always' | 'never' = 'auto',
-  sessionId?: string
+  sessionId?: string,
+  resolvedFiles: boolean = false
 ): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
   // Resolved once per sync run: ~300 KB of bounded transcript reads, not once per file.
   const resolved = stampSession === 'never' ? null : currentSessionRef(sessionId);
@@ -3618,6 +3625,12 @@ export async function syncSpecificFiles(
 
     // Missing locally — pull from cloud to the VAULT-DERIVED path
     if (!fs.existsSync(normalizedPath)) {
+      if (resolvedFiles) {
+        const reason = `resolved: true needs the resolved local file, and there is none at ${normalizedPath}; nothing was changed`;
+        result.errors.push(`${relativePath}: ${reason}`);
+        result.details.push({ file: relativePath, action: 'error', reason });
+        continue;
+      }
       if (cloudNote) {
         // CLOUD ONLY: Pull to local (create)
         if (dryRun) {
@@ -3676,6 +3689,36 @@ export async function syncSpecificFiles(
 
       // Parse local frontmatter metadata
       const localMetadata = parseYamlFrontmatter(localContent);
+
+      if (resolvedFiles) {
+        // RESOLVED (TCK-1996): before any direction check, merge the resolved file against the
+        // cloud text the conflict was reported on, not against the old base.
+        await resolveRecordedConflict({
+          relativePath,
+          localPath: normalizedPath,
+          localContent,
+          localHash,
+          localMtime: stats.mtime,
+          cloudNote,
+          localFile: {
+            path: normalizedPath,
+            relativePath,
+            content: localContent,
+            hash: localHash,
+            mtime: stats.mtime,
+            size: stats.size,
+            rootId: matchingRoot.id,
+            rootName: matchingRoot.name,
+            project: detectProjectForFile(normalizedPath, matchingRoot.path),
+          },
+          dryRun,
+          client,
+          stateMgr,
+          result,
+        });
+        if (result.pushed.updated > 0) affectedRoots.add(matchingRoot.id);
+        continue;
+      }
 
       if (!cloudNote) {
         // LOCAL ONLY: Push to cloud (create)
@@ -4006,7 +4049,8 @@ export async function syncSpecificFiles(
                   detail.action === 'pulled_create' ? '⬇️✨' :
                   detail.action === 'pulled_update' ? '⬇️🔄' :
                   detail.action === 'conflict' ? '⚠️' :
-                  detail.action === 'error' ? '❌' : '⏭️';
+                  detail.action === 'error' ? '❌' :
+                  detail.action === 'resolved' ? '✅' : '⏭️';
       message += `${icon} ${detail.file}`;
       if (detail.reason) message += ` (${detail.reason})`;
       message += '\n';
@@ -4023,7 +4067,7 @@ export async function syncSpecificFiles(
       const structured = (conflict as any).structuredText as string | undefined;
       if (structured) message += structured;
     }
-    message += '\n_Resolve via Path 1 (edit the local file and re-run `mcp__noesis__sync_notes`) or Path 2 (run `/noesis-sync`)._\n';
+    message += '\n_Resolve: write the merged text into the local file, then run `mcp__noesis__sync_notes` with `files` and `resolved: true`. Or run `/noesis-sync`._\n';
   }
 
   return {
@@ -4380,6 +4424,7 @@ function formatConflictText(relativePath: string, regions: TierCRegion[]): strin
     s += r.bLines.join('\n') + '\n';
     s += '>>>\n';
   });
+  s += `\nTo resolve: write the merged text into the local file, then run sync_notes(files: [<this file>], resolved: true). It merges your text against the CLOUD text above, pushes it and clears the conflict.\n`;
   return s;
 }
 
@@ -4410,8 +4455,11 @@ async function runConflictCascade(opts: {
   client: NoesisClient;
   stateMgr: SyncStateManager;
   result: BidirectionalSyncResult;
+  /** Names the run in the pushed file's reason, e.g. 'resolved' (TCK-1996); 'auto-merged' by default. */
+  label?: string;
 }): Promise<void> {
   const { relativePath, localPath, localContent, cloudNote, baselineHash, baselineLastSyncedAt, baselineContent, localFile, localMtime, dryRun, client, stateMgr, result } = opts;
+  const label = opts.label ?? 'auto-merged';
 
   const conflictEntry = {
     path: relativePath,
@@ -4425,9 +4473,11 @@ async function runConflictCascade(opts: {
     result.details.push({
       file: relativePath,
       action: 'conflict',
-      reason: 'baseline content missing (v1-upgraded entry); resolve via Path 1 or Path 2',
+      reason: 'baseline content missing (v1-upgraded entry); write the merged text into the local file, then run sync_notes(files, resolved: true)',
     });
     if (!dryRun) {
+      // The cloud text this conflict is reported on: `resolved: true` merges against it (TCK-1996).
+      stateMgr.setConflictCloud(relativePath, cloudNote.hash, cloudNote.content);
       try {
         await client.markConflict(cloudNote.id, {
           relativePath,
@@ -4470,6 +4520,8 @@ async function runConflictCascade(opts: {
       // Stash the formatted text on the entry so the response footer can render it.
       (result.conflicts[result.conflicts.length - 1] as any).structuredText = conflictText;
       if (!dryRun) {
+        // The cloud text this conflict is reported on: `resolved: true` merges against it (TCK-1996).
+        stateMgr.setConflictCloud(relativePath, cloudNote.hash, cloudNote.content);
         try {
           await client.markConflict(cloudNote.id, {
             relativePath,
@@ -4496,7 +4548,7 @@ async function runConflictCascade(opts: {
       result.details.push({
         file: relativePath,
         action: 'pushed_update',
-        reason: `would auto-merge (tier ${mergedTier})`,
+        reason: `would be ${label} (tier ${mergedTier})`,
       });
       result.pushed.updated++;
       return;
@@ -4523,7 +4575,7 @@ async function runConflictCascade(opts: {
       result.details.push({
         file: relativePath,
         action: 'pushed_update',
-        reason: `auto-merged (tier ${mergedTier})`,
+        reason: `${label} (tier ${mergedTier})`,
       });
       result.pushed.updated++;
     } catch (mergeErr) {
@@ -4532,6 +4584,71 @@ async function runConflictCascade(opts: {
       result.details.push({ file: relativePath, action: 'error', reason: msg });
     }
   }
+}
+
+/**
+ * `sync_notes(files, resolved: true)` for one file (TCK-1996). With no recorded conflict it changes
+ * nothing and reports an error. When the resolved file equals the cloud, nothing is pushed: the
+ * conflict marker is cleared and the cloud text becomes the baseline. Otherwise the cascade runs
+ * with the recorded cloud text as its base: a cloud unchanged since the conflict gives a plain push
+ * (the push carries that cloud hash), and a newer cloud change is merged in, or reported again.
+ * The record goes only with a new baseline, so a failed push keeps it.
+ */
+async function resolveRecordedConflict(opts: {
+  relativePath: string;
+  localPath: string;
+  localContent: string;
+  localHash: string;
+  localMtime: Date;
+  cloudNote: CloudNoteRow | null;
+  localFile: LocalFile;
+  dryRun: boolean;
+  client: NoesisClient;
+  stateMgr: SyncStateManager;
+  result: BidirectionalSyncResult;
+}): Promise<void> {
+  const { relativePath, localPath, localContent, localHash, localMtime, cloudNote, localFile, dryRun, client, stateMgr, result } = opts;
+  const record = stateMgr.getConflictCloud(relativePath);
+  if (!record || !cloudNote) {
+    const reason = !record
+      ? 'resolved: true needs a conflict that sync_notes reported for this file, and none is recorded; nothing was changed. Run sync_notes(files) without resolved to see whether the file conflicts'
+      : 'resolved: true found no cloud note for this file any more; nothing was changed';
+    result.errors.push(`${relativePath}: ${reason}`);
+    result.details.push({ file: relativePath, action: 'error', reason });
+    return;
+  }
+  if (localHash === cloudNote.hash) {
+    if (dryRun) {
+      result.details.push({ file: relativePath, action: 'resolved', reason: 'would clear the conflict: the local file equals the cloud' });
+      return;
+    }
+    await client.clearConflict(cloudNote.id);
+    stateMgr.setBaseline(relativePath, { hash: cloudNote.hash, lastSyncedAt: cloudNote.modified_at }, cloudNote.content);
+    result.details.push({ file: relativePath, action: 'resolved', reason: 'the local file equals the cloud, so the conflict was cleared' });
+    return;
+  }
+  await runConflictCascade({
+    relativePath,
+    localPath,
+    localContent,
+    cloudNote: {
+      id: cloudNote.id,
+      content: cloudNote.content,
+      hash: cloudNote.hash,
+      modified_at: cloudNote.modified_at,
+      edited_online_at: cloudNote.edited_online_at,
+    },
+    baselineHash: record.hash,
+    baselineLastSyncedAt: undefined,
+    baselineContent: record.content,
+    localFile,
+    localMtime,
+    dryRun,
+    client,
+    stateMgr,
+    result,
+    label: 'resolved',
+  });
 }
 
 /**

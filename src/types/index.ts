@@ -82,7 +82,7 @@ export interface BidirectionalSyncResult {
   errors: string[];
   details: Array<{
     file: string;
-    action: 'pushed_create' | 'pushed_update' | 'pulled_create' | 'pulled_update' | 'skipped' | 'conflict' | 'error';
+    action: 'pushed_create' | 'pushed_update' | 'pulled_create' | 'pulled_update' | 'skipped' | 'conflict' | 'error' | 'resolved';
     reason?: string;
   }>;
 }

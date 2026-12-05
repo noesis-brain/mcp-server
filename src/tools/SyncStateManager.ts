@@ -9,6 +9,11 @@
  * Baseline content: {rootPath}/.noesis/baseline/{relPath} mirrors the exact markdown
  * last successfully synced. Required by the MCP three-tier conflict cascade
  * (anchor reapply → node-diff3 → structured BASE/LOCAL/CLOUD report).
+ *
+ * Conflict record (TCK-1996): when the cascade reports a conflict, the cloud text it was
+ * reported on is kept at {rootPath}/.noesis/conflict/{relPath}, with its hash in the state's
+ * `conflicts` map. `sync_notes(files, resolved: true)` merges the resolved file against it. Any
+ * successful sync of the file (a new baseline) and the removal of its baseline drop the record.
  */
 
 import * as fs from 'fs';
@@ -23,6 +28,14 @@ interface SyncEntryV2 {
 interface SyncStateV2 {
   version: 2;
   entries: Record<string, SyncEntryV2>;
+  /** Cloud hash of each file's recorded conflict (optional: older state files have none). */
+  conflicts?: Record<string, string>;
+}
+
+/** The cloud text and hash a conflict was reported on. */
+export interface ConflictCloud {
+  hash: string;
+  content: string;
 }
 
 interface SyncStateV1 {
@@ -86,6 +99,7 @@ export interface BaselineMeta {
 export class SyncStateManager {
   private statePath: string;
   private baselineDir: string;
+  private conflictDir: string;
   private state: SyncStateV2 | null = null;
   private dirty = false;
 
@@ -100,6 +114,7 @@ export class SyncStateManager {
   constructor(rootPath: string) {
     this.statePath = path.join(rootPath, '.noesis', '.sync-state.json');
     this.baselineDir = path.join(rootPath, '.noesis', 'baseline');
+    this.conflictDir = path.join(rootPath, '.noesis', 'conflict');
   }
 
   /**
@@ -175,6 +190,8 @@ export class SyncStateManager {
     if (content !== undefined) {
       this.writeBaselineContent(relativePath, content);
     }
+    // A new baseline means the file is in sync, so a recorded conflict is over.
+    this.clearConflictCloud(relativePath);
   }
 
   /** Remove baseline (state entry + on-disk content file) for a deleted/renamed file. */
@@ -185,6 +202,7 @@ export class SyncStateManager {
       this.dirty = true;
     }
     this.removeBaselineContent(relativePath);
+    this.clearConflictCloud(relativePath);
   }
 
   /**
@@ -201,6 +219,54 @@ export class SyncStateManager {
         this.dirty = true;
         this.removeBaselineContent(key);
       }
+    }
+    for (const key of Object.keys(this.state.conflicts ?? {})) {
+      if (!normalizedActive.has(key)) this.clearConflictCloud(key);
+    }
+  }
+
+  /** Record the cloud text a conflict was reported on; a newer conflict replaces it. */
+  setConflictCloud(relativePath: string, hash: string, content: string): void {
+    if (!this.state) this.state = { version: 2, entries: {} };
+    const key = this.normalizeKey(relativePath);
+    const filePath = path.join(this.conflictDir, key);
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, content, 'utf-8');
+    } catch (err) {
+      // Without the text there is no record: `resolved: true` then reports that none exists.
+      console.warn(`Failed to record the conflict for ${relativePath}:`, err);
+      return;
+    }
+    this.state.conflicts = { ...(this.state.conflicts ?? {}), [key]: hash };
+    this.dirty = true;
+  }
+
+  /** The recorded conflict's cloud text and hash, or undefined when there is none. */
+  getConflictCloud(relativePath: string): ConflictCloud | undefined {
+    const key = this.normalizeKey(relativePath);
+    const hash = this.state?.conflicts?.[key];
+    if (hash === undefined) return undefined;
+    try {
+      return { hash, content: fs.readFileSync(path.join(this.conflictDir, key), 'utf-8') };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Drop the recorded conflict (state entry and text file). */
+  clearConflictCloud(relativePath: string): void {
+    const key = this.normalizeKey(relativePath);
+    if (this.state?.conflicts && key in this.state.conflicts) {
+      const { [key]: _dropped, ...rest } = this.state.conflicts;
+      this.state.conflicts = rest;
+      this.dirty = true;
+    }
+    try {
+      const filePath = path.join(this.conflictDir, key);
+      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    } catch {
+      // Best-effort cleanup
     }
   }
 
