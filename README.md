@@ -253,7 +253,7 @@ The server exposes 19 MCP tools, grouped by domain:
 
 ### Notes — write + management
 
-- `sync_notes` — bidirectional sync between local disk and Noesis cloud, with conflict resolution
+- `sync_notes` — bidirectional sync between local disk and Noesis cloud: when both sides changed a note it merges by lines and then by sentences, and `resolved: true` pushes a conflict you resolved by hand
 - `enhance_note_metadata` — regenerate AI title / description / keywords for a note
 - `set_note_title` — rename a note: the title, the frontmatter `title:` and the first H1, so the next `sync_notes` keeps it
 - `move_note` — move a note's file path
@@ -279,6 +279,12 @@ The server exposes 19 MCP tools, grouped by domain:
 - `backlog_refine` — store a refinement of the ticket text, within 70%–120% of the draft's words
 
 The `/noesis-ticket` skill drives them: start a ticket, `link` the session you are already in, set the status, refine, reset, or list. It also holds the procedure for new work in a bound session. A Shipped, Merged or Dropped ticket never moves (`TICKET_CLOSED`), and closing a ticket releases its binding.
+
+### Sentence merge and resolved conflicts (2.29.0)
+
+- `sync_notes` merges a note that both sides changed by lines and then by sentences (English and CJK), so edits to different sentences of one paragraph, to neighbouring list items or table rows, and a paragraph added next to an edited one no longer conflict.
+- A conflict that remains writes a merge draft into the local file: every merged change, with your local text in each conflicting hunk. Edit the hunks, then run `sync_notes(files, resolved: true)`: it merges against the cloud text the conflict was reported on, pushes, and clears the conflict.
+- A note pulled because it was missing locally, and a note moved with `move_note`, keep their base text, so their next two-sided edit can merge.
 
 ### Jot spaces (2.22.0)
 

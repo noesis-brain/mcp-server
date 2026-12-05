@@ -62,23 +62,25 @@ Choose the tier:
 
 ### Step 4 — Resolve conflicts inline (if any)
 
-If Step 2 or Step 3 reported `conflicts.length > 0` (Tier C of the bidirectional sync — overlapping hunks that anchor reapply and `node-diff3` could not auto-merge), do this PER conflicting file rather than reporting "run another skill":
+`sync_notes` already merges two-sided edits on its own: by lines (edits to neighbouring lines, list items and table rows merge), and then by sentences (edits to different sentences of one paragraph merge, in English and in CJK text). So a conflict that reaches you is mostly narrow: both sides changed the **same sentence** differently or their changed ranges **overlap**, one side **deleted** text the other side edited, or both sides **inserted different text at the same point**. A note with no saved base text gets one whole-file conflict with no hunks.
 
-1. **Gather three sides:**
-   - **CLOUD** — `mcp__noesis__get_note(id)` (id is in the conflict payload, or resolve via `mcp__noesis__list_notes` filtered to the relative path).
-   - **LOCAL** — `Read` the local file at the resolved absolute path.
-   - **BASE** — read `.noesis/baseline/<relative_path>` under the root. If the baseline file is missing (legacy sync state), tell the user and ask whether to treat as a two-way merge or skip the file.
+The report shows each conflict as a BASE / LOCAL / CLOUD hunk. `sync_notes` records the CLOUD text it was reported on. It also writes a merge draft into the local file: every change that merged from both sides, with your LOCAL text in each conflicting hunk.
 
-2. **Classify each pair of overlapping hunks:**
-   - **Trivial overlap** (one side adds, other doesn't touch; or one side is a strict superset) → auto-merge silently with the inclusive result.
-   - **Mixed overlap** → resolve the trivial parts automatically; STOP and ask only about the irreconcilable parts.
-   - **Semantic overlap** (opposing edits, contradictory rewrites) → present the diff and ask via `AskUserQuestion`: `keep-local` / `keep-cloud` / paste merged text. NEVER silently overwrite.
+If Step 2 or Step 3 reported `conflicts.length > 0`, do this PER conflicting file rather than reporting "run another skill":
+
+1. **Read the three sides from the report:** BASE, LOCAL (your text) and CLOUD (edited online). Read the local file with `Read`: it holds the merge draft, so the cloud's merged changes are already in it. After a `resolved: true` run reported the conflict, a hunk's BASE is the cloud text of the earlier report.
+
+2. **Classify each hunk:**
+   - **Trivial** (one side adds a sentence the other side did not touch, or one side is a strict superset of the other) → merge it yourself with the inclusive result.
+   - **Mixed** → resolve the trivial parts yourself; STOP and ask only about the parts that oppose each other.
+   - **Semantic** (opposing edits of the same sentence, contradictory rewrites) → present the hunk and ask with `AskUserQuestion`: `keep-local` / `keep-cloud` / paste merged text. NEVER silently overwrite.
 
 3. **Apply the merge:**
-   - `Write` the merged content to the local file.
-   - Call `mcp__noesis__sync_notes(files: [<absolute path>])` to push the resolved version.
-   - If the push returns 409 (cloud changed since this step started), the cloud was updated concurrently — repeat Step 4 for that file from the top.
-   - After a clean push, call `POST /api/mcp/notes/:id/clear-conflict` (via `Bash` + `curl` with the API token) to clear the cloud `conflict_marker`.
+   - Edit only the conflicting hunks in the local file. For `keep-local`, leave the hunk as it is. For `keep-cloud`, replace the hunk's text with its CLOUD text. Otherwise, write the merged text there. Do not rewrite the rest of the file: a cloud change that is missing from the file is pushed as a deletion.
+   - A whole-file conflict (no saved base text) has no draft: write the whole merged note, starting from the full CLOUD text (`mcp__noesis__get_note`) with your local changes applied.
+   - Call `mcp__noesis__sync_notes(files: ["<absolute path>"], resolved: true)`. It merges your file against the whole CLOUD text the conflict was reported on, not the old base: a cloud edit made since the report is merged in, never overwritten. Then it pushes and clears the conflict. When your file equals the cloud, it pushes nothing and only clears the conflict.
+   - If that run reports a conflict again (a new cloud change overlaps your resolution), the local file holds a new draft: repeat Step 4 for that file. If it returns an error (for example "merge push failed" after a concurrent change), the record is kept: run it with `resolved: true` again.
+   - Always use `resolved: true` for a resolved file. A plain `sync_notes` merges against the old base instead, so a hand-merged hunk usually reports the same conflict again. Do not `curl` the clear-conflict endpoint either: `resolved: true` clears it.
 
 Process one file at a time. Do NOT batch a chosen-text response across multiple files.
 
