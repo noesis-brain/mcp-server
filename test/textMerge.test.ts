@@ -1,11 +1,11 @@
 /**
- * Unit tests — text-level three-way merge, part 1 (TCK-1996, AC5): the sentence tokenizer and
- * the token merge.
+ * Unit tests — text-level three-way merge (TCK-1996): the sentence tokenizer and the token merge
+ * (AC5), and the line merge that refines node-diff3 conflicts (AC6).
  */
 import { describe, it, expect } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
-import { splitSentences, mergeTokens } from '../src/tools/textMerge.js';
+import { splitSentences, mergeTokens, mergeLinesFine } from '../src/tools/textMerge.js';
 
 const PKG = path.resolve(__dirname, '..');
 
@@ -219,5 +219,123 @@ describe('mergeTokens', () => {
     expect(r.ok && r.tokens.join('')).toBe('A2. B1. C2.');
     const cjk = mergeTokens(splitSentences('甲二。乙一。丙一。'), splitSentences('甲一。乙一。丙一。'), splitSentences('甲一。乙一。丙二。'));
     expect(cjk.ok && cjk.tokens.join('')).toBe('甲二。乙一。丙二。');
+  });
+});
+
+describe('mergeLinesFine', () => {
+  const merge = (local: string, base: string, cloud: string) => {
+    const r = mergeLinesFine(local.split('\n'), base.split('\n'), cloud.split('\n'));
+    return r.ok ? { ok: true as const, text: r.lines.join('\n') } : r;
+  };
+
+  it('merges edits to different sentences of one paragraph', () => {
+    const base = '# T\n\nA1. B1. C1.\n\nTail.';
+    expect(merge('# T\n\nA2. B1. C1.\n\nTail.', base, '# T\n\nA1. B1. C2.\n\nTail.')).toEqual({ ok: true, text: '# T\n\nA2. B1. C2.\n\nTail.' });
+    expect(merge('甲二。乙一。丙一。', '甲一。乙一。丙一。', '甲一。乙一。丙二。')).toEqual({ ok: true, text: '甲二。乙一。丙二。' });
+  });
+
+  it('merges edits to neighbouring lines', () => {
+    expect(merge('- one\n- TWO\n- three', '- one\n- two\n- three', '- one\n- two\n- THREE')).toEqual({ ok: true, text: '- one\n- TWO\n- THREE' });
+    expect(merge('| a | B |\n| c | d |', '| a | b |\n| c | d |', '| a | b |\n| c | D |')).toEqual({ ok: true, text: '| a | B |\n| c | D |' });
+  });
+
+  it('merges an inserted paragraph with an edit to the paragraph below or above', () => {
+    const base = 'P1 one.\n\nP2 two.\n\nP3 three.';
+    const inserted = 'P1 one.\n\nNEW para.\n\nP2 two.\n\nP3 three.';
+    expect(merge('P1 one.\n\nP2 TWO.\n\nP3 three.', base, inserted)).toEqual({ ok: true, text: 'P1 one.\n\nNEW para.\n\nP2 TWO.\n\nP3 three.' });
+    expect(merge(inserted, base, 'P1 one.\n\nP2 TWO.\n\nP3 three.')).toEqual({ ok: true, text: 'P1 one.\n\nNEW para.\n\nP2 TWO.\n\nP3 three.' });
+    expect(merge('P1 ONE.\n\nP2 two.\n\nP3 three.', base, inserted)).toEqual({ ok: true, text: 'P1 ONE.\n\nNEW para.\n\nP2 two.\n\nP3 three.' });
+  });
+
+  it('keeps a conflict for the same sentence, a deletion against an edit, and two appends at one point', () => {
+    const base = 'Intro.\n\nA1. B1. C1.\n\nEnd.';
+    const same = merge('Intro.\n\nA1. Bx. C1.\n\nEnd.', base, 'Intro.\n\nA1. By. C1.\n\nEnd.');
+    expect(same).toEqual({ ok: false, regions: [{ aLines: ['A1. Bx. C1.'], oLines: ['A1. B1. C1.'], bLines: ['A1. By. C1.'] }] });
+    expect(merge('Intro.\n\nEnd.', base, 'Intro.\n\nA1. B2. C1.\n\nEnd.').ok).toBe(false);
+    expect(merge('Intro.\n\nA1. B1. C1. D local.\n\nEnd.', base, 'Intro.\n\nA1. B1. C1. D cloud.\n\nEnd.').ok).toBe(false);
+    expect(merge(`${base}\n\nLocal tail.`, base, `${base}\n\nCloud tail.`).ok).toBe(false);
+  });
+
+  it('applies the same change on both sides once', () => {
+    expect(merge('Intro.\n\nA2. B1.', 'Intro.\n\nA1. B1.', 'Intro.\n\nA2. B1.')).toEqual({ ok: true, text: 'Intro.\n\nA2. B1.' });
+  });
+
+  it('leaves no empty line where a region resolves to no lines', () => {
+    expect(merge('X\nb\nY', 'X\na\nb\nY', 'X\na\nY')).toEqual({ ok: true, text: 'X\nY' });
+    // Deleting "a b" on one side overlaps deleting "b" on the other, so it stays a conflict.
+    expect(merge('X\nY', 'X\na\nb\nY', 'X\na\nY')).toEqual({ ok: false, regions: [{ aLines: [], oLines: ['a', 'b'], bLines: ['a'] }] });
+  });
+
+  it('keeps every byte the two sides did not change', () => {
+    const base = '---\ntitle: "T"\n---\n# T\n\n  Indented **bold.** and `code. x`. Second one.  \n\n> 1. Quote item. Next.\n';
+    const local = base.replace('Indented', 'INDENTED');
+    const cloud = base.replace('Second one.', 'Second TWO.');
+    expect(merge(local, base, cloud)).toEqual({ ok: true, text: base.replace('Indented', 'INDENTED').replace('Second one.', 'Second TWO.') });
+  });
+
+  it('keeps a conflict for a sentence added at the start of a line that the other side deleted', () => {
+    const base = 'P.\nQ. R.\nS.';
+    expect(merge('P.\nS.', base, 'P.\nNew. Q. R.\nS.').ok).toBe(false);
+    expect(merge('P.\nNew. Q. R.\nS.', base, 'P.\nS.').ok).toBe(false);
+    // The same, with a changed line after the deleted one, from either side.
+    const longer = 'P.\nQ. R.\nS. T.';
+    expect(merge('P.\nNew. Q. R.\nS. T2.', longer, 'P.\nS. T.').ok).toBe(false);
+    expect(merge('P.\nS. T.', longer, 'P.\nNew. Q. R.\nS. T2.').ok).toBe(false);
+    // A sentence deleted inside a line keeps no line break, so an insertion before it merges.
+    expect(merge('A. New. B. C.', 'A. B. C.', 'A. C.')).toEqual({ ok: true, text: 'A. New. C.' });
+    expect(merge('A. C.', 'A. B. C.', 'A. New. B. C.')).toEqual({ ok: true, text: 'A. New. C.' });
+    // A rewritten line (not a deletion) keeps a sentence added before it.
+    expect(merge('New. Q. R.\nS.', 'Q. R.\nS.', 'Totally.\nS.')).toEqual({ ok: true, text: 'New. Totally.\nS.' });
+    // An added whole line before a deleted line merges, beside two sentence edits.
+    expect(merge('A2. B1. C1.\nNew line.\nOld line.\nEnd.', 'A1. B1. C1.\nOld line.\nEnd.', 'A1. B2. C1.\nEnd.')).toEqual({ ok: true, text: 'A2. B2. C1.\nNew line.\nEnd.' });
+    // A sentence added at the start of the line after a deleted line stays on its line.
+    expect(merge('P.\nQ.\nNew. S. T.', 'P.\nQ.\nS. T.', 'P.\nS. T2.')).toEqual({ ok: true, text: 'P.\nNew. S. T2.' });
+    // Inserted text that holds a line break but does not end with one still joins the next line.
+    const base3 = 'P.\nQ. R.\nS. T.';
+    expect(merge('P.\nS. T.', base3, 'P.\nNew line.\nX. Q. R.\nS. T2.').ok).toBe(false);
+    expect(merge('P.\nNew line.\nX. Q. R.\nS. T2.', base3, 'P.\nS. T.').ok).toBe(false);
+  });
+
+  it('keeps a conflict for a line added at the start of a block that the other side deleted', () => {
+    // Deleting the block with its blank line would glue the added line onto the next block.
+    const blocks: Array<[string, string]> = [
+      ['- a\n- b', '- new'],
+      ['> A.\n> B.', '> New.'],
+      ['Wrapped one\nwrapped two.', 'New first line'],
+      ['| a | b |\n| - | - |\n| c | d |', '| n | n |'],
+    ];
+    for (const [block, added] of blocks) {
+      const base = `Intro.\n\n${block}\n\nEnd paragraph.`;
+      const deleted = 'Intro.\n\nEnd paragraph.';
+      const withLine = `Intro.\n\n${added}\n${block}\n\nEnd paragraph.`;
+      expect(merge(deleted, base, withLine).ok).toBe(false);
+      expect(merge(withLine, base, deleted).ok).toBe(false);
+    }
+    // A whole new paragraph, blank line included, before the deleted block merges.
+    const base = 'Intro.\n\n- a\n- b\n\nEnd paragraph.';
+    expect(merge('Intro.\n\nEnd paragraph.', base, 'Intro.\n\nNEW.\n\n- a\n- b\n\nEnd paragraph.')).toEqual({ ok: true, text: 'Intro.\n\nNEW.\n\nEnd paragraph.' });
+  });
+
+  it('reports every region that stays a conflict, in order', () => {
+    const base = 'A1. B1.\n\nMiddle.\n\nC1. D1.';
+    const r = mergeLinesFine('A1. Bx.\n\nMiddle.\n\nC1. Dx.'.split('\n'), base.split('\n'), 'A1. By.\n\nMiddle.\n\nC1. Dy.'.split('\n'));
+    expect(r).toEqual({
+      ok: false,
+      regions: [
+        { aLines: ['A1. Bx.'], oLines: ['A1. B1.'], bLines: ['A1. By.'] },
+        { aLines: ['C1. Dx.'], oLines: ['C1. D1.'], bLines: ['C1. Dy.'] },
+      ],
+    });
+  });
+
+  it('keeps a conflict when the sentence merge would end without a line break', () => {
+    // The cloud joins the second line into the first, and the local side deletes that line.
+    expect(merge('Hi. Yes.', 'Hi. Yes.\nGo. Now.', 'Yes. Go. Now.').ok).toBe(false);
+  });
+
+  it('merges by whole lines before it tries sentences', () => {
+    // Sentence tokens would align the repeated "B. " ambiguously and clash; whole lines merge.
+    const r = mergeLinesFine(['甲。B. ', 'B. 乙。', 'A. ', 'x'], ['B. 乙。', 'A. ', 'x'], ['D! C.', 'A. ', 'x']);
+    expect(r).toEqual({ ok: true, lines: ['甲。B. ', 'D! C.', 'A. ', 'x'] });
   });
 });

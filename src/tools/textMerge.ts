@@ -2,9 +2,9 @@
  * Text-level three-way merge for notes (TCK-1996).
  *
  * node-diff3 merges by lines, and a markdown paragraph is one line, so two edits in different
- * sentences of one paragraph conflict. This module refines such a conflict by sentences: only
- * edits to the same sentence, overlapping edits and two different insertions at one point stay a
- * conflict.
+ * sentences of one paragraph conflict. This module merges each such conflict region again, first
+ * by lines where neighbouring changes may touch, then by sentences: only edits to the same
+ * sentence, overlapping edits and two different insertions at one point stay a conflict.
  *
  * Two byte-identical copies exist, because the MCP server is a standalone package:
  *   md-manager-mcp-server/src/tools/textMerge.ts   (sync_notes)
@@ -12,7 +12,7 @@
  * A frontend test fails when they differ. Keep this file free of other imports and of features
  * newer than ES2020, so that it compiles in both packages.
  */
-import { diffIndices } from 'node-diff3';
+import { diff3Merge, diffIndices } from 'node-diff3';
 
 const SENTENCE_ENDS = new Set(['.', '!', '?']);
 const CJK_SENTENCE_ENDS = new Set(['。', '！', '？']);
@@ -126,16 +126,40 @@ function sameEdit(a: Edit, b: Edit): boolean {
 }
 
 /**
- * True when an edit of one side and an edit of the other cannot both apply: their base ranges
- * overlap, two insertions sit at the same point, or an insertion sits inside the other's range.
- * Ranges that only touch, and an insertion at the start or end of the other's range, can.
+ * The boundaries a token can end: a line break (a sentence token ends with one at the end of its
+ * line) and a blank line (a blank line token, at the line level or the sentence level).
  */
-function clash(a: Edit, b: Edit): boolean {
+const BOUNDARIES: ReadonlyArray<(token: string) => boolean> = [
+  (token) => token.endsWith('\n'),
+  (token) => token.trim() === '',
+];
+
+/**
+ * True when `insertion` sits at the start of `range`, `range` deletes a boundary, and the inserted
+ * text does not end with that boundary. Kept, the insertion would join what follows the deletion:
+ * a sentence added at the start of a line that the other side deleted would join the next line,
+ * and a line added at the start of a block that the other side deleted, with the blank line after
+ * it, would join the next block.
+ */
+function joinsNext(insertion: Edit, range: Edit, base: string[]): boolean {
+  if (insertion.start !== range.start || range.tokens.length > 0) return false;
+  const deleted = base.slice(range.start, range.start + range.length);
+  const last = insertion.tokens[insertion.tokens.length - 1];
+  return BOUNDARIES.some((ends) => deleted.some(ends) && !ends(last));
+}
+
+/**
+ * True when an edit of one side and an edit of the other cannot both apply: their base ranges
+ * overlap, two insertions sit at the same point, an insertion sits inside the other's range, or an
+ * insertion would join what follows the other's deletion. Ranges that only touch, and other
+ * insertions at the start or end of the other's range, can.
+ */
+function clash(a: Edit, b: Edit, base: string[]): boolean {
   const aEnd = a.start + a.length;
   const bEnd = b.start + b.length;
   if (a.length === 0 && b.length === 0) return a.start === b.start;
-  if (a.length === 0) return b.start < a.start && a.start < bEnd;
-  if (b.length === 0) return a.start < b.start && b.start < aEnd;
+  if (a.length === 0) return (b.start < a.start && a.start < bEnd) || joinsNext(a, b, base);
+  if (b.length === 0) return (a.start < b.start && b.start < aEnd) || joinsNext(b, a, base);
   return a.start < bEnd && b.start < aEnd;
 }
 
@@ -151,7 +175,7 @@ export function mergeTokens(local: string[], base: string[], cloud: string[]): T
   const kept: Edit[] = [...ours];
   for (const theirs of editsOf(base, cloud)) {
     if (ours.some((o) => sameEdit(o, theirs))) continue;
-    if (ours.some((o) => clash(o, theirs))) return { ok: false };
+    if (ours.some((o) => clash(o, theirs, base))) return { ok: false };
     kept.push(theirs);
   }
   // An insertion (length 0) sorts before a range that starts at the same point.
@@ -165,4 +189,56 @@ export function mergeTokens(local: string[], base: string[], cloud: string[]): T
   }
   for (; at < base.length; at++) tokens.push(base[at]);
   return { ok: true, tokens };
+}
+
+/** Lines that both sides changed in ways that cannot both apply (the report's BASE/LOCAL/CLOUD). */
+export interface ConflictRegion {
+  aLines: string[];
+  oLines: string[];
+  bLines: string[];
+}
+
+export type LineMerge = { ok: true; lines: string[] } | { ok: false; regions: ConflictRegion[] };
+
+/** Every line ends with a line break here, so no lines and one empty line stay different. */
+function linesToText(lines: string[]): string {
+  return lines.map((line) => line + '\n').join('');
+}
+
+/**
+ * Merges again a region that node-diff3 reports as a conflict: first by lines, where changes may
+ * touch, then by sentences. Null when the region still conflicts.
+ */
+function refineRegion(a: string[], o: string[], b: string[]): string[] | null {
+  const byLines = mergeTokens(a, o, b);
+  if (byLines.ok) return byLines.tokens;
+  const bySentences = mergeTokens(splitSentences(linesToText(a)), splitSentences(linesToText(o)), splitSentences(linesToText(b)));
+  if (!bySentences.ok) return null;
+  const text = bySentences.tokens.join('');
+  // Every side's text ends with a line break. A merge that does not (one side joined a line that
+  // the other side deleted) is not trusted. It is never empty either: emptying a region means
+  // deleting whole lines, which the line merge above already handles.
+  if (!text.endsWith('\n')) return null;
+  return text.slice(0, -1).split('\n');
+}
+
+/**
+ * Three-way merge of lines: node-diff3's line merge, with each conflict region merged again by
+ * lines and then by sentences. The merged lines come back as one flat list, so a region that
+ * resolves to no lines leaves no empty line behind.
+ */
+export function mergeLinesFine(local: string[], base: string[], cloud: string[]): LineMerge {
+  const lines: string[] = [];
+  const regions: ConflictRegion[] = [];
+  for (const region of diff3Merge(local, base, cloud)) {
+    if (region.ok) {
+      lines.push(...region.ok);
+    } else if (region.conflict) {
+      const { a, o, b } = region.conflict;
+      const merged = refineRegion(a, o, b);
+      if (merged) lines.push(...merged);
+      else regions.push({ aLines: a, oLines: o, bLines: b });
+    }
+  }
+  return regions.length > 0 ? { ok: false, regions } : { ok: true, lines };
 }

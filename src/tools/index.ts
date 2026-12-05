@@ -25,7 +25,8 @@ import { registerCoordTools } from './coord.js';
 import { registerExamTools } from './exam.js';
 import { registerNoteTitleTools, metadataUpdateReply } from './noteTitle.js';
 import { suggestOtherOsPath } from '../utils/suggestPath.js';
-import { diff3Merge, diffPatch } from 'node-diff3';
+import { diffPatch } from 'node-diff3';
+import { mergeLinesFine } from './textMerge.js';
 
 // ============================================
 // Path normalization
@@ -4340,28 +4341,14 @@ function findUniqueLineRun(haystack: string[], needle: string[]): number {
 }
 
 /**
- * Tier B — node-diff3 line-level 3-way merge.
- * Returns merged text only when no conflict regions; null otherwise.
+ * Tier B — node-diff3 line-level 3-way merge, with each conflict region merged again by lines
+ * (neighbouring changes may touch) and then by sentences (TCK-1996, `mergeLinesFine`).
+ * Returns merged text only when no conflict region is left.
  */
 function tierBDiff3(local: string, base: string, cloud: string): TierBResult | TierCResult {
-  const regions = diff3Merge<string>(local, base, cloud, { stringSeparator: /\r?\n/ });
-  const conflictRegions: TierCRegion[] = [];
-  const mergedParts: string[] = [];
-  for (const r of regions) {
-    if (r.ok) {
-      mergedParts.push((r.ok as string[]).join('\n'));
-    } else if (r.conflict) {
-      conflictRegions.push({
-        aLines: r.conflict.a as string[],
-        oLines: r.conflict.o as string[],
-        bLines: r.conflict.b as string[],
-      });
-    }
-  }
-  if (conflictRegions.length > 0) {
-    return { kind: 'conflict', regions: conflictRegions };
-  }
-  return { kind: 'merged', merged: mergedParts.join('\n') };
+  const r = mergeLinesFine(local.split(/\r?\n/), base.split(/\r?\n/), cloud.split(/\r?\n/));
+  if (!r.ok) return { kind: 'conflict', regions: r.regions };
+  return { kind: 'merged', merged: r.lines.join('\n') };
 }
 
 /**
