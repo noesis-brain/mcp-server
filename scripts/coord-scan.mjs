@@ -2,14 +2,15 @@
 // coord-scan.mjs — the Chief of Staff's conflict scanner for parallel ticket sessions (TCK-1890).
 // The conditions and their rules are in references/chief-conflict-catalogue.md.
 //
-//   node coord-scan.mjs --board <tickets.json> [--repo <main checkout>] [--agents <agents.json>]
+//   node coord-scan.mjs --board <tickets.json> [--repo <main checkout>] [--base <ref>] [--agents <agents.json>]
 //                       [--npm-latest <version>] [--plans <plans.json>] [--close-check <file>]
 //                       [--decisions <answered.json>] [--json]
 //   node coord-scan.mjs --selftest
 //
 // --board is the Jot board as `backlog_get` returns it ({"issues": [...]} or a plain array). The
 // Chief writes it with its MCP tools, so this script holds no API token. --repo defaults to the
-// main checkout of the git repository the current folder is in. --agents replaces
+// main checkout of the git repository the current folder is in. --base is the ref every ticket is
+// measured against (default: origin/<the main checkout's branch>, see baseRef). --agents replaces
 // `claude agents --json`, and --npm-latest replaces `npm view`, for tests. --plans maps ticket keys
 // to plan files ({"TCK-7": "/path/plan.md"}); without it, a planning ticket's plan is the newest
 // ~/.claude/plans/*.md its bound session's transcript names (C15).
@@ -95,6 +96,27 @@ function mainCheckout(repo) {
   const common = git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
   if (!common.ok) return null;
   return path.basename(common.out) === '.git' ? path.dirname(common.out) : repo;
+}
+
+// The commit every ticket is measured against (TCK-2000). The main checkout can lag behind its remote
+// (a modified file blocks its pull: 18 commits on 2026-12-06), and every ticket cut from origin/main
+// then showed main's newer files as its own. So the base is the remote copy of the main checkout's
+// branch, or origin/HEAD when the main checkout is detached. The scan never fetches: the watcher does
+// that before it scans. --base names the ref; without an origin ref the local one is used, and the
+// result says so. The ref is resolved to a commit in the main checkout, because a branch name read in
+// a ticket's worktree is that worktree's own (HEAD most of all).
+export function baseRef(main, given = null) {
+  const sha = (r) => { const x = git(main, ['rev-parse', '--verify', '--quiet', `${r}^{commit}`]); return x.ok ? x.out : null; };
+  if (given) {
+    const s = sha(given);
+    if (!s) throw new Error(`--base ${given} is not a commit in ${main}`);
+    return { ref: given, sha: s, fallback: null };
+  }
+  const branch = git(main, ['symbolic-ref', '--quiet', '--short', 'HEAD']).out;
+  const tries = branch ? [`origin/${branch}`, 'origin/HEAD'] : ['origin/HEAD', 'origin/main'];
+  for (const r of tries) { const s = sha(`refs/remotes/${r}`); if (s) return { ref: r, sha: s, fallback: null }; }
+  const local = branch || 'HEAD';
+  return { ref: local, sha: sha(local), fallback: `no origin ref for ${branch || 'the detached main checkout'}: measured against the local ${local}` };
 }
 
 function worktrees(main) {
@@ -420,14 +442,20 @@ export function closeRows(saved, now = Date.now()) {
   return rows;
 }
 
-export function scan({ repo, board, agents, npm, plans = {}, withProcesses = true, listen = listeners, hot = (main) => hotLook({ repo: main }), closeCheck = null, decisions = null, inboxRead = inboxReadAt, now = Date.now() }) {
+export function scan({ repo, board, agents, npm, plans = {}, withProcesses = true, listen = listeners, hot = (main) => hotLook({ repo: main }), closeCheck = null, decisions = null, inboxRead = inboxReadAt, now = Date.now(), base: baseGiven = null }) {
   const main = mainCheckout(repo);
   if (!main) throw new Error(`not a git repository: ${repo}`);
-  const mainRef = git(main, ['rev-parse', '--abbrev-ref', 'HEAD']).out || 'main';
+  const baseInfo = baseRef(main, baseGiven);
+  const mainRef = baseInfo.ref;
+  const mainSha = baseInfo.sha || 'HEAD';
   const wts = worktrees(main);
   const agentsBySid = new Map((Array.isArray(agents) ? agents : []).filter((a) => a.sessionId).map((a) => [a.sessionId, a]));
   const issues = (Array.isArray(board) ? board : board.issues || []).filter((t) => ACTIVE.includes(t.work_status));
-  const mainPhases = fs.existsSync(path.join(main, 'scripts')) ? fs.readdirSync(path.join(main, 'scripts')).map((f) => `scripts/${f}`).filter((f) => PHASE_RE.test(f)) : [];
+  // The phase files main holds: the base commit's, which the main checkout's disk may lag behind, and the disk's own.
+  const basePhases = baseInfo.sha ? git(main, ['ls-tree', '--name-only', baseInfo.sha, 'scripts/']) : null;
+  // A phase file that is only on the main checkout's disk (untracked, or not pushed yet) still takes its number.
+  const diskPhases = fs.existsSync(path.join(main, 'scripts')) ? fs.readdirSync(path.join(main, 'scripts')).map((f) => `scripts/${f}`).filter((f) => PHASE_RE.test(f)) : [];
+  const mainPhases = [...new Set([...(basePhases && basePhases.ok ? lines(basePhases.out).filter((f) => PHASE_RE.test(f)) : []), ...diskPhases])];
   const mainVersion = mcpVersion(main);
   const distFile = path.join(main, MCP_DIR, 'dist', 'index.js');
   const dist = fs.existsSync(distFile) ? { builtAt: fs.statSync(distFile).mtimeMs, newestSource: newestMtime(path.join(main, MCP_DIR, 'src')) } : null;
@@ -439,16 +467,16 @@ export function scan({ repo, board, agents, npm, plans = {}, withProcesses = tru
     const row = { key: t.key, status: t.work_status, sessionId: m.sessionId, sessionState: m.session ? (m.session.status || m.session.state || null) : (m.sessionId ? 'not running' : null), waitingFor: m.session ? m.session.waitingFor || null : null, worktree: own ? own.path : null, branch: own ? own.branch : null, mapBy: own ? m.mapBy : null, note: atMain ? 'its session runs in the main checkout; no worktree of its own was found' : own ? null : 'no worktree found' };
     if (!own) return { ...row, files: [], committed: [], uncommitted: [], phases: [], tables: [], mcp: null, mcpCheckout: null, behind: null, mainMovedOn: [], mainConflicts: [] };
     m.worktree = own;
-    const base = git(m.worktree.path, ['merge-base', 'HEAD', mainRef]).out || null;
+    const base = git(m.worktree.path, ['merge-base', 'HEAD', mainSha]).out || null;
     const f = changedFiles(m.worktree, base);
     const files = [...new Set([...f.committed, ...f.uncommitted])];
     const phases = files.filter((x) => PHASE_RE.test(x) && !mainPhases.includes(x));
     const tables = [...new Set(phases.flatMap((p) => tablesIn(path.join(m.worktree.path, p))))];
     const mcpTouched = files.some((x) => x === MCP_DIR || x.startsWith(`${MCP_DIR}/`)) || f.statusLines.some((l) => l.slice(3) === MCP_DIR);
-    const behind = Number(git(m.worktree.path, ['rev-list', '--count', `HEAD..${mainRef}`]).out) || 0;
-    const mainMovedOn = base ? lines(git(main, ['diff', '--name-only', base, mainRef]).out).filter((x) => files.includes(x)) : [];
+    const behind = Number(git(m.worktree.path, ['rev-list', '--count', `HEAD..${mainSha}`]).out) || 0;
+    const mainMovedOn = base ? lines(git(main, ['diff', '--name-only', base, mainSha]).out).filter((x) => files.includes(x)) : [];
     // The merge this ticket faces when it ships: its committed branch into main as it is now.
-    const mainConflicts = behind && m.worktree.branch ? (mergeConflicts(main, mainRef, m.worktree.branch) || []) : [];
+    const mainConflicts = behind && m.worktree.branch ? (mergeConflicts(main, mainSha, m.worktree.branch) || []) : [];
     const checkout = mcpVersion(m.worktree.path);
     return { ...row, base, files, committed: f.committed, uncommitted: f.uncommitted, phases, tables, mcp: mcpTouched ? { version: checkout } : null, mcpCheckout: checkout, behind, mainMovedOn, mainConflicts, lockfile: files.includes('package-lock.json') };
   });
@@ -560,7 +588,7 @@ export function scan({ repo, board, agents, npm, plans = {}, withProcesses = tru
     const since = new Date(fs.statSync(plan).mtimeMs).toISOString();
     // Ships arrive as merges: walk main's first-parent line and diff each merge against main as it
     // was, so a merged branch counts by the date it reached main, not by its own commit dates.
-    const shipped = [...new Set(lines(git(main, ['log', '--first-parent', '--diff-merges=first-parent', `--since=${since}`, '--name-only', '--format=', mainRef]).out))];
+    const shipped = [...new Set(lines(git(main, ['log', '--first-parent', '--diff-merges=first-parent', `--since=${since}`, '--name-only', '--format=', mainSha]).out))];
     const hit = shipped.filter((f) => namedBy(planned, f));
     if (hit.length) add('C15', 'medium', t.key, 'main', `main changed ${hit.length} file(s) its plan names since the plan was written; re-read them before building`, { plan: path.basename(plan), since, files: hit.slice(0, 20) });
   }
@@ -639,12 +667,12 @@ export function scan({ repo, board, agents, npm, plans = {}, withProcesses = tru
   conflicts.sort((x, y) => SEVERITY[x.severity] - SEVERITY[y.severity] || x.kind.localeCompare(y.kind));
   const close = closeCheck ? { checkedAt: closeCheck.checkedAt || null, rows: c20.length } : null;
   const hotSummary = hotLookResult ? { checkedAt: hotLookResult.checkedAt || null, repo: hotLookResult.repo || null, error: hotLookResult.error || null, rows: (hotLookResult.hot || []).length } : null;
-  return { generatedAt: new Date().toISOString(), close, hot: hotSummary, main: { path: main, ref: mainRef, phases: mainPhases.length, nextPhase: mainMax + 1, mcpVersion: mainVersion, npmLatest: npm, distStale: Boolean(dist && dist.newestSource > dist.builtAt) }, tickets, conflicts, processes };
+  return { generatedAt: new Date().toISOString(), close, hot: hotSummary, main: { path: main, ref: mainRef, base: baseInfo.sha, baseNote: baseInfo.fallback, phases: mainPhases.length, nextPhase: mainMax + 1, mcpVersion: mainVersion, npmLatest: npm, distStale: Boolean(dist && dist.newestSource > dist.builtAt) }, tickets, conflicts, processes };
 }
 
 function report(r) {
   const out = [];
-  out.push(`coord-scan ${r.generatedAt} · main ${r.main.path} (${r.main.ref}) · next free phase ${r.main.nextPhase} · MCP main ${r.main.mcpVersion || '?'}, npm ${r.main.npmLatest || '?'}${r.main.distStale ? ' · dist STALE' : ''}`);
+  out.push(`coord-scan ${r.generatedAt} · main ${r.main.path} (measured against ${r.main.ref}${r.main.baseNote ? `: ${r.main.baseNote}` : ''}) · next free phase ${r.main.nextPhase} · MCP main ${r.main.mcpVersion || '?'}, npm ${r.main.npmLatest || '?'}${r.main.distStale ? ' · dist STALE' : ''}`);
   const held = r.tickets.filter((t) => t.phases.length).map((t) => `${t.phases.map((p) => /phase(\d+(?:\.\d+)?)/.exec(p)[1]).join('+')} ${t.key}`);
   if (held.length) out.push(`phase numbers held by active tickets: ${held.join(', ')}`);
   out.push('', 'Tickets:');
@@ -1172,6 +1200,100 @@ function selftest() {
       eq('C21 CLI: the default look is on the main checkout of --repo (so ticket worktrees count)', j && j.hot && j.hot.repo, repo); }
     const watchSrc = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'coord-watch.mjs'), 'utf8');
     eq('C20: the watcher runs this scan without --close-check, so it reads the same default file as the Chief', [watchSrc.includes("[path.join(HERE, 'coord-scan.mjs'), '--board', boardFile, '--repo', args.repo, '--json']"), watchSrc.includes('close-check')], [true, false]);
+
+    // TCK-2000: the base is origin/<branch>. The main checkout's own main lags behind it here, as on
+    // 2026-12-06 (18 commits), when every ticket cut from origin/main showed main's newer files as its own.
+    {
+      const rr = path.join(root, 'remote-case'); fs.mkdirSync(rr);
+      const cfg = (d) => { sh(d, 'config', 'user.email', 't@t'); sh(d, 'config', 'user.name', 't'); sh(d, 'config', 'commit.gpgsign', 'false'); };
+      const origin = path.join(rr, 'origin.git'); sh(rr, 'init', '-q', '--bare', '-b', 'main', origin);
+      const m = path.join(rr, 'md'); fs.mkdirSync(m); sh(m, 'init', '-q', '-b', 'main'); cfg(m);
+      write(m, 'a.txt', 'a\n'); sh(m, 'add', '-A'); sh(m, 'commit', '-q', '-m', 'base');
+      sh(m, 'remote', 'add', 'origin', origin); sh(m, 'push', '-q', 'origin', 'main'); sh(m, 'fetch', '-q', 'origin');
+      // Two ships reach origin from elsewhere. The main checkout fetches them but does not pull.
+      const other = path.join(rr, 'other'); sh(rr, 'clone', '-q', origin, other); cfg(other);
+      write(other, 'b.txt', 'b\n'); sh(other, 'add', '-A'); sh(other, 'commit', '-q', '-m', 'ship b');
+      write(other, 'c/d.txt', 'd\n'); sh(other, 'add', '-A'); sh(other, 'commit', '-q', '-m', 'ship d'); sh(other, 'push', '-q', 'origin', 'main');
+      sh(m, 'fetch', '-q', 'origin');
+      // TCK-21 is cut from origin/main with no commits of its own; TCK-22 adds one file.
+      const t21 = path.join(rr, 'md-tck-21'); sh(m, 'worktree', 'add', '-q', '-b', 'loop/tck-21', t21, 'origin/main');
+      const t22 = path.join(rr, 'md-tck-22'); sh(m, 'worktree', 'add', '-q', '-b', 'loop/tck-22', t22, 'origin/main');
+      write(t22, 'e.txt', 'e\n'); sh(t22, 'add', '-A'); sh(t22, 'commit', '-q', '-m', 'own');
+      const b2 = { issues: [{ key: 'TCK-21', work_status: 'implementing' }, { key: 'TCK-22', work_status: 'implementing' }] };
+      const board2File = path.join(rr, 'board.json'); fs.writeFileSync(board2File, JSON.stringify(b2)); fs.writeFileSync(path.join(rr, 'no-agents.json'), '[]');
+      const cli = (...extra) => spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--board', board2File, '--repo', m, '--agents', path.join(rr, 'no-agents.json'), '--npm-latest', '2.12.0', ...extra], { encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: path.join(rr, 'cfg'), COORD_HOT_SAMPLES: '' }, timeout: 120_000 });
+      const refsM = () => git(m, ['for-each-ref', '--format=%(refname) %(objectname)']).out;
+      const run = (extra = {}) => scan({ repo: m, board: b2, agents: [], npm: null, withProcesses: false, ...extra });
+      const tk = (res, k) => res.tickets.find((x) => x.key === k);
+      const r2 = run();
+      eq('base: local main is 2 commits behind origin/main (the fixture)', Number(git(m, ['rev-list', '--count', 'main..origin/main']).out), 2);
+      eq('base: a ticket on origin/main with no commits of its own shows 0 committed files and 0 behind', [tk(r2, 'TCK-21').committed, tk(r2, 'TCK-21').behind, r2.main.ref, r2.main.baseNote], [[], 0, 'origin/main', null]);
+      eq('base: a ticket with one commit of its own shows only its own file', [tk(r2, 'TCK-22').committed, tk(r2, 'TCK-22').behind], [['e.txt'], 0]);
+      eq('base: two tickets cut from origin/main share no file, so no C2, C3 or C16 row', r2.conflicts.filter((c) => ['C2', 'C3', 'C16'].includes(c.kind)).map((c) => c.kind), []);
+      eq('base: the report names the ref it measured against', report(r2).split('\n')[0].includes('(measured against origin/main)'), true);
+      const rOld = run({ base: 'main' });
+      eq('base: --base main measures against the local main, where main\'s newer files count as the ticket\'s (the old behavior)', [tk(rOld, 'TCK-21').committed.sort(), rOld.main.ref], [['b.txt', 'c/d.txt'], 'main']);
+      let bad = null; try { run({ base: 'no-such-ref' }); } catch (e) { bad = e.message; }
+      eq('base: a --base that is not a commit is refused', Boolean(bad && bad.includes('is not a commit')), true);
+      // origin moves on again and is fetched: both tickets are now behind origin/main.
+      write(other, 'f.txt', 'f\n'); sh(other, 'add', '-A'); sh(other, 'commit', '-q', '-m', 'ship f'); sh(other, 'push', '-q', 'origin', 'main'); sh(m, 'fetch', '-q', 'origin');
+      const refsBefore3 = refsM();
+      const r3 = run();
+      eq('base: after origin/main moves, C16 counts the commits behind origin/main', [tk(r3, 'TCK-21').behind, r3.conflicts.filter((c) => c.kind === 'C16' && c.a === 'TCK-21').map((c) => c.detail.startsWith('1 commit(s) behind origin/main'))], [1, [true]]);
+      eq('base: the scan changed no ref', refsM(), refsBefore3);
+      // origin moves again, and this time the main checkout does not fetch: a scan that fetched would see it.
+      write(other, 'h.txt', 'h\n'); sh(other, 'add', '-A'); sh(other, 'commit', '-q', '-m', 'ship h'); sh(other, 'push', '-q', 'origin', 'main');
+      const fetchHead = path.join(git(m, ['rev-parse', '--path-format=absolute', '--git-common-dir']).out, 'FETCH_HEAD');
+      const fetchHeadBefore = fs.readFileSync(fetchHead, 'utf8');
+      const originBefore = git(m, ['rev-parse', 'refs/remotes/origin/main']).out;
+      const rNoFetch = run();
+      eq('base: the scan fetches nothing: origin/main, FETCH_HEAD and the base stay where the last fetch left them', [git(m, ['rev-parse', 'refs/remotes/origin/main']).out, fs.readFileSync(fetchHead, 'utf8') === fetchHeadBefore, rNoFetch.main.base, tk(rNoFetch, 'TCK-21').behind], [originBefore, true, originBefore, 1]);
+      let jNoFetch = null; try { jNoFetch = JSON.parse(cli('--json').stdout); } catch { /* reported below */ }
+      eq('base CLI: the command line fetches nothing either', [jNoFetch && jNoFetch.main.base, git(m, ['rev-parse', 'refs/remotes/origin/main']).out, fs.readFileSync(fetchHead, 'utf8') === fetchHeadBefore], [originBefore, originBefore, true]);
+      sh(m, 'fetch', '-q', 'origin');
+      // origin ships a phase file and a planned file; the main checkout fetches them but its disk has neither.
+      write(other, 'scripts/phase90-main.sql', 'CREATE TABLE m (id int);\n'); write(other, 'c/g.txt', 'g\n');
+      sh(other, 'add', '-A'); sh(other, 'commit', '-q', '-m', 'ship phase90 and g'); sh(other, 'push', '-q', 'origin', 'main'); sh(m, 'fetch', '-q', 'origin');
+      write(t22, 'scripts/phase90-mine.sql', 'CREATE TABLE mine (id int);\n'); write(t22, 'c/g.txt', 'mine\n'); sh(t22, 'add', '-A'); sh(t22, 'commit', '-q', '-m', 'mine');
+      const planFile = path.join(rr, 'plan23.md'); write(rr, 'plan23.md', '## Critical files\n- `c/g.txt`\n');
+      const hourAgo = new Date(Date.now() - 3600_000); fs.utimesSync(planFile, hourAgo, hourAgo);
+      const b6 = { issues: [...b2.issues, { key: 'TCK-23', work_status: 'planning' }] };
+      const r6 = scan({ repo: m, board: b6, agents: [], npm: null, withProcesses: false, plans: { 'TCK-23': planFile } });
+      eq('base: main\'s phase files come from origin/main, so a phase number taken there is a C4 against main', [r6.conflicts.filter((c) => c.kind === 'C4').map((c) => [c.a, c.b]), r6.main.nextPhase, fs.existsSync(path.join(m, 'scripts'))], [[['main', 'TCK-22']], 91, false]);
+      eq('base: C16 measures behind, the files main changed and the merge conflicts against origin/main', r6.conflicts.filter((c) => c.kind === 'C16' && c.a === 'TCK-22').map((c) => [c.severity, c.evidence.behind, c.evidence.files, c.evidence.mainConflicts]), [['high', 3, ['c/g.txt'], ['c/g.txt']]]);
+      eq('base: C15 reads the ships on origin/main, which the main checkout has not pulled', r6.conflicts.filter((c) => c.kind === 'C15').map((c) => [c.a, c.evidence.files]), [['TCK-23', ['c/g.txt']]]);
+      // --base HEAD is the main checkout's own HEAD (local main, behind origin), never each worktree's own HEAD.
+      const rHead = run({ base: 'HEAD' });
+      eq('base: --base HEAD is resolved in the main checkout, so main\'s newer files count as the ticket\'s', [rHead.main.ref, rHead.main.base === git(m, ['rev-parse', 'HEAD']).out, tk(rHead, 'TCK-21').committed.sort()], ['HEAD', true, ['b.txt', 'c/d.txt']]);
+      // A detached main checkout without origin/HEAD is measured against origin/main.
+      sh(m, 'remote', 'set-head', 'origin', '-d'); sh(m, 'checkout', '-q', '--detach', 'main');
+      const rNoHead = run();
+      eq('base: a detached main checkout without origin/HEAD is measured against origin/main', [rNoHead.main.ref, tk(rNoHead, 'TCK-22').committed], ['origin/main', ['c/g.txt', 'e.txt', 'scripts/phase90-mine.sql']]);
+      // A detached main checkout is measured against origin/HEAD.
+      sh(m, 'checkout', '-q', 'main'); sh(m, 'remote', 'set-head', 'origin', 'main'); sh(m, 'checkout', '-q', '--detach', 'main');
+      const r4 = run();
+      eq('base: a detached main checkout is measured against origin/HEAD', [r4.main.ref, tk(r4, 'TCK-22').committed], ['origin/HEAD', ['c/g.txt', 'e.txt', 'scripts/phase90-mine.sql']]);
+      // With no origin ref at all, the local branch is used, and the result says so.
+      sh(m, 'checkout', '-q', 'main'); sh(m, 'remote', 'remove', 'origin');
+      const r5 = run();
+      eq('base: with no origin ref, the local main is used and the result says so', [r5.main.ref, Boolean(r5.main.baseNote && r5.main.baseNote.startsWith('no origin ref for main')), report(r5).split('\n')[0].includes(`(measured against main: ${r5.main.baseNote})`)], ['main', true, true]);
+      // A detached main checkout with no origin at all uses its own HEAD, resolved in the main checkout.
+      sh(m, 'checkout', '-q', '--detach', 'main');
+      const rDetLocal = run();
+      eq('base: a detached main checkout with no origin uses its own HEAD and says so', [rDetLocal.main.ref, rDetLocal.main.baseNote, tk(rDetLocal, 'TCK-21').committed.sort()], ['HEAD', 'no origin ref for the detached main checkout: measured against the local HEAD', ['b.txt', 'c/d.txt']]);
+      sh(m, 'checkout', '-q', 'main');
+      // A phase file on the main checkout's disk only (untracked, or not pushed) still counts as main's.
+      write(m, 'scripts/phase95-local.sql', 'CREATE TABLE l (id int);\n');
+      write(t21, 'scripts/phase95-mine.sql', 'CREATE TABLE n (id int);\n'); sh(t21, 'add', '-A'); sh(t21, 'commit', '-q', '-m', 'p95');
+      const rDisk = run();
+      eq('base: a phase file only on the main checkout\'s disk still counts as main\'s (C4)', rDisk.conflicts.filter((c) => c.kind === 'C4' && c.detail.startsWith('phase95')).map((c) => [c.a, c.b]), [['main', 'TCK-21']]);
+      fs.rmSync(path.join(m, 'scripts'), { recursive: true, force: true }); sh(t21, 'reset', '-q', '--hard', 'HEAD~1');
+      const cliBase = cli('--base', 'loop/tck-21', '--json');
+      let jb = null; try { jb = JSON.parse(cliBase.stdout); } catch { /* reported below */ }
+      eq('base CLI: --base names the ref', [jb && jb.main.ref, jb && jb.tickets.find((x) => x.key === 'TCK-21').committed], ['loop/tck-21', []]);
+      const cliBare = cli('--base', '--json');
+      eq('base CLI: a --base with no ref is refused, not ignored', [cliBare.status, cliBare.stderr.includes('--base needs a ref')], [2, true]);
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1193,7 +1315,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (!a.startsWith('--')) continue;
     const next = argv[i + 1];
-    if (next !== undefined && !next.startsWith('--') && ['repo', 'board', 'agents', 'npm-latest', 'plans', 'close-check', 'decisions'].includes(a.slice(2))) { out[a.slice(2)] = next; i++; } else out[a.slice(2)] = true;
+    if (next !== undefined && !next.startsWith('--') && ['repo', 'board', 'agents', 'npm-latest', 'plans', 'close-check', 'decisions', 'base'].includes(a.slice(2))) { out[a.slice(2)] = next; i++; } else out[a.slice(2)] = true;
   }
   return out;
 }
@@ -1202,10 +1324,14 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const args = parseArgs(process.argv.slice(2));
   if (args.selftest) process.exit(selftest());
   if (!args.board || !fs.existsSync(args.board)) {
-    console.error('usage: coord-scan.mjs --board <tickets.json> [--repo <main checkout>] [--agents <agents.json>] [--npm-latest <version>] [--plans <{"TCK-n": "plan.md"}>] [--close-check <file>] [--decisions <answered.json>] [--json] | --selftest');
+    console.error('usage: coord-scan.mjs --board <tickets.json> [--repo <main checkout>] [--base <ref>] [--agents <agents.json>] [--npm-latest <version>] [--plans <{"TCK-n": "plan.md"}>] [--close-check <file>] [--decisions <answered.json>] [--json] | --selftest');
+    process.exit(2);
+  }
+  if (args.base === true) {
+    console.error('coord-scan: --base needs a ref, such as origin/main');
     process.exit(2);
   }
   const plans = args.plans ? JSON.parse(fs.readFileSync(args.plans, 'utf8')) : {};
-  const result = scan({ repo: path.resolve(args.repo || process.cwd()), board: JSON.parse(fs.readFileSync(args.board, 'utf8')), agents: loadAgents(args.agents), npm: npmLatest(args['npm-latest']), plans, closeCheck: readCloseCheck(args['close-check']), decisions: readDecisions(args.decisions) });
+  const result = scan({ repo: path.resolve(args.repo || process.cwd()), board: JSON.parse(fs.readFileSync(args.board, 'utf8')), agents: loadAgents(args.agents), npm: npmLatest(args['npm-latest']), plans, closeCheck: readCloseCheck(args['close-check']), decisions: readDecisions(args.decisions), base: typeof args.base === 'string' ? args.base : null });
   console.log(args.json ? JSON.stringify(result, null, 2) : report(result));
 }
