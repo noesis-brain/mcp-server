@@ -154,7 +154,7 @@ describe('coordination tools → client', () => {
   });
   const run = (name: string, args: Record<string, unknown>) => handlers.get(name)!(args);
 
-  it('registers exactly these tools, and none that answers a card, reviews, changes the policy, pauses or continues', () => {
+  it('registers exactly these tools, and none that answers a card, reviews or changes the policy (a pause or continue is a coord_message kind: TCK-2000)', () => {
     expect([...handlers.keys()].sort()).toEqual([
       'coord_allocate_mcp_version', 'coord_answer_request', 'coord_conflicts', 'coord_decide', 'coord_decision_get', 'coord_decisions', 'coord_heartbeat', 'coord_inbox',
       'coord_lease', 'coord_leases', 'coord_message', 'coord_policy', 'coord_port', 'coord_report', 'coord_requests', 'coord_sessions',
@@ -162,9 +162,11 @@ describe('coordination tools → client', () => {
     // TCK-1926: coord_answer_request answers a session's question or plan (the server refuses an owner gate); it has no
     // decision, option or verdict field, so it cannot answer a card or review a call.
     for (const name of handlers.keys()) if (name !== 'coord_answer_request') expect(name).not.toMatch(/answer|review|approve|set_policy|force|pause|continue/);
-    expect(Object.keys(schemas.get('coord_answer_request')!).sort()).toEqual(['id', 'note', 'picks', 'plan', 'reason']);
-    // coord_message has no kind: it cannot send a pause or a continue.
-    expect(Object.keys(schemas.get('coord_message')!).sort()).toEqual(['as_chief', 'body', 'ticket', 'to_session']);
+    expect(Object.keys(schemas.get('coord_answer_request')!).sort()).toEqual(['id', 'note', 'picks', 'plan', 'reason', 'to_owner']);
+    // TCK-2000: coord_message has a kind, so the Chief may pause and continue every session (the server checks its role).
+    expect(Object.keys(schemas.get('coord_message')!).sort()).toEqual(['as_chief', 'body', 'kind', 'ticket', 'to_session']);
+    for (const ok of ['pause', 'continue', 'message']) expect(schemas.get('coord_message')!.kind.safeParse(ok).success, ok).toBe(true);
+    for (const bad of ['owner', 'stop', 'PAUSE']) expect(schemas.get('coord_message')!.kind.safeParse(bad).success, bad).toBe(false);
   });
 
   it('coord_decide sends the session, the actor and only the fields given', async () => {
@@ -241,6 +243,12 @@ describe('coordination tools → client', () => {
       ['coordAnswerRequest', 7, { session_id: SESSION, reason: 'The list is what the owner reads first.', picks: [{ labels: ['UpNext.tsx'] }] }],
       ['coordAnswerRequest', 8, { session_id: SESSION, reason: 'An owner step is in it.', plan: 'to_owner', note: 'It changes the MCP package.' }],
     ]);
+    // TCK-2000: any request, a question too, is handed to the owner with to_owner.
+    calls.length = 0;
+    await run('coord_answer_request', { id: 9, to_owner: true, note: 'The owner knows this file.', reason: 'Only the owner can tell.' });
+    expect(calls).toEqual([['coordAnswerRequest', 9, { session_id: SESSION, reason: 'Only the owner can tell.', to_owner: true, note: 'The owner knows this file.' }]]);
+    expect(schemas.get('coord_answer_request')!.to_owner.safeParse(false).success).toBe(false);
+    calls.length = 0;
     const schema = schemas.get('coord_answer_request')!;
     // The Chief never sends a plan back, never types an answer, and always says why.
     expect(schema.plan.safeParse('send_back').success).toBe(false);
@@ -336,6 +344,16 @@ describe('coordination tools → client', () => {
     process.env.CLAUDE_CODE_SESSION_ID = ` ${SESSION.toUpperCase()} `;
     await run('coord_message', { body: 'Rebase on main.', to_session: 'b2070484', ticket: 'TCK-1', as_chief: true });
     await run('coord_message', { body: 'Run /mcp.' });
+    // TCK-2000: the Chief pauses and continues every session; a pause needs no body.
+    await run('coord_message', { kind: 'pause', as_chief: true });
+    await run('coord_message', { kind: 'continue', as_chief: true, body: 'The owner restarted the sessions.' });
+    // Without as_chief the tool adds nothing: it forwards the call, and the server refuses it (409 OWNER_GATE).
+    await run('coord_message', { kind: 'continue' });
+    // A plain message still needs a body: refused before any call.
+    for (const args of [{}, { kind: 'message' }, { to_session: 'b2070484' }]) {
+      const res = await run('coord_message', args);
+      expect(res.isError, JSON.stringify(args)).toBe(true);
+    }
     await run('coord_inbox', { since: 12 });
     await run('coord_inbox', { session: 'other-session', limit: 5 });
     await run('coord_sessions', {});
@@ -344,6 +362,9 @@ describe('coordination tools → client', () => {
     expect(calls).toEqual([
       ['coordMessage', { body: 'Rebase on main.', to_session: 'b2070484', ticket: 'TCK-1', as_chief: true, from_session: SESSION }],
       ['coordMessage', { body: 'Run /mcp.', from_session: SESSION }],
+      ['coordMessage', { kind: 'pause', as_chief: true, from_session: SESSION }],
+      ['coordMessage', { body: 'The owner restarted the sessions.', kind: 'continue', as_chief: true, from_session: SESSION }],
+      ['coordMessage', { kind: 'continue', from_session: SESSION }],
       ['coordInbox', SESSION, { since: 12, limit: undefined }],
       ['coordInbox', 'other-session', { since: undefined, limit: 5 }],
       ['coordSessions'],
@@ -616,6 +637,13 @@ describe('a client refusal reaches the session through every tool', () => {
       const res = await handlers.get(name)!(a);
       expect(res.isError, name).toBe(true);
       expect(res.content[0].text, name).toContain('[CARD_REQUIRED]');
+    }
+    // TCK-2000: the server's refusal of a pause or continue (409 OWNER_GATE for a session that is not the Chief) reaches
+    // the caller as an error, with or without as_chief.
+    for (const a of [{ kind: 'pause' }, { kind: 'continue', as_chief: true }, { kind: 'pause', as_chief: false, body: 'x' }]) {
+      const res = await handlers.get('coord_message')!(a);
+      expect(res.isError, JSON.stringify(a)).toBe(true);
+      expect(res.content[0].text, JSON.stringify(a)).toContain('[CARD_REQUIRED]');
     }
   });
 });

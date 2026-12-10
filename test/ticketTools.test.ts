@@ -427,6 +427,16 @@ describe('noesis-mcp setup installs the ticket skill and the v3 conventions bloc
     fs.rmSync(home, { recursive: true, force: true });
   });
 
+  it("TCK-2000: the skill asks the session to post the owner's new input on delivered work, and never says the hook posts it", () => {
+    const template = fs.readFileSync(path.join(__dirname, '..', 'skill-templates', 'noesis-ticket.md'), 'utf8');
+    const bullet = template.split('\n').find((l) => l.startsWith('- **New input on delivered work (TCK-2000).**'));
+    expect(bullet).toBeDefined();
+    for (const part of ['`ready_to_merge` or `iterating`', 'post the user\'s request on the ticket with `backlog_post_message` (their own words, with the English corrected)', 'set the ticket to `iterating`', 'The ticket hook reminds you.']) {
+      expect(bullet, part).toContain(part);
+    }
+    expect(bullet).not.toMatch(/hook posts|posts it for you|posted automatically/i);
+  });
+
   it('writes commands/noesis-ticket.md and a v4 block with the tickets section and the bound-session procedure', async () => {
     process.env.HOME = home;
     vi.resetModules();

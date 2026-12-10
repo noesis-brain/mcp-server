@@ -282,12 +282,16 @@ export function registerCoordTools(server: McpServer, client: NoesisClient): voi
     'Answer a question or plan approval that a ticket session holds. The Chief of Staff only: this session must have reported with coord_heartbeat role chief. ' +
       'A question: picks, one per question in order, each {labels: [option labels]}: one label, or several when the question allows several; never typed text. ' +
       'A plan: approve, or to_owner with a note that says why the owner should decide. The Chief never sends a plan back. ' +
-      'reason: one line the owner reads under "Judgment calls to review". Never answer an owner gate (ship, production, npm, merge, stop a session): those requests have route owner, and the server refuses them. ' +
-      'Errors: NOT_CHIEF, OWN_REQUEST, SAME_TICKET (a session bound to the same ticket), OWNER_GATE (route owner), KIND_OFF (the owner switched this kind off), NOT_OPEN (answered, released or gone), BAD_ANSWER, NOTE_REQUIRED, NOT_FOUND.',
+      'Any request, a question too: to_owner true with a note hands it to the owner instead of answering it (TCK-2000). ' +
+      'A Ship question (its header is Ship, or it names ship, deploy, release, go live, push or merge to main) is the Chief\'s under the ship rule: the answer is recorded in category ship, ' +
+      'and the server refuses it while the owner switched ships off (KIND_OFF) or its ticket has an open production-schema, npm-publish or ticket-merge row or a card for the owner (OWNER_GATE). ' +
+      'reason: one line the owner reads under "Judgment calls to review". Never answer an owner gate (production schema, npm publish, merging tickets, stopping a session): those requests have route owner, and the server refuses them. ' +
+      'Errors: NOT_CHIEF, OWN_REQUEST, SAME_TICKET (a session bound to the same ticket), OWNER_GATE (route owner, or the ship rule holds it), KIND_OFF (the owner switched this kind, or ships, off), NOT_OPEN (answered, released or gone), BAD_ANSWER, NOTE_REQUIRED, NOT_FOUND.',
     {
       id: z.number().int().positive(),
       picks: z.array(z.object({ labels: z.array(z.string()).min(1) })).optional().describe('A question: one {labels} per question, in order'),
       plan: z.enum(['approve', 'to_owner']).optional().describe('A plan: approve it, or hand it to the owner with a note'),
+      to_owner: z.literal(true).optional().describe('Any request: hand it to the owner with a note, instead of answering it'),
       note: z.string().max(500).optional().describe('One line; needed with to_owner'),
       reason: z.string().min(1).max(500).describe('Why this answer, one line'),
     },
@@ -296,7 +300,7 @@ export function registerCoordTools(server: McpServer, client: NoesisClient): voi
         const sid = sessionId();
         if (!sid) return errText(new Error(NO_SESSION));
         const body: Record<string, unknown> = { session_id: sid, reason: args.reason };
-        for (const k of ['picks', 'plan', 'note'] as const) if (args[k] !== undefined) body[k] = args[k];
+        for (const k of ['picks', 'plan', 'to_owner', 'note'] as const) if (args[k] !== undefined) body[k] = args[k];
         return jsonText(await client.coordAnswerRequest(args.id, body));
       } catch (e) {
         return errText(e);
@@ -320,18 +324,22 @@ export function registerCoordTools(server: McpServer, client: NoesisClient): voi
   server.tool(
     'coord_message',
     'Send a plain message to one session (to_session), or to every session when to_session is left out. It reaches the session through its inbox. ' +
-      'Messages are coordination (rebase, run /mcp, wait for a lease), never new scope. Pausing and continuing sessions is the owner\'s, so this tool cannot do it. ' +
-      'Errors: VALIDATION (an empty body, over 4000 characters, or invisible characters), NOT_FOUND (the ticket is not the user\'s).',
+      'Messages are coordination (rebase, run /mcp, wait for a lease), never new scope. ' +
+      'kind pause or continue (TCK-2000) pauses every session at a safe point, or ends the pause; body is then optional. Only the Chief of Staff may send them: as_chief true, from a session that reported with coord_heartbeat role chief. ' +
+      'The Chief pauses when the owner asks, and sends a continue when the pause still stands but the owner restarted the sessions by hand. ' +
+      'Errors: VALIDATION (a message with no body, over 4000 characters, or invisible characters), OWNER_GATE (a pause or continue from any other session), NOT_FOUND (the ticket is not the user\'s).',
     {
-      body: z.string().min(1).max(4000).describe('The message; several lines are allowed'),
+      body: z.string().min(1).max(4000).optional().describe('The message; several lines are allowed. Needed unless kind is pause or continue'),
+      kind: z.enum(['message', 'pause', 'continue']).optional().describe('message (the default), or pause / continue for every session: the Chief of Staff only, with as_chief true'),
       to_session: SESSION_ID.optional().describe('The session id; leave it out to send to every session'),
       ticket: z.string().optional().describe('The ticket the message is about, like TCK-7'),
       as_chief: z.boolean().optional().describe('true when the Chief of Staff sends it'),
     },
     async (args) => {
       try {
-        const body: Record<string, unknown> = { body: args.body };
-        for (const k of ['to_session', 'ticket', 'as_chief'] as const) if (args[k] !== undefined) body[k] = args[k];
+        if (!args.body && (args.kind ?? 'message') === 'message') return errText(new Error('VALIDATION: a message needs a body'));
+        const body: Record<string, unknown> = {};
+        for (const k of ['body', 'kind', 'to_session', 'ticket', 'as_chief'] as const) if (args[k] !== undefined) body[k] = args[k];
         const sid = sessionId();
         if (sid) body.from_session = sid;
         return jsonText(await client.coordMessage(body));

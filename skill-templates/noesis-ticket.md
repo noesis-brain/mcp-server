@@ -105,6 +105,7 @@ This is the standard procedure, not a special case. When this session holds a ti
   2. Create the new ticket with `backlog_upsert_issue`. Its text is the user's own words for the new request.
   3. A short session: `backlog_bind(new key, switch: true)`, which releases the old ticket. A long session: `backlog_unbind` the old ticket and leave the new one for a new session, which binds it there.
 - **Not sure:** ask the user once.
+- **New input on delivered work (TCK-2000).** When the user types new input into a session whose ticket is at `ready_to_merge` or `iterating`, and it asks for a change or reports a problem (often after a manual test), first post the user's request on the ticket with `backlog_post_message` (their own words, with the English corrected), and set the ticket to `iterating`. The Chief of Staff and Live-Chat read the ticket, not this session. The ticket hook reminds you. A plain question, a "ship it" or an answer to the hook's own question is not new input.
 - **A closed ticket never moves.** If the bound ticket is `shipped`, `merged` or `dropped` and a new plan starts, release it or switch before you present the plan. The server refuses a status change, a bind or a refinement of a closed ticket (`TICKET_CLOSED`), and closing a ticket releases its binding.
 
 ## Merging two tickets

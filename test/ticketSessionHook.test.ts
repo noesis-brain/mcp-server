@@ -327,6 +327,29 @@ describe('ported from claude-config test/tck-session.test.js', () => {
     expect(r.ctx).toMatch(/status: planning/);
   });
 
+  it("TCK-2000: the owner's new input on delivered work (Ready to merge or Iterating) gets the reminder to post it on the ticket", async () => {
+    const say = async (status: string, promptText: string) => {
+      const home = sandbox();
+      seed(home, { ...BOUND, status });
+      requests.length = 0;
+      respond = statusReply();
+      const r = await run(home, { hook_event_name: 'UserPromptSubmit', permission_mode: 'default', prompt: promptText });
+      // The hook never posts the owner's prompt itself (NOT-do 8): no call at all here.
+      expect(requests, promptText).toEqual([]);
+      return r.ctx;
+    };
+    const NOTE = /post the owner's request on the ticket with mcp__noesis__backlog_post_message \(the owner's own words, with the English corrected\), then set TCK-12 to iterating/;
+    expect(await say('ready_to_merge', 'The Pause button does nothing when I press it.')).toMatch(NOTE);
+    expect(await say('ready_to_merge', 'x')).toMatch(/TCK-12 is at Ready to merge\./);
+    expect(await say('iterating', 'Please make the badge red.')).toMatch(/TCK-12 is at Iterating\./);
+    for (const status of ['planning', 'implementing', 'deploying', 'created']) expect(await say(status, 'The Pause button does nothing.'), status).not.toMatch(NOTE);
+    for (const text of [
+      '/cc-loop resume', '  /noesis-ticket status', '<task-notification>\n<task-id>b1</task-id>\n</task-notification>', '<local-command-stdout>ok</local-command-stdout>',
+      '<teammate-message from="tck-7">rebased</teammate-message>', '<cross-session-message from="chief">hi</cross-session-message>',
+      'Chief of Staff: the owner answered your card #194 (A).', 'ship it', 'Merge it to main', '   ',
+    ]) expect(await say('ready_to_merge', text), text).not.toMatch(NOTE);
+  });
+
   it('RED: a prompt OUTSIDE plan mode never moves ready_to_implement back to planning', async () => {
     const home = sandbox();
     seed(home, { ...BOUND, status: 'ready_to_implement' });
@@ -606,10 +629,18 @@ describe('TCK-1835: forward only, closed tickets, re-check, plan-mode line, conf
       seed(home, { ...BOUND, status });
       const r = await run(home, { hook_event_name: 'UserPromptSubmit', permission_mode: 'plan', prompt: 'plan something' });
       const lines = r.ctx.split('\n');
-      expect(lines).toHaveLength(3);
+      // TCK-2000: at Iterating or Ready to merge the owner's prompt is new input too; in plan mode that line asks only
+      // for the post on the ticket, and leaves the status to the new-plan line.
+      const delivered = status === 'iterating' || status === 'ready_to_merge';
+      expect(lines).toHaveLength(delivered ? 4 : 3);
       expect(lines[2]).toMatch(new RegExp(`A new plan while TCK-12 is ${status}`));
       expect(lines[2]).toMatch(/New work in a bound session/);
       expect(lines[2]).toMatch(/set TCK-12 to planning first/);
+      if (delivered) {
+        expect(lines[3]).toMatch(/post the owner's request on the ticket with mcp__noesis__backlog_post_message/);
+        expect(lines[3]).toMatch(/the line above says which status to set for the new plan/);
+        expect(lines[3]).not.toMatch(/set TCK-12 to iterating/);
+      }
     });
   }
 
@@ -1717,6 +1748,31 @@ describe('TCK-1890: the Chief of Staff — inbox, pause flag, heartbeat, warn-on
     expect(resumed.ctx).not.toMatch(/PAUSED/);
     writeState(home, { ...readState(home), inboxAt: Date.now() - 61_000 });
     expect((await run(home, read, ON)).ctx).not.toMatch(/\[coord\]/);
+  });
+
+  it('TCK-2000: the [coord] lines name who paused and who ended the pause: the Chief of Staff or the owner', async () => {
+    const home = boundHome();
+    box = { messages: [], cursor: 0, pause: { paused: true, since: '2026-12-10T05:00:00Z', message_id: 7, body: 'The owner closes the lid.', by: 'chief' } };
+    const r = await run(home, prompt, ON);
+    expect(r.ctx).toMatch(/\[coord\] PAUSED by the Chief of Staff since 2026-12-10T05:00:00Z: The owner closes the lid\./);
+    expect(readState(home).pause).toMatchObject({ message_id: 7, by: 'chief' });
+    // The next read that brings the same pause repeats it, with its sender.
+    writeState(home, { ...readState(home), inboxAt: Date.now() - 61_000 });
+    expect((await run(home, read, ON)).ctx).toMatch(/PAUSED by the Chief of Staff/);
+    // The Chief's continue says the Chief ended it.
+    box = { messages: [], cursor: 0, pause: { paused: false, since: '2026-12-10T05:20:00Z', message_id: 8, body: 'Continue.', by: 'chief' } };
+    writeState(home, { ...readState(home), inboxAt: Date.now() - 61_000 });
+    expect((await run(home, read, ON)).ctx).toMatch(/\[coord\] The Chief of Staff ended the pause: continue where you stopped\./);
+    // The owner's pause and continue name the owner; a pause with no sender is the owner's.
+    for (const [by, who] of [['owner', 'the owner'], [undefined, 'the owner']] as const) {
+      const h = boundHome();
+      box = { messages: [], cursor: 0, pause: { paused: true, since: 't', message_id: 9, body: 'Wait.', ...(by ? { by } : {}) } };
+      expect((await run(h, prompt, ON)).ctx).toContain(`[coord] PAUSED by ${who} since t: Wait.`);
+      expect('by' in readState(h).pause).toBe(false);
+      box = { messages: [], cursor: 0, pause: { paused: false, since: 't2', message_id: 10, body: 'Go.', ...(by ? { by } : {}) } };
+      writeState(h, { ...readState(h), inboxAt: Date.now() - 61_000 });
+      expect((await run(h, read, ON)).ctx).toContain('[coord] The owner ended the pause: continue where you stopped.');
+    }
   });
 
   it('TCK-2000: a turn end reports idle, running while background work is live, or paused; SessionEnd reports gone, never at /clear', async () => {

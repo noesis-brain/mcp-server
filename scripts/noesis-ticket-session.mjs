@@ -757,6 +757,31 @@ function answerNote(sessionId, answer) {
   return null; // free text: Claude reads it and acts on it
 }
 
+/**
+ * A prompt the owner typed (TCK-2000): not a slash command, and not a machine message. A task notification, a local
+ * command, a reminder or a message from another session starts with a tag, and the Chief of Staff's messages start with
+ * "Chief of Staff:".
+ */
+const MACHINE_PROMPT_RE = /^\s*(?:<[a-z][\w-]*[\s>]|Chief of Staff:)/i;
+export function ownerTyped(prompt) {
+  const t = String(prompt ?? '').trim();
+  return t.length > 0 && !t.startsWith('/') && !MACHINE_PROMPT_RE.test(t);
+}
+
+/** The ticket statuses at which the owner tests delivered work and may type new input instead of "ship it" (TCK-2000). */
+const NEW_INPUT_STATUSES = ['ready_to_merge', 'iterating'];
+
+/**
+ * The reminder for the owner's new input on delivered work (TCK-2000, AC14). The session posts the request itself: the
+ * hook never posts the owner's prompt. In plan mode the new-plan line above it says which status to set, so this one
+ * asks only for the post.
+ */
+const newInputNote = (entry, plan = false) =>
+  `[tck-session] ${entry.key} is at ${entry.status === 'ready_to_merge' ? 'Ready to merge' : 'Iterating'}. If this prompt asks for a change or reports a problem, ` +
+  `first post the owner's request on the ticket with mcp__noesis__backlog_post_message (the owner's own words, with the English corrected)` +
+  (plan ? '; the line above says which status to set for the new plan. ' : `, then set ${entry.key} to iterating with mcp__noesis__backlog_set_status. `) +
+  'The Chief of Staff and Live-Chat read the ticket, not this session. A plain question, a "ship it" or an answer to your own question is not new input.';
+
 const shipNote = (entry) =>
   `The owner asked to ship. The ship steps for ${entry.key}: set it to deploying (mcp__noesis__backlog_set_status), merge and push, verify the live deployment, then set it to shipped — shipped only after the live check.`;
 
@@ -1208,20 +1233,23 @@ async function coordCheck(sessionId, cwd, entry, now = Date.now()) {
   }
   // The pause ends only on evidence: every read answered, or an answer carries a continue newer than the
   // pause. A read that failed may be the one that carries the pause, so until then the pause stands.
+  // TCK-2000: the line names who paused or continued: the owner, or the Chief of Staff (the server's pause.by).
+  const sender = (by) => (by === 'chief' ? 'the Chief of Staff' : 'the owner');
   const pausedLine = (pp) =>
-    `[coord] PAUSED by the owner${pp.since ? ` since ${oneLine(pp.since, 40)}` : ''}: ${oneLine(pp.body || 'pause at a safe point', COORD_BODY_MAX)} ` +
+    `[coord] PAUSED by ${sender(pp.by)}${pp.since ? ` since ${oneLine(pp.since, 40)}` : ''}: ${oneLine(pp.body || 'pause at a safe point', COORD_BODY_MAX)} ` +
     'Finish the step you are in, save the loop state, start nothing new (no commit, push, publish or long run), and wait: read mcp__noesis__coord_inbox again until a continue arrives.';
   const stored = st.pause && typeof st.pause === 'object' ? st.pause : null;
   if (pause && pause.paused === true && !(stored && stored.message_id > pause.message_id)) {
     lines.push(pausedLine(pause));
     st.paused = true;
-    st.pause = { message_id: pause.message_id, since: oneLine(pause.since, 40), body: oneLine(pause.body, COORD_BODY_MAX) };
+    st.pause = { message_id: pause.message_id, since: oneLine(pause.since, 40), body: oneLine(pause.body, COORD_BODY_MAX), ...(pause.by === 'chief' ? { by: 'chief' } : {}) };
   } else if (st.paused) {
     const continued = pause && pause.paused === false && pause.message_id > ((stored && stored.message_id) || 0);
     // Every read answering ends the pause only when none of them still reports one (an older pause
     // that another id carries, after the set of ids changed, is still a pause).
     if (continued || (allAnswered && !(pause && pause.paused === true))) {
-      lines.push('[coord] The owner ended the pause: continue where you stopped.');
+      const who = continued ? sender(pause.by) : 'the owner';
+      lines.push(`[coord] ${who.charAt(0).toUpperCase()}${who.slice(1)} ended the pause: continue where you stopped.`);
       st.paused = false;
       delete st.pause;
     } else {
@@ -2108,8 +2136,10 @@ async function decideTicket(p, sw) {
       other && other !== entry.key
         ? `\nThe prompt hands over ${other} while this session holds ${entry.key}: bind ${other} with switch: true only if the owner means to move this session to it.`
         : '';
-    const ship = SHIP_PHRASE.test(String(p.prompt || '')) && !isClosed(entry.status) ? `\n${shipNote(entry)}` : '';
-    return out(event, reminder(entry, plan) + switchNote + ship);
+    const shipping = SHIP_PHRASE.test(String(p.prompt || ''));
+    const ship = shipping && !isClosed(entry.status) ? `\n${shipNote(entry)}` : '';
+    const newInput = !shipping && NEW_INPUT_STATUSES.includes(entry.status) && ownerTyped(p.prompt) ? `\n${newInputNote(entry, plan)}` : '';
+    return out(event, reminder(entry, plan) + switchNote + ship + newInput);
   }
 
   if (event === 'PreToolUse') {

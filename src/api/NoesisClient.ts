@@ -1843,7 +1843,7 @@ export class NoesisClient {
     return this.requestWithCode('POST', `/api/mcp/coordination/requests/${encodeURIComponent(String(id))}/answer`, body);
   }
 
-  /** A plain message to one session, or to every session. Pause and continue are the owner's (409 OWNER_GATE). */
+  /** A plain message to one session, or to every session; or a pause or continue from the Chief of Staff (TCK-2000). Any other session's pause or continue is 409 OWNER_GATE. */
   async coordMessage(body: Record<string, unknown>): Promise<any> {
     return this.requestWithCode('POST', '/api/mcp/coordination/messages', body);
   }
