@@ -700,7 +700,7 @@ describe('the /noesis-chief skill ships in this package (TCK-1890)', () => {
     // The whole wake bullet, in step 3: when SendMessage fails, the owner wakes the session; the Chief never answers the card.
     const step3 = template.slice(template.indexOf('### 3. The rules'), template.indexOf('### 3b.'));
     expect(step3).toContain("- `wake` (C17, TCK-1983): the owner answered the card of a stopped loop after that session last read its inbox. When the action's `name` is a name `ListAgents` shows, send its `line` with `SendMessage` to that name: a message wakes an idle session. Add the key to `done.json` only when `SendMessage` succeeded. Otherwise write the session and the card in the report: the owner wakes that session by hand.\n");
-    expect(template).toContain('Every 10 seconds it also reads\nthe cards the owner answered, and a newly answered one wakes this session the same way (TCK-1983):\nyour pass then wakes the stopped loop that the card concerns (step 3, `wake`).');
+    expect(template).toContain('A newly\nanswered card wakes you the same way (TCK-1983): your pass then wakes the stopped loop that the card concerns (step 3,\n`wake`).');
     expect(template).toContain('Also each stopped loop (a C17 row whose loop has stopped) that has a card waiting for the owner, found with `coord_decisions` and `status: "pending"`');
     // What the text says is what the scripts do: the scan takes --decisions, and the rules turn such a row into a wake.
     const rules = await import('../scripts/coord-rules.mjs');
@@ -855,7 +855,8 @@ describe('the /noesis-chief skill ships in this package (TCK-1890)', () => {
       "argument-hint: \"[watch | close | start <ticket keys or words>] [--repo <main checkout>]\"",
       "The Chief view's Up next shows this order. A pick is a suggestion: you start only the tickets the owner hands you (step 5b).",
       "- Start no session (step 5b needs the server's `start` category): list the start queue in the report instead. The queue does not keep watch mode on.",
-      "After the pass, if any ticket is active or the start queue holds tickets, start the scan watcher once:",
+      "After the pass, if any ticket is active or the start queue holds tickets, start the scan watcher as a background task",
+      "(the Bash tool's `run_in_background`):",
       "2. When the start queue holds tickets, or `coord-start.mjs list` has a row whose ticket is still open, run step 5b too: a ship or a free slot may let the next ticket start.",
       "3. **What I did.** One line per message sent, per version handed out, per question or plan answered, per session started and per pull of the main checkout, with the rule.",
       "4. **Started sessions.** Each row of `coord-start.mjs list`: the ticket, its session, its state and what needs the owner. Then each ticket still in the start queue, with what it waits for. It waits for a free slot, a named ticket's ship, the owner's card, or a reason the owner must fix.",
@@ -902,11 +903,14 @@ describe('the scan watcher ships in this package (TCK-1890)', () => {
     expect(r.stdout).toMatch(/(\d+)\/\1 passed/);
   });
 
-  it('wakes the Chief with the line /noesis-chief watch mode answers, and the template starts it the way it parses', async () => {
+  it('wakes the Chief by exiting, never by typing (TCK-2000), and the template starts it the way it parses', async () => {
     const mod = await import('../scripts/coord-watch.mjs');
-    expect(mod.WAKE_LINE).toBe('/noesis-chief watch');
+    expect('WAKE_LINE' in mod).toBe(false);
+    expect(mod.parseArgs(['--wake', '--chief-pid', '42', '--repo', '/r'])).toMatchObject({ wake: true, chiefPid: 42, repo: '/r' });
     expect(template).toContain('`ScheduleWakeup` with 1800 seconds and the prompt `/noesis-chief watch`');
-    expect(template).toContain('S=<repo>/md-manager-mcp-server/scripts\nnode $S/coord-watch.mjs --start --chief-pid $PPID --repo <repo>');
+    expect(template).toContain('S=<repo>/md-manager-mcp-server/scripts\nnode $S/coord-watch.mjs --wake --chief-pid $PPID --repo <repo>');
+    expect(template).toContain("(the Bash tool's `run_in_background`)");
+    expect(template).not.toContain('coord-watch.mjs --start');
     expect(template).toContain('There is no scan watcher in this mode: use only the `ScheduleWakeup` wake of Watch mode.');
     expect(mod.ACTIVE_STATUSES).toEqual(['planning', 'ready_to_implement', 'implementing', 'iterating', 'ready_to_merge', 'deploying']);
   });
@@ -918,14 +922,15 @@ describe('the scan watcher ships in this package (TCK-1890)', () => {
       "- The report's Ship order part comes from the scan's C1 lines, because `coord_leases` needs the server.",
       "`components`. A Planning ticket with no session bound also waits to start, so step 5 ranks it\nwith these fields.",
       "(the list gives only `link_count`: read the ticket's `links[].first` with `mcp__noesis__backlog_get` and its key).",
-      "`/noesis-chief watch` into this session, but only when this session is idle: never at a question\nor a permission prompt, and never while the owner has paused the sessions. It stops when this session ends, and it starts nothing while another\nwatcher serves a live Chief.",
+      "`$PPID` in the Bash tool is this session's Claude Code process. The watcher types nothing into any terminal (TCK-2000).",
+      "It saves what it saw in `~/.claude/coord/watch-state.json`, so the watcher you start after each pass wakes you\nat once for a change made while none ran.",
       "`priority`, `size`, `created_at`, `refined_text`, `refined_at`, `open_question_count`,",
     ]) expect(template).toContain(sentence);
   });
 
   it('refuses to run without the Chief pid, before it reads any API setting', () => {
     const env = { ...process.env, NOESIS_API_URL: 'http://127.0.0.1:9', NOESIS_API_TOKEN: 'dead' };
-    for (const argv of [['--once'], ['--once', '--chief-pid', '1'], ['--start']]) {
+    for (const argv of [['--once'], ['--once', '--chief-pid', '1'], ['--wake'], ['--wake', '--chief-pid', '1']]) {
       const r = spawnSync(process.execPath, [watcher, ...argv], { encoding: 'utf8', timeout: 30_000, env });
       expect(r.status, argv.join(' ')).toBe(2);
       expect(r.stderr).toContain('--chief-pid <the Chief session pid> is required');

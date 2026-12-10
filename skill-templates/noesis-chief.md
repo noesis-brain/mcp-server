@@ -396,22 +396,23 @@ and `/noesis-chief close` closes a finished session you started like any other.
 
 ## Watch mode
 
-After the pass, if any ticket is active or the start queue holds tickets, start the scan watcher once:
+After the pass, if any ticket is active or the start queue holds tickets, start the scan watcher as a background task
+(the Bash tool's `run_in_background`):
 
 ```bash
 S=<repo>/md-manager-mcp-server/scripts
-node $S/coord-watch.mjs --start --chief-pid $PPID --repo <repo>
+node $S/coord-watch.mjs --wake --chief-pid $PPID --repo <repo>
 ```
 
-`$PPID` in the Bash tool is this session's Claude Code process. The watcher opens its own iTerm2
-tab, because macOS lets only a process with a terminal drive iTerm2, and goes back to this tab.
-Every 5 minutes it scans, and every 10 seconds it reads the questions and plans that wait. When the scan
-changes, or a new question or plan on your route arrives, it posts the scan and types
-`/noesis-chief watch` into this session, but only when this session is idle: never at a question
-or a permission prompt, and never while the owner has paused the sessions. It stops when this session ends, and it starts nothing while another
-watcher serves a live Chief. It has no model, so it costs no tokens. Every 10 seconds it also reads
-the cards the owner answered, and a newly answered one wakes this session the same way (TCK-1983):
-your pass then wakes the stopped loop that the card concerns (step 3, `wake`). Also call
+`$PPID` in the Bash tool is this session's Claude Code process. The watcher types nothing into any terminal (TCK-2000).
+Every 5 minutes it scans, and every 10 seconds it reads the questions and plans that wait and the cards the owner
+answered. When the scan changes, a new question or plan on your route arrives, or the owner answers a card, it posts
+the scan, prints one line that names the change (`CHANGE: …`) and exits: the task's notification wakes you. A newly
+answered card wakes you the same way (TCK-1983): your pass then wakes the stopped loop that the card concerns (step 3,
+`wake`). It saves what it saw in `~/.claude/coord/watch-state.json`, so the watcher you start after each pass wakes you
+at once for a change made while none ran. Every 5 minutes it also reports your heartbeat (running, role chief), so the
+Chief view keeps showing you. It prints `GONE: …` and exits when this session ends. It has no model, so it costs no
+tokens. Start a new one after every pass. Also call
 `ScheduleWakeup` with 1800 seconds and the prompt `/noesis-chief watch`: that wake comes when
 nothing changes, or when the watcher is not running. On a wake:
 1. Run steps 0–3c again (`done.json` keeps the rules from repeating). Step 0 comes first: a paused wake only reports `paused` and waits.

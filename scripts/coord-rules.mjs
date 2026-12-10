@@ -7,9 +7,11 @@
 //     npm install, the next free phase number) or a lease or allocation step. It never makes a card.
 //   - a JUDGMENT is recorded with coord_decide and its rubric: in observe mode it does not wait and
 //     goes to the owner's review list (who rebases, which ticket ships first, a cleanup).
-//   - an OWNER GATE always waits as a Decision Card: the ship order (C1), a second live session on a
-//     ticket that ships (C1), a production schema apply (C6), an npm publish (C7), and merging two
-//     tickets that share a worktree (C13).
+//   - an OWNER GATE always waits as a Decision Card: a second live session on a ticket that ships (C1), a
+//     production schema apply (C6), an npm publish (C7), and merging two tickets that share a worktree (C13).
+//   - the ship lane (C1) is a judgment call in category ship (TCK-2000): its decide carries no card, so the
+//     owner's ship policy decides; it carries `cardIfRequired`, the card the Chief sends only when the server
+//     answers CARD_REQUIRED (ships switched off, or the order is above the level the Chief may decide alone).
 //
 //   - C20 (can a session close?): an `ask-close` for each session the Chief may ask "Can I close the
 //     session?" (coord-close.mjs ask --session <id> --by-message, then SendMessage); a note for each
@@ -86,7 +88,8 @@ function sessionOf(scan, key) {
  *              ticket has no session becomes a note, so it never goes to everyone
  *   allocate   {what: 'mcp-version', ticket, inBranches}   (inBranches: every version a ticket's branch
  *              or the main checkout holds, sorted; the server cannot see them, so the next version skips them)
- *   decide     {category, rubric, choice, reason, ticket, evidence, card?}   (a judgment or an owner gate)
+ *   decide     {category, rubric, choice, reason, ticket, evidence, card?, cardIfRequired?}   (a judgment or an owner gate;
+ *              cardIfRequired: send it as the card only when coord_decide answers CARD_REQUIRED)
  *   note       {text}   (a rule that needs no step: logged once in the report)
  *   ask-close  {to_session, name, ticket}   (C20: ask that session "Can I close the session?" once)
  *   close-tabs {ids, tickets}   (C20: close these sure-orphan loop tabs, after the cleanup decide)
@@ -330,13 +333,14 @@ export function rulesFor(scan, done = []) {
     push({ kind: 'C1', a: 'ship-lane', b: byNum.join(',') }, 'decide', {
       type: 'decide', category: 'ship', rubric: ONE_WAY(['production']), ticket: rec,
       choice: `Ship ${lane.join(', then ')}`, reason: `${lane.length} tickets wait to ship; one ship at a time, each verified on production before the next`, evidence: byNum.slice(0, 10),
-      card: {
+      // TCK-2000: no card up front. The owner's ship policy decides; this card goes only when the server asks for one.
+      cardIfRequired: {
         question: lane.length === 2 ? `${byNum[0]} and ${byNum[1]} both wait to ship. Which one ships first?` : lane.length <= 6 ? `${lane.length} tickets wait to ship: ${byNum.join(', ')}. In which order should they ship?` : `${lane.length} tickets wait to ship. In which order should they ship?`,
         recommended: 'A',
         reason: why,
         options,
         blocks: lane.slice(0, 20).map((key) => ({ key })),
-        whyNotDecided: 'a ship to production is always the owner\'s decision',
+        whyNotDecided: 'the owner\'s ship policy asks for the owner\'s choice here',
         proof: byNum.slice(0, 10),
       },
     });
@@ -422,20 +426,26 @@ function selftest() {
   };
   const gates = rulesFor(shipScan).filter((a) => a.type === 'decide' && a.card);
   const gate = (category) => gates.find((d) => d.category === category);
-  eq('rules: the ship lane, a second session, a schema apply and a publish are owner gates with cards', gates.map((d) => [d.category, d.ticket, d.rubric.reversible, d.card.blocks.map((b) => b.key)]), [
-    ['stop-session', 'TCK-10', false, ['TCK-10']], ['prod-schema', 'TCK-9', false, ['TCK-9']], ['mcp-publish', 'TCK-10', false, ['TCK-10']], ['ship', 'TCK-9', false, ['TCK-9', 'TCK-10']],
+  eq('rules: a second session, a schema apply and a publish are owner gates with cards', gates.map((d) => [d.category, d.ticket, d.rubric.reversible, d.card.blocks.map((b) => b.key)]), [
+    ['stop-session', 'TCK-10', false, ['TCK-10']], ['prod-schema', 'TCK-9', false, ['TCK-9']], ['mcp-publish', 'TCK-10', false, ['TCK-10']],
   ]);
+  // TCK-2000 (AC11): the ship lane no longer forces a card. Its decide goes without one; the owner's ship policy decides,
+  // and the card it carries goes only when the server answers CARD_REQUIRED.
+  const laneAct = rulesFor(shipScan).find((a) => a.type === 'decide' && a.category === 'ship');
+  eq('rules: the ship lane is a ship judgment with no card, and a card ready for CARD_REQUIRED', [laneAct.card, laneAct.ticket, laneAct.rubric.reversible, laneAct.cardIfRequired.blocks.map((b) => b.key), laneAct.cardIfRequired.whyNotDecided],
+    [undefined, 'TCK-9', false, ['TCK-9', 'TCK-10'], "the owner's ship policy asks for the owner's choice here"]);
   // TCK-2000: a publish the ticket's own Ship question already asks for gets a note, not a second card.
   const asked = rulesFor({ conflicts: [{ ...shipScan.conflicts[3], evidence: { ...shipScan.conflicts[3].evidence, shipQuestion: true } }] });
   eq('rules: a publish row marked shipQuestion makes a note, never a card', [asked.filter((a) => a.type === 'decide').length, asked.filter((a) => a.type === 'note').map((a) => a.text)], [0, ['TCK-10: MCP change. Its Ship question already asks the owner for the publish, so no card.']]);
-  const laneCard = (conflicts) => rulesFor({ conflicts }).find((a) => a.category === 'ship');
-  eq('rules: the ticket with fewer conflicts ships first; a tie goes to the lower number', [gate('ship').card.options[0].label, laneCard([shipScan.conflicts[0]]).card.options[0].label], ['Ship TCK-9 first, then TCK-10', 'Ship TCK-9 first, then TCK-10']);
+  // The lane's card is its cardIfRequired: these checks read it as `card`.
+  const laneCard = (conflicts) => { const a = rulesFor({ conflicts }).find((x) => x.category === 'ship'); return a && { ...a, card: a.cardIfRequired }; };
+  eq('rules: the ticket with fewer conflicts ships first; a tie goes to the lower number', [laneAct.cardIfRequired.options[0].label, laneCard([shipScan.conflicts[0]]).card.options[0].label], ['Ship TCK-9 first, then TCK-10', 'Ship TCK-9 first, then TCK-10']);
   eq('rules: with more conflicts on the lower number, the other ships first', laneCard([shipScan.conflicts[0], { kind: 'C3', a: 'TCK-9', b: 'TCK-12', detail: 'x' }, { kind: 'C3', a: 'TCK-9', b: 'TCK-13', detail: 'x' }]).card.options[0].label, 'Ship TCK-10 first, then TCK-9');
   eq('rules: a second session: the bound one keeps the ticket', gate('stop-session').card.options[0].label, 'Only s10 ships; stop the others');
   // Three tickets wait to ship: one card for the lane, not three pairwise cards.
   const pair = (a, b) => ({ kind: 'C1', severity: 'high', a, b, detail: 'both wait to ship', evidence: {} });
   const three = rulesFor({ conflicts: [pair('TCK-9', 'TCK-10'), pair('TCK-9', 'TCK-11'), pair('TCK-10', 'TCK-11'), { kind: 'C3', a: 'TCK-9', b: 'TCK-12', detail: 'x' }] });
-  const ships = three.filter((a) => a.category === 'ship');
+  const ships = three.filter((a) => a.category === 'ship').map((d) => ({ ...d, card: d.cardIfRequired }));
   eq('rules: three tickets in the lane get ONE ship card, keyed by the lane, blocking all three', ships.map((d) => [d.key, d.card.blocks.map((b) => b.key), d.card.options.map((o) => o.label)]), [[
     'C1|ship-lane|TCK-9,TCK-10,TCK-11|decide', ['TCK-10', 'TCK-11', 'TCK-9'], ['Ship in this order: TCK-10, TCK-11, TCK-9', 'Ship only TCK-10 now', 'Hold every ship for now'],
   ]]);
@@ -455,7 +465,7 @@ function selftest() {
   // No live session is bound: the first one is kept, and the choice names the same session as the card.
   const unbound = rulesFor({ conflicts: [{ kind: 'C1', severity: 'high', a: 'TCK-10', b: 'sessions', detail: '2 live sessions', evidence: { sessions: ['zz-11111', 'aa-22222', 'mm-33333'], bound: 'gone-0000' } }] })[0];
   eq('rules: with no bound session the first is kept; the choice and the card agree', [unbound.choice, unbound.card.options[0].label, unbound.card.options[0].ifChosen], ['Only zz-11111 ships TCK-10; stop aa-22222, mm-33333', 'Only zz-11111 ships; stop the others', 'aa-22222, mm-33333 stop before the ship']);
-  eq('rules: the bound session is kept in the choice too; a two-ticket lane can hold; the ship decision names the first ticket to ship', [gate('stop-session').choice, gate('ship').card.options.length, laneCard([shipScan.conflicts[0], { kind: 'C3', a: 'TCK-9', b: 'TCK-12', detail: 'x' }, { kind: 'C3', a: 'TCK-9', b: 'TCK-13', detail: 'x' }]).ticket], ['Only s10 ships TCK-10; stop aaaaaaaa', 3, 'TCK-10']);
+  eq('rules: the bound session is kept in the choice too; a two-ticket lane can hold; the ship decision names the first ticket to ship', [gate('stop-session').choice, laneAct.cardIfRequired.options.length, laneCard([shipScan.conflicts[0], { kind: 'C3', a: 'TCK-9', b: 'TCK-12', detail: 'x' }, { kind: 'C3', a: 'TCK-9', b: 'TCK-13', detail: 'x' }]).ticket], ['Only s10 ships TCK-10; stop aaaaaaaa', 3, 'TCK-10']);
   eq('rules: a C1 with one ticket and no session list is a note', rulesFor({ conflicts: [{ kind: 'C1', severity: 'high', a: 'TCK-10', b: 'x', detail: 'odd', evidence: {} }] }).map((a) => a.type), ['note']);
   const orphan = rulesFor({ conflicts: [{ kind: 'C10', severity: 'low', a: 'pid-4242', b: '', detail: 'node (pid 4242) listens on 5701', evidence: { pid: 4242 } }] });
   eq('rules: an orphan server is a cleanup judgment with no ticket and no card', orphan.map((a) => [a.type, a.category, a.ticket, Boolean(a.card)]), [['decide', 'cleanup', null, false]]);
@@ -471,7 +481,7 @@ function selftest() {
     !(Array.isArray(card.proof) && card.proof.length >= 1 && card.proof.length <= 10 && card.proof.every(proofOk)) && 'proof',
     ...card.options.map((o, i) => (Array.from(o.ifChosen).length > 600 || Array.from(o.undo).length > 300) && `option ${i} length`),
   ].filter(Boolean);
-  eq('rules: every card fits the card rules (words, options, recommendation, why, proof)', [...gates, ...ships, big, huge, c6, unbound, ...acts.filter((a) => a.card)].map((d) => cardProblems(d.card)), [[], [], [], [], [], [], [], [], [], []]);
+  eq('rules: every card fits the card rules (words, options, recommendation, why, proof)', [...gates, { card: laneAct.cardIfRequired }, ...ships, big, huge, c6, unbound, ...acts.filter((a) => a.card)].map((d) => cardProblems(d.card)), [[], [], [], [], [], [], [], [], [], []]);
   const again = rulesFor(scan, acts.map((a) => a.key));
   eq('rules: an action already done is not repeated', again, []);
   eq('rules: the same conflict twice in one scan acts once', rulesFor({ tickets: scan.tickets, conflicts: [scan.conflicts[0], scan.conflicts[0]] }).length, 1);
@@ -539,7 +549,7 @@ function selftest() {
   eq('rules dead: a session with no ticket or a bad ticket is marked with ticket null, and a missing name is null', [rulesFor({ dead: [{ ...dead1, ticket: null }] })[0].ticket, rulesFor({ dead: [{ ...dead1, ticket: 'TCK-x' }] })[0].ticket, rulesFor({ dead: [{ ...dead1, name: undefined }] })[0].name, rulesFor({ dead: [{ ...dead1, name: 7 }] })[0].name, rulesFor({ dead: [{ ...dead1, name: { x: 1 } }] })[0].name], [null, null, null, null, null]);
   eq('rules dead: an entry with no session id or a bad one gives no action; a scan with no list gives none', [rulesFor({ dead: [{ ...dead1, sessionId: '../x' }, { ...dead1, sessionId: undefined }, null, 'x'] }).length, rulesFor({}).length, rulesFor({ dead: 'x' }).length, rulesFor({ dead: { sessionId: D, ticket: null } }).length, rulesFor({ dead: 5 }).length], [0, 0, 0, 0, 0]);
   eq('rules dead: two dead sessions make two actions, in the scan\'s order', rulesFor({ dead: [dead1, { ...dead1, sessionId: 'd2d2d2d2-0000-4000-8000-000000000002', ticket: null }] }).map((x) => x.session), [D, 'd2d2d2d2-0000-4000-8000-000000000002']);
-  eq('rules dead: the ship lane order does not change with dead sessions', laneCard([shipScan.conflicts[0]]).card.options[0].label, rulesFor({ ...shipScan, conflicts: [shipScan.conflicts[0]], dead: [dead1, dead1] }).find((a) => a.card).card.options[0].label);
+  eq('rules dead: the ship lane order does not change with dead sessions', laneCard([shipScan.conflicts[0]]).card.options[0].label, rulesFor({ ...shipScan, conflicts: [shipScan.conflicts[0]], dead: [dead1, dead1] }).find((a) => a.category === 'ship').cardIfRequired.options[0].label);
   console.log(failed ? `${failed} FAILED` : 'all passed');
   return failed ? 1 : 0;
 }
