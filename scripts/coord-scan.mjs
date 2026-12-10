@@ -4,7 +4,7 @@
 //
 //   node coord-scan.mjs --board <tickets.json> [--repo <main checkout>] [--base <ref>] [--agents <agents.json>]
 //                       [--npm-latest <version>] [--plans <plans.json>] [--close-check <file>]
-//                       [--decisions <answered.json>] [--json]
+//                       [--decisions <answered.json>] [--requests <requests.json>] [--json]
 //   node coord-scan.mjs --selftest
 //
 // --board is the Jot board as `backlog_get` returns it ({"issues": [...]} or a plain array). The
@@ -338,6 +338,32 @@ const namedBy = (planned, file) => planned.some((p) => (p.endsWith('/') ? file.s
 
 // ── C17: a stopped loop whose card the owner answered (TCK-1983) ────────────
 
+// ── C7: a publish the ticket's own Ship question already asks for (TCK-2000) ────────
+
+/** The open requests and the sessions the Chief or the watcher saved (`{"requests": [...], "sessions": [...]}`, as
+ *  coord_requests and coord_sessions answer); null when no file is named or it does not parse. */
+export function readRequests(file) {
+  if (typeof file !== 'string') return null;
+  try {
+    const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return j && typeof j === 'object' && !Array.isArray(j) ? { requests: Array.isArray(j.requests) ? j.requests : [], sessions: Array.isArray(j.sessions) ? j.sessions : [] } : null;
+  } catch { return null; }
+}
+
+/**
+ * Whether a ticket's session holds an open Ship question: an open request of the ticket with a question headed Ship,
+ * or a live session of the ticket waiting at a dialog whose first question is headed Ship (its wait reads "Ship: …").
+ * That question already asks the owner for the publish, so a second card for it only repeats it (decision 335).
+ */
+export function shipQuestionOpen(key, input) {
+  if (!input) return false;
+  const isShip = (h) => typeof h === 'string' && h.trim().toLowerCase() === 'ship';
+  const asked = (input.requests || []).some((r) => r && r.status === 'open' && r.kind === 'question' && r.ticket === key
+    && Array.isArray(r.questions) && r.questions.some((q) => q && isShip(q.header)));
+  return asked || (input.sessions || []).some((s) => s && s.ticket === key && s.state !== 'gone' && s.waiting
+    && s.waiting.kind === 'question' && /^ship:/i.test(String(s.waiting.detail || '').trim()));
+}
+
 /** The answered decisions the Chief saved (`{"decisions": [...]}` or a list); null when no file is named or it does not parse. */
 export function readDecisions(file) {
   if (typeof file !== 'string') return null;
@@ -474,7 +500,7 @@ export function closeRows(saved, now = Date.now()) {
   return rows;
 }
 
-export function scan({ repo, board, agents, npm, plans = {}, withProcesses = true, listen = listeners, hot = (main) => hotLook({ repo: main }), closeCheck = null, decisions = null, inboxRead = inboxReadAt, now = Date.now(), base: baseGiven = null }) {
+export function scan({ repo, board, agents, npm, plans = {}, withProcesses = true, listen = listeners, hot = (main) => hotLook({ repo: main }), closeCheck = null, decisions = null, inboxRead = inboxReadAt, now = Date.now(), base: baseGiven = null, requests = null }) {
   const main = mainCheckout(repo);
   if (!main) throw new Error(`not a git repository: ${repo}`);
   const baseInfo = baseRef(main, baseGiven);
@@ -667,7 +693,7 @@ export function scan({ repo, board, agents, npm, plans = {}, withProcesses = tru
   for (const t of tickets) {
     if (t.status !== 'ready_to_merge') continue;
     if (t.phases.length) add('C6', 'high', t.key, 'prod-schema', `it ships ${t.phases.map((p) => path.basename(p)).join(', ')}; production needs that schema first, and the apply is the owner's`, { phases: t.phases, tables: t.tables });
-    if (t.mcp) add('C7', 'medium', t.key, 'npm-publish', `it changes the MCP package${t.mcp.version ? ` at version ${t.mcp.version}` : ''}; the npm publish is the owner's (npm login and 2FA)`, { publish: true, version: t.mcp.version || null, npmLatest: npm || null });
+    if (t.mcp) add('C7', 'medium', t.key, 'npm-publish', `it changes the MCP package${t.mcp.version ? ` at version ${t.mcp.version}` : ''}; the npm publish is the owner's (npm login and 2FA)`, { publish: true, version: t.mcp.version || null, npmLatest: npm || null, ...(shipQuestionOpen(t.key, requests) ? { shipQuestion: true } : {}) });
   }
 
   // C10: local servers by worktree (observe only: a cleanup is never decided here).
@@ -928,6 +954,30 @@ function selftest() {
     eq('C1: two live sessions in a shipping ticket\'s worktree (a folder inside it counts); not in a ticket still being built', rs.conflicts.filter((c) => c.kind === 'C1' && c.b === 'sessions').map((c) => [c.a, c.evidence.sessions, c.evidence.bound]), [['TCK-7', ['sid-7a', 'sid-7b'], 'sid-7a']]);
     eq('C6: a ticket ready to merge with a new migration file; not one already deploying, nor one still being built', rs.conflicts.filter((c) => c.kind === 'C6').map((c) => [c.a, c.b, c.evidence.phases]), [['TCK-1', 'prod-schema', ['scripts/phase75-one.sql']]]);
     eq('C7: a ticket ready to merge with an MCP change gets a publish gate; not one already deploying', rs.conflicts.filter((c) => c.kind === 'C7' && c.b === 'npm-publish').map((c) => [c.a, c.evidence.publish, c.evidence.version]), [['TCK-1', true, '2.11.1']]);
+    // TCK-2000: the ticket's own Ship question already asks for the publish; the row says so, and the rules write no card.
+    const pubOf = (requests) => scan({ repo: w2, board: shipBoard, agents: shipAgents, npm: '2.12.0', withProcesses: false, requests }).conflicts.filter((c) => c.kind === 'C7' && c.b === 'npm-publish').map((c) => [c.a, c.evidence.shipQuestion === true]);
+    const shipQ = (o) => ({ id: 1, status: 'open', kind: 'question', ticket: 'TCK-1', questions: [{ header: 'Ship', question: 'Ship TCK-1 now?', options: [] }], ...o });
+    const waitS = (o) => ({ session_id: 's1', ticket: 'TCK-1', state: 'waiting', waiting: { kind: 'question', detail: 'Ship: Ship TCK-1 now? It publishes 2.11.1 to npm.' }, ...o });
+    eq('C7: an open Ship request of the ticket, or its session waiting at a Ship dialog, marks the publish row',
+      [pubOf(null), pubOf({ requests: [shipQ({})], sessions: [] }), pubOf({ requests: [], sessions: [waitS({})] }), pubOf({ requests: [shipQ({ questions: [{ header: ' ship ', question: 'x', options: [] }] })], sessions: [] })],
+      [[['TCK-1', false]], [['TCK-1', true]], [['TCK-1', true]], [['TCK-1', true]]]);
+    eq('C7: not marked by an answered request, a plan, another header, another ticket, a gone session or another wait',
+      [shipQ({ status: 'answered' }), shipQ({ kind: 'plan' }), shipQ({ questions: [{ header: 'Scope', question: 'Ship the fix too?', options: [] }] }), shipQ({ ticket: 'TCK-2' })].map((r) => pubOf({ requests: [r], sessions: [] })[0][1])
+        .concat([waitS({ state: 'gone' }), waitS({ ticket: 'TCK-2' }), waitS({ waiting: { kind: 'plan', detail: 'Ship: x' } }), waitS({ waiting: { kind: 'question', detail: 'Scope: ship it too?' } })].map((w) => pubOf({ requests: [], sessions: [w] })[0][1])),
+      [false, false, false, false, false, false, false, false]);
+    // Look-alike headers (verifier round 1): only the header Ship counts, never one that starts with it or names it later.
+    eq('C7: not marked by a header that only looks like Ship, or a session that waits for nothing',
+      [shipQ({ questions: [{ header: 'Shipping', question: 'Which lane?', options: [] }] })].map((r) => pubOf({ requests: [r], sessions: [] })[0][1])
+        .concat([waitS({ waiting: { kind: 'question', detail: 'Shipping: which lane?' } }), waitS({ waiting: { kind: 'question', detail: 'Scope: Ready to ship: now?' } }), waitS({ state: 'running', waiting: null })].map((w) => pubOf({ requests: [], sessions: [w] })[0][1])),
+      [false, false, false, false]);
+    { const reqFile = path.join(root, 'requests.json'); fs.writeFileSync(reqFile, JSON.stringify({ requests: [shipQ({})], sessions: [] }));
+      const waitFile = path.join(root, 'waits.json'); fs.writeFileSync(waitFile, JSON.stringify({ requests: [], sessions: [waitS({})] }));
+      eq('C7: readRequests reads the saved file (requests and session waits); a missing or bad one is null', [Boolean(shipQuestionOpen('TCK-1', readRequests(reqFile))), Boolean(shipQuestionOpen('TCK-1', readRequests(waitFile))), readRequests(path.join(root, 'none.json')), readRequests(undefined)], [true, true, null, null]);
+      const sb = path.join(root, 'ship-board.json'); fs.writeFileSync(sb, JSON.stringify(shipBoard));
+      const sa = path.join(root, 'ship-agents.json'); fs.writeFileSync(sa, JSON.stringify(shipAgents));
+      const cliReq = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--board', sb, '--repo', w2, '--agents', sa, '--npm-latest', '2.12.0', '--requests', reqFile, '--json'], { encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: path.join(root, 'cfg-req'), COORD_HOT_SAMPLES: '' }, timeout: 120_000 });
+      let jr = null; try { jr = JSON.parse(cliReq.stdout); } catch { /* reported below */ }
+      eq('C7 CLI: --requests marks the publish row', jr && jr.conflicts.filter((c) => c.kind === 'C7' && c.b === 'npm-publish').map((c) => [c.a, c.evidence.shipQuestion === true]), [['TCK-1', true]]); }
     // The edges: a shipping ticket with ONE session (listed twice), a deploying ticket with two, a
     // shipping ticket with no worktree, one whose sessions are both in the main checkout, one that
     // shares TCK-1's worktree, and an MCP change with no version.
@@ -1236,7 +1286,7 @@ function selftest() {
       eq('C21 CLI: the scan looks for hot orphans on this machine and saves its samples to <Claude folder>/coord/cpu-samples.json', [Boolean(j && j.hot && j.hot.error === null && typeof j.hot.rows === 'number'), fs.existsSync(path.join(cfg20, 'coord', 'cpu-samples.json'))], [true, true]);
       eq('C21 CLI: the default look is on the main checkout of --repo (so ticket worktrees count)', j && j.hot && j.hot.repo, repo); }
     const watchSrc = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'coord-watch.mjs'), 'utf8');
-    eq('C20: the watcher runs this scan without --close-check, so it reads the same default file as the Chief', [watchSrc.includes("[path.join(HERE, 'coord-scan.mjs'), '--board', boardFile, '--repo', args.repo, '--json']"), watchSrc.includes('close-check')], [true, false]);
+    eq('C20: the watcher runs this scan without --close-check, so it reads the same default file as the Chief', [watchSrc.includes("[path.join(here, 'coord-scan.mjs'), '--board', boardFile, '--repo', repo, '--requests', requestsFile, '--json']"), watchSrc.includes('scanArgv(HERE, boardFile, args.repo, requestsFile)'), watchSrc.includes('close-check')], [true, true, false]);
 
     // TCK-2000: the base is origin/<branch>. The main checkout's own main lags behind it here, as on
     // 2026-12-06 (18 commits), when every ticket cut from origin/main showed main's newer files as its own.
@@ -1454,7 +1504,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (!a.startsWith('--')) continue;
     const next = argv[i + 1];
-    if (next !== undefined && !next.startsWith('--') && ['repo', 'board', 'agents', 'npm-latest', 'plans', 'close-check', 'decisions', 'base'].includes(a.slice(2))) { out[a.slice(2)] = next; i++; } else out[a.slice(2)] = true;
+    if (next !== undefined && !next.startsWith('--') && ['repo', 'board', 'agents', 'npm-latest', 'plans', 'close-check', 'decisions', 'base', 'requests'].includes(a.slice(2))) { out[a.slice(2)] = next; i++; } else out[a.slice(2)] = true;
   }
   return out;
 }
@@ -1463,7 +1513,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const args = parseArgs(process.argv.slice(2));
   if (args.selftest) process.exit(selftest());
   if (!args.board || !fs.existsSync(args.board)) {
-    console.error('usage: coord-scan.mjs --board <tickets.json> [--repo <main checkout>] [--base <ref>] [--agents <agents.json>] [--npm-latest <version>] [--plans <{"TCK-n": "plan.md"}>] [--close-check <file>] [--decisions <answered.json>] [--json] | --selftest');
+    console.error('usage: coord-scan.mjs --board <tickets.json> [--repo <main checkout>] [--base <ref>] [--agents <agents.json>] [--npm-latest <version>] [--plans <{"TCK-n": "plan.md"}>] [--close-check <file>] [--decisions <answered.json>] [--requests <requests.json>] [--json] | --selftest');
     process.exit(2);
   }
   if (args.base === true) {
@@ -1471,6 +1521,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     process.exit(2);
   }
   const plans = args.plans ? JSON.parse(fs.readFileSync(args.plans, 'utf8')) : {};
-  const result = scan({ repo: path.resolve(args.repo || process.cwd()), board: JSON.parse(fs.readFileSync(args.board, 'utf8')), agents: loadAgents(args.agents), npm: npmLatest(args['npm-latest']), plans, closeCheck: readCloseCheck(args['close-check']), decisions: readDecisions(args.decisions), base: typeof args.base === 'string' ? args.base : null });
+  const result = scan({ repo: path.resolve(args.repo || process.cwd()), board: JSON.parse(fs.readFileSync(args.board, 'utf8')), agents: loadAgents(args.agents), npm: npmLatest(args['npm-latest']), plans, closeCheck: readCloseCheck(args['close-check']), decisions: readDecisions(args.decisions), base: typeof args.base === 'string' ? args.base : null, requests: readRequests(args.requests) });
   console.log(args.json ? JSON.stringify(result, null, 2) : report(result));
 }

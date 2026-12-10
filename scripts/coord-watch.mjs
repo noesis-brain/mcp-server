@@ -164,6 +164,26 @@ export async function checkRequests(deps, state) {
 
 /** The open requests as the server lists them; anything but a list (a reply without `requests`) changes nothing. */
 export const REQUESTS_PATH = '/api/mcp/coordination/requests';
+export const SESSIONS_PATH = '/api/mcp/coordination/sessions';
+
+/**
+ * What the scan reads as --requests (TCK-2000): the open requests and the sessions, so a publish that the ticket's
+ * own Ship question already asks for gets a note, not a second card. A failed read gives an empty list: the scan
+ * then makes the card as before, the safe direction.
+ */
+export function requestsInput(reqs, sessions) {
+  const ok = (r, key) => (r && r.status === 'fulfilled' && r.value && Array.isArray(r.value[key]) ? r.value[key] : []);
+  return { requests: ok(reqs, 'requests'), sessions: ok(sessions, 'sessions') };
+}
+
+/** Both lists the scan reads as --requests, each read on its own: one that fails gives an empty list, never a failed scan. */
+export async function readScanInputs(call) {
+  const [reqs, sessions] = await Promise.allSettled([call('GET', REQUESTS_PATH), call('GET', SESSIONS_PATH)]);
+  return requestsInput(reqs, sessions);
+}
+
+/** The scan's command line: the board, the main checkout and the saved requests. C20 reads the Chief's saved check from its default file. */
+export const scanArgv = (here, boardFile, repo, requestsFile) => [path.join(here, 'coord-scan.mjs'), '--board', boardFile, '--repo', repo, '--requests', requestsFile, '--json'];
 export const requestsReader = (call) => async () => {
   const r = await call('GET', REQUESTS_PATH);
   return r ? r.requests : undefined;
@@ -380,11 +400,13 @@ async function realDeps(args, cfg) {
   const dir = path.join(os.homedir(), '.claude', 'coord');
   fs.mkdirSync(dir, { recursive: true });
   const boardFile = path.join(dir, `watch-board-${args.chiefPid}.json`); // one file per Chief
+  const requestsFile = path.join(dir, `watch-requests-${args.chiefPid}.json`);
   return {
     listIssues: async (status) => (await call('GET', `/api/mcp/backlog/issues?status=${status}`)).issues || [],
     scan: async (board) => {
       fs.writeFileSync(boardFile, JSON.stringify(board));
-      const r = spawnSync(process.execPath, [path.join(HERE, 'coord-scan.mjs'), '--board', boardFile, '--repo', args.repo, '--json'], { encoding: 'utf8', timeout: 300_000, maxBuffer: 64 * 1024 * 1024 });
+      fs.writeFileSync(requestsFile, JSON.stringify(await readScanInputs(call)));
+      const r = spawnSync(process.execPath, scanArgv(HERE, boardFile, args.repo, requestsFile), { encoding: 'utf8', timeout: 300_000, maxBuffer: 64 * 1024 * 1024 });
       if (r.status !== 0) throw new Error(`coord-scan exit ${r.status}: ${(r.stderr || '').slice(0, 200)}`);
       return JSON.parse(r.stdout);
     },
@@ -626,6 +648,16 @@ async function selftest() {
   const asked2 = [];
   const reader = requestsReader(async (method, p) => (asked2.push(`${method} ${p}`), { requests: [{ id: 3 }] }));
   eq('requests: the reader asks the Chief\'s MCP route and returns its list', [await reader(), asked2], [[{ id: 3 }], ['GET /api/mcp/coordination/requests']]);
+  // TCK-2000: the scan reads the open requests and the sessions, so a publish the Ship question already asks for gets no card.
+  const ok = (value) => ({ status: 'fulfilled', value });
+  eq('scan input: the requests and the sessions as the server lists them', requestsInput(ok({ requests: [{ id: 1 }] }), ok({ sessions: [{ session_id: 's' }] })), { requests: [{ id: 1 }], sessions: [{ session_id: 's' }] });
+  eq('scan input: a failed or odd read is an empty list (the card is made as before)', requestsInput({ status: 'rejected', reason: new Error('503') }, ok({ sessions: 'x' })), { requests: [], sessions: [] });
+  const inputCalls = [];
+  eq('scan input: both lists are read from the Chief\'s MCP routes', [await readScanInputs(async (m, p) => (inputCalls.push(`${m} ${p}`), p.endsWith('/requests') ? { requests: [{ id: 2 }] } : { sessions: [{ session_id: 'x' }] })), inputCalls.sort()],
+    [{ requests: [{ id: 2 }], sessions: [{ session_id: 'x' }] }, ['GET /api/mcp/coordination/requests', 'GET /api/mcp/coordination/sessions']]);
+  eq('scan input: one list that fails to read is empty, and the other is kept', await readScanInputs(async (m, p) => { if (p.endsWith('/sessions')) throw new Error('HTTP 503'); return { requests: [{ id: 3 }] }; }), { requests: [{ id: 3 }], sessions: [] });
+  eq('scan input: the watcher saves both lists before each scan', fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').includes('fs.writeFileSync(requestsFile, JSON.stringify(await readScanInputs(call)));'), true);
+  eq('scan input: the scan gets the saved requests and no other input', scanArgv('/h', '/b.json', '/repo', '/r.json').slice(1), ['--board', '/b.json', '--repo', '/repo', '--requests', '/r.json', '--json']);
   eq('requests: a reply without the list is no list (it changes nothing)', await requestsReader(async () => ({}))(), undefined);
   // The needle is built from two parts, so this line itself never matches it: only realDeps' line can.
   eq('requests: the real watcher uses this reader', fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').includes(['    openRequests', ': requestsReader(call),'].join('')), true);

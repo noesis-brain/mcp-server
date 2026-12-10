@@ -181,7 +181,10 @@ export function rulesFor(scan, done = []) {
         toTicket(c, later, `Migration number clash: ${c.detail}. Rename your file to the next free number when you ship.`);
         break;
       case 'C7':
-        if (c.evidence && c.evidence.publish === true && isTicket(c.a)) {
+        // The ticket's own Ship question already asks for the publish (TCK-2000): a card would only repeat it.
+        if (c.evidence && c.evidence.publish === true && c.evidence.shipQuestion === true && isTicket(c.a)) {
+          push(c, 'note', { type: 'note', text: `${c.a}: ${c.detail}. Its Ship question already asks the owner for the publish, so no card.` });
+        } else if (c.evidence && c.evidence.publish === true && isTicket(c.a)) {
           const v = c.evidence.version ? `version ${c.evidence.version}` : 'the new version';
           push(c, 'decide', {
             type: 'decide', category: 'mcp-publish', rubric: ONE_WAY(['npm']), ticket: c.a,
@@ -408,6 +411,9 @@ function selftest() {
   eq('rules: the ship lane, a second session, a schema apply and a publish are owner gates with cards', gates.map((d) => [d.category, d.ticket, d.rubric.reversible, d.card.blocks.map((b) => b.key)]), [
     ['stop-session', 'TCK-10', false, ['TCK-10']], ['prod-schema', 'TCK-9', false, ['TCK-9']], ['mcp-publish', 'TCK-10', false, ['TCK-10']], ['ship', 'TCK-9', false, ['TCK-9', 'TCK-10']],
   ]);
+  // TCK-2000: a publish the ticket's own Ship question already asks for gets a note, not a second card.
+  const asked = rulesFor({ conflicts: [{ ...shipScan.conflicts[3], evidence: { ...shipScan.conflicts[3].evidence, shipQuestion: true } }] });
+  eq('rules: a publish row marked shipQuestion makes a note, never a card', [asked.filter((a) => a.type === 'decide').length, asked.filter((a) => a.type === 'note').map((a) => a.text)], [0, ['TCK-10: MCP change. Its Ship question already asks the owner for the publish, so no card.']]);
   const laneCard = (conflicts) => rulesFor({ conflicts }).find((a) => a.category === 'ship');
   eq('rules: the ticket with fewer conflicts ships first; a tie goes to the lower number', [gate('ship').card.options[0].label, laneCard([shipScan.conflicts[0]]).card.options[0].label], ['Ship TCK-9 first, then TCK-10', 'Ship TCK-9 first, then TCK-10']);
   eq('rules: with more conflicts on the lower number, the other ships first', laneCard([shipScan.conflicts[0], { kind: 'C3', a: 'TCK-9', b: 'TCK-12', detail: 'x' }, { kind: 'C3', a: 'TCK-9', b: 'TCK-13', detail: 'x' }]).card.options[0].label, 'Ship TCK-10 first, then TCK-9');
