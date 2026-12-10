@@ -12,11 +12,15 @@
 // - the scan (coord-scan.mjs), every --interval seconds: a changed result is posted as the whole picture of the
 //   conflicts (the same call as the coord_report tool), and wakes the Chief;
 // - TCK-1926: the questions and plan approvals that wait on the Chief's route: a new one wakes the Chief;
-// - TCK-1983: the cards the owner answered: a new one wakes the Chief, whose pass wakes the stopped loop it concerns.
+// - TCK-1983: the cards the owner answered: a new one wakes the Chief, whose pass wakes the stopped loop it concerns;
+// - TCK-2000: a pause or a continue, a session that starts running while a pause stands, a session that starts waiting
+//   (also one with no ticket), a ticket's status (read every 30 s while a ticket is at Deploying), origin/main
+//   (`git ls-remote` every minute), and the scan's dead sessions. Before each scan it fetches origin (20 s, no password
+//   prompt), except while a ship holds its lease.
 // What it saw is saved after every tick in ~/.claude/coord/watch-state.json (COORD_WATCH_STATE for tests; '' saves
 // nothing). A new start reads that file, so a change made while no watcher ran wakes the Chief at once. Without the
 // file, the first read of each list only sets the baseline, because the Chief has just made its own pass.
-// Every HEARTBEAT_MS it reports the Chief's heartbeat (running, role chief) with the Chief's session id and folder from
+// Every HEARTBEAT_MS it reports the Chief's heartbeat (role chief; paused while the pause stands, otherwise running) with the Chief's session id and folder from
 // `claude agents --json`, so the Chief view does not show a Chief that waits on its watcher as stale. It exits when the
 // Chief's process ends. The Chief is named by the pid of its Claude Code process (`$PPID` in its Bash tool).
 
@@ -37,7 +41,9 @@ const BOARD_FIELDS = ['key', 'work_status', 'work_status_at', 'bound_session_id'
 export function fingerprint(scan) {
   const conflicts = (scan.conflicts || []).map((c) => `${c.kind}|${c.a}|${c.b || ''}|${c.severity}`);
   const tickets = (scan.tickets || []).map((t) => `${t.key}|${t.status || t.work_status || ''}`);
-  return [...new Set([...conflicts, ...tickets])].sort();
+  // TCK-2000: a dead session of this computer (the scan's own list, never a conflict row) wakes the Chief to mark it gone.
+  const dead = (Array.isArray(scan.dead) ? scan.dead : []).filter((d) => d && typeof d.sessionId === 'string').map((d) => `dead|${d.sessionId}`);
+  return [...new Set([...conflicts, ...tickets, ...dead])].sort();
 }
 
 /** The lines that appeared and the lines that went away between two fingerprints. */
@@ -65,8 +71,11 @@ export function ticksPerScan(intervalSeconds) {
  */
 export async function step(deps, state) {
   let scan;
+  state.lists = null; // TCK-2000: the board this scan read; checkBoard reuses it instead of listing again
   try {
-    scan = await deps.scan(boardOf(await Promise.all(ACTIVE_STATUSES.map((s) => deps.listIssues(s)))));
+    const lists = await Promise.all(ACTIVE_STATUSES.map((s) => deps.listIssues(s)));
+    state.lists = lists;
+    scan = await deps.scan(boardOf(lists));
   } catch (e) {
     return { error: String((e && e.message) || e) };
   }
@@ -132,6 +141,28 @@ export async function readScanInputs(call) {
 
 /** The scan's command line: the board, the main checkout and the saved requests. C20 reads the Chief's saved check from its default file. */
 export const scanArgv = (here, boardFile, repo, requestsFile) => [path.join(here, 'coord-scan.mjs'), '--board', boardFile, '--repo', repo, '--requests', requestsFile, '--json'];
+/** The pause the Chief's inbox reports (TCK-2000): one message of the Chief's own inbox, which reading never changes. */
+export const pauseReader = (call, sessionOf) => async () => {
+  const r = await call('GET', `/api/mcp/coordination/inbox?session=${encodeURIComponent(sessionOf())}&limit=1`);
+  return r && r.pause && typeof r.pause === 'object' ? r.pause : null;
+};
+/** The sessions as the server lists them (TCK-2000); anything but a reply with `sessions` gives undefined. */
+export const sessionsReader = (call) => async () => {
+  const r = await call('GET', SESSIONS_PATH);
+  return r ? r.sessions : undefined;
+};
+/**
+ * The Chief's session id, from `claude agents --json` by its pid (TCK-2000). It is looked up until found and then kept,
+ * so the watcher does not run `claude agents` every tick. Until then it is `chief-pid-<pid>`, whose inbox still gets the
+ * pause sent to every session.
+ */
+export function chiefSessionOf(pid, list = agentsList) {
+  let found = null;
+  return () => {
+    if (!found) found = sessionIdIn(list(), pid);
+    return found || `chief-pid-${pid}`;
+  };
+}
 export const requestsReader = (call) => async () => {
   const r = await call('GET', REQUESTS_PATH);
   return r ? r.requests : undefined;
@@ -172,18 +203,121 @@ export function changesOf(out) {
   if (out.scan && out.scan.changed) c.push(`the scan changed (+${out.scan.added.length} -${out.scan.gone.length})`);
   if (out.requests) c.push(`${out.requests.fresh.length} new question(s) or plan(s) on the Chief's route`);
   if (out.answered) c.push(`${out.answered.fresh.length} card(s) answered by the owner`);
+  if (out.pause) c.push(out.pause.paused ? `the sessions were paused (by ${out.pause.by || 'the owner'})` : `the pause ended (by ${out.pause.by || 'the owner'})`);
+  if (out.runningWhilePaused) c.push(`${out.runningWhilePaused.length} session(s) run although the pause stands: ${out.runningWhilePaused.join(', ')}`);
+  if (out.waits) c.push(`${out.waits.length} session(s) started waiting: ${out.waits.join(', ')}`);
+  if (out.statuses) c.push(`a ticket's status changed: ${out.statuses.join(', ')}`);
+  if (out.main) c.push(`origin/main moved to ${out.main.slice(0, 8)}`);
   return c;
 }
 
-/** One 10-second tick: a scan on every `every`-th tick, then a read of the requests and of the answered cards. `changes` lists what wakes the Chief. */
+/** How often the slower reads run, in 10-second ticks: the board while a ticket is at Deploying (30 s), origin/main (60 s). */
+export const DEPLOY_BOARD_TICKS = 3;
+export const REMOTE_TICKS = 6;
+
+/**
+ * The pause (TCK-2000): `state.pauseId` is the newest pause or continue the Chief's inbox reports. A new one wakes the
+ * Chief. While the pause stands, a session that reports `running` and was not running at the last read wakes it too (the
+ * owner restarted it by hand, or it ignores the pause). Each list is read on its own: a failed read of one changes
+ * nothing, and never hides the other. The first read sets the baseline.
+ */
+export async function checkPause(deps, state) {
+  if (!deps.pause || !deps.sessions) return null;
+  const [pr, sr] = await Promise.allSettled([deps.pause(), deps.sessions()]);
+  const pause = pr.status === 'fulfilled' ? pr.value : null;
+  const sessions = sr.status === 'fulfilled' ? sr.value : null;
+  const out = {};
+  if (pause && typeof pause === 'object') {
+    const id = Number.isInteger(pause.message_id) ? pause.message_id : 0;
+    const known = state.pauseId;
+    state.pauseId = id;
+    state.paused = pause.paused === true;
+    if (Number.isInteger(known) && id !== known && id > 0) out.pause = { paused: pause.paused === true, by: pause.by === 'chief' ? 'the Chief of Staff' : 'the owner' };
+  }
+  if (Array.isArray(sessions)) {
+    const running = sessions.filter((s) => s && s.state === 'running' && typeof s.session_id === 'string' && s.role !== 'chief').map((s) => s.session_id).sort();
+    const knownRunning = state.running;
+    state.running = running;
+    if (state.paused && Array.isArray(knownRunning)) {
+      const fresh = running.filter((sid) => !knownRunning.includes(sid));
+      if (fresh.length) out.runningWhilePaused = fresh;
+    }
+    // A session that started waiting, with or without a ticket: its wait's start is new.
+    const waits = sessions.filter((s) => s && s.waiting && typeof s.waiting.since === 'string' && s.state !== 'gone').map((s) => `${s.session_id}|${s.waiting.since}`).sort();
+    const knownWaits = state.waits;
+    state.waits = waits;
+    if (Array.isArray(knownWaits)) {
+      const fresh = waits.filter((w) => !knownWaits.includes(w)).map((w) => w.split('|')[0]);
+      if (fresh.length) out.waits = fresh;
+    }
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+/**
+ * The tickets' statuses (TCK-2000): on every scan tick (from the board the scan read), and every DEPLOY_BOARD_TICKS while
+ * a ticket is at Deploying, so the Chief verifies a deploy within half a minute. A changed status wakes the Chief. The
+ * first read sets the baseline; a failed read changes nothing.
+ */
+export async function checkBoard(deps, state, scanTick) {
+  const deploying = state.statuses && Object.values(state.statuses).includes('deploying');
+  let lists;
+  if (scanTick) {
+    lists = state.lists;
+    state.lists = null;
+    if (!lists) return null;
+  } else {
+    if (!(deploying && state.ticks % DEPLOY_BOARD_TICKS === 0)) return null;
+    try {
+      lists = await Promise.all(ACTIVE_STATUSES.map((s) => deps.listIssues(s)));
+    } catch {
+      return null;
+    }
+  }
+  const statuses = {};
+  for (const i of lists.flat()) if (i && typeof i.key === 'string') statuses[i.key] = i.work_status;
+  const known = state.statuses;
+  state.statuses = statuses;
+  if (!known || typeof known !== 'object') return null;
+  const changed = [...new Set([...Object.keys(known), ...Object.keys(statuses)])].filter((k) => known[k] !== statuses[k]).sort();
+  return changed.length ? changed.map((k) => `${k} ${known[k] || 'new'} -> ${statuses[k] || 'not active'}`) : null;
+}
+
+/** origin/main (TCK-2000): `git ls-remote` every REMOTE_TICKS; a new commit wakes the Chief. A failed read changes nothing. */
+export async function checkMain(deps, state) {
+  if (!deps.remoteHead || state.ticks % REMOTE_TICKS !== 0) return null;
+  let sha;
+  try {
+    sha = await deps.remoteHead();
+  } catch {
+    return null;
+  }
+  if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) return null;
+  const known = state.main;
+  state.main = sha;
+  return typeof known === 'string' && known !== sha ? sha : null;
+}
+
+/** One 10-second tick: a scan on every `every`-th tick (after a fetch), then the other reads. `changes` lists what wakes the Chief. */
 export async function tick(deps, state, every) {
   const out = {};
-  if (state.ticks % every === 0) out.scan = await step(deps, state);
+  const scanTick = state.ticks % every === 0;
+  if (scanTick) {
+    // TCK-2000: the scan measures against origin/main, so fetch it first; never while a ship holds its lease.
+    if (deps.fetch) await deps.fetch().catch(() => null);
+    out.scan = await step(deps, state);
+  }
+  const statuses = await checkBoard(deps, state, scanTick);
+  if (statuses) out.statuses = statuses;
+  const main = await checkMain(deps, state);
+  if (main) out.main = main;
   state.ticks++;
   const asked = await checkRequests(deps, state);
   if (asked) out.requests = asked;
   const answered = await checkAnswered(deps, state);
   if (answered) out.answered = answered;
+  const paused = await checkPause(deps, state);
+  if (paused) Object.assign(out, paused);
   const changes = changesOf(out);
   if (changes.length) out.changes = changes;
   return out;
@@ -197,9 +331,20 @@ export const stateFile = () => (process.env.COORD_WATCH_STATE !== undefined ? pr
 const idList = (v) => (Array.isArray(v) && v.every((x) => Number.isInteger(x)) ? v : undefined);
 
 /** The state a watcher starts from: what the last watcher saw, so a change since then wakes the Chief at once. */
+const textList = (v) => (Array.isArray(v) && v.every((x) => typeof x === 'string') ? v : undefined);
+
 export function startState(saved) {
-  const last = saved && Array.isArray(saved.last) && saved.last.every((x) => typeof x === 'string') ? saved.last : null;
-  return { last, requests: idList(saved && saved.requests), answered: idList(saved && saved.answered), ticks: 0 };
+  const s = saved && typeof saved === 'object' ? saved : {};
+  const last = Array.isArray(s.last) && s.last.every((x) => typeof x === 'string') ? s.last : null;
+  const out = { last, requests: idList(s.requests), answered: idList(s.answered), ticks: 0 };
+  // TCK-2000 (AC16): what the other triggers saw.
+  if (Number.isInteger(s.pauseId)) out.pauseId = s.pauseId;
+  if (typeof s.paused === 'boolean') out.paused = s.paused;
+  if (textList(s.running)) out.running = s.running;
+  if (textList(s.waits)) out.waits = s.waits;
+  if (s.statuses && typeof s.statuses === 'object' && !Array.isArray(s.statuses) && Object.values(s.statuses).every((v) => typeof v === 'string')) out.statuses = s.statuses;
+  if (typeof s.main === 'string' && /^[0-9a-f]{40}$/.test(s.main)) out.main = s.main;
+  return out;
 }
 
 /** The saved state, or null when there is none or it cannot be read. */
@@ -218,9 +363,40 @@ export function saveState(state, file = stateFile(), now = Date.now()) {
   if (!file) return false;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ savedAt: new Date(now).toISOString(), last: state.last, requests: state.requests ?? null, answered: state.answered ?? null }));
+  fs.writeFileSync(tmp, JSON.stringify({
+    savedAt: new Date(now).toISOString(), last: state.last, requests: state.requests ?? null, answered: state.answered ?? null,
+    pauseId: state.pauseId ?? null, paused: state.paused ?? null, running: state.running ?? null, waits: state.waits ?? null,
+    statuses: state.statuses ?? null, main: state.main ?? null,
+  }));
   fs.renameSync(tmp, file);
   return true;
+}
+
+/**
+ * Whether a ship holds its lease (TCK-2000): then the watcher does not fetch, so it never moves origin refs under a ship.
+ * An expired lease holds nothing. An unreadable list counts as held (the safe direction: no fetch).
+ */
+export function shipLeaseHeld(leases) {
+  const list = leases && Array.isArray(leases.leases) ? leases.leases : null;
+  if (!list) return true;
+  return list.some((l) => l && l.resource === 'ship' && l.expired !== true);
+}
+
+/** git with a 20-second limit, and never a password prompt (TCK-2000). */
+export const gitOptions = () => ({ encoding: 'utf8', timeout: 20_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+
+/** origin/main's commit, read with `git ls-remote` (no fetch, no ref moved), or null. */
+export function remoteMain(repo, run = spawnSync) {
+  const r = run('git', ['-C', repo, 'ls-remote', 'origin', 'refs/heads/main'], gitOptions());
+  return r && r.status === 0 ? String(r.stdout || '').split(/\s/)[0] || null : null;
+}
+
+/** `git fetch origin` before a scan, so the scan measures against today's origin/main; skipped while a ship holds its lease. */
+export async function fetchOrigin(repo, readLeases, run = spawnSync) {
+  const leases = await Promise.resolve().then(readLeases).catch(() => null);
+  if (shipLeaseHeld(leases)) return false;
+  const r = run('git', ['-C', repo, 'fetch', '-q', 'origin'], gitOptions());
+  return !!r && r.status === 0;
 }
 
 // ---- The Chief's heartbeat (TCK-2000) ----
@@ -228,15 +404,17 @@ export function saveState(state, file = stateFile(), now = Date.now()) {
 const SESSION_ID_RE = /^[A-Za-z0-9._:-]{1,100}$/;
 
 /**
- * The heartbeat the watcher sends for the Chief: its session id and folder from `claude agents --json`, state running,
- * role chief, this machine. No note: the server keeps the one the Chief wrote. Null when the Chief is not listed.
+ * The heartbeat the watcher sends for the Chief: its session id and folder from `claude agents --json`, role chief,
+ * this machine, and state `paused` while the pause stands (TCK-2000), otherwise `running`. No note: the server keeps the
+ * one the Chief wrote. Null when the Chief is not listed.
  */
-export function heartbeatBody(agents, pid, host) {
+export function heartbeatBody(agents, pid, host, paused = false) {
   const row = (Array.isArray(agents) ? agents : []).find((a) => a && a.pid === pid);
   if (!row || typeof row.sessionId !== 'string' || !SESSION_ID_RE.test(row.sessionId)) return null;
   return {
     session_id: row.sessionId,
-    state: 'running',
+    // TCK-2000: while the pause stands, the Chief is paused too; a `running` beat would hide that on the Chief view.
+    state: paused === true ? 'paused' : 'running',
     role: 'chief',
     machine: String(host).slice(0, 100),
     ...(typeof row.cwd === 'string' && row.cwd ? { cwd: row.cwd.slice(0, 500) } : {}),
@@ -305,11 +483,16 @@ async function realDeps(args, cfg) {
     openRequests: requestsReader(call),
     // TCK-1983: the answered cards; a new one wakes the Chief, whose pass wakes the stopped loop it concerns.
     answeredDecisions: decisionsReader(call),
+    // TCK-2000 (AC16): the pause the Chief's inbox reports, the sessions, origin/main, and a fetch before each scan.
+    pause: pauseReader(call, chiefSessionOf(args.chiefPid)),
+    sessions: sessionsReader(call),
+    remoteHead: async () => remoteMain(args.repo),
+    fetch: async () => fetchOrigin(args.repo, () => call('GET', '/api/mcp/coordination/leases')),
     // TCK-2000: the Chief's heartbeat, so a Chief that waits on its watcher is not shown as stale.
-    heartbeat: async () => {
-      const body = heartbeatBody(agentsList(), args.chiefPid, os.hostname());
+    heartbeat: async (paused) => {
+      const body = heartbeatBody(agentsList(), args.chiefPid, os.hostname(), paused);
       if (!body) return null;
-      if (args.dryRun) return console.error(`[dry-run] would report the Chief ${body.session_id} running`);
+      if (args.dryRun) return console.error(`[dry-run] would report the Chief ${body.session_id} ${body.state}`);
       return call('POST', '/api/mcp/coordination/sessions/heartbeat', body);
     },
   };
@@ -350,7 +533,7 @@ export async function watch(args, deps, io = { alive, now: () => Date.now(), sle
     if (beatAt === null || io.now() - beatAt >= HEARTBEAT_MS) {
       beatAt = io.now();
       try {
-        await deps.heartbeat();
+        await deps.heartbeat(state.paused === true);
       } catch (e) {
         io.log(`${stamp()} heartbeat failed: ${(e && e.message) || e}`);
       }
@@ -403,6 +586,7 @@ async function selftest() {
   eq('fingerprint: conflicts and ticket statuses, sorted, once each', fingerprint({ conflicts: [c('C4', 'TCK-2', 'TCK-1'), c('C4', 'TCK-2', 'TCK-1')], tickets: [t('TCK-1', 'implementing')] }), ['C4|TCK-2|TCK-1|medium', 'TCK-1|implementing']);
   eq('fingerprint: a severity change is a change', diffScans(fingerprint({ conflicts: [c('C2', 'TCK-1', 'TCK-2', 'low')] }), fingerprint({ conflicts: [c('C2', 'TCK-1', 'TCK-2', 'high')] })).changed, true);
   eq('diff: added and gone', diffScans(['a', 'b'], ['b', 'c']), { changed: true, added: ['c'], gone: ['a'] });
+  eq('fingerprint: a dead session of this computer is a change (the Chief marks it gone); a row with no id is not', diffScans(fingerprint({ tickets: [t('TCK-1', 'implementing')] }), fingerprint({ tickets: [t('TCK-1', 'implementing')], dead: [{ sessionId: 'sess-9' }, { pid: 3 }, null] })), { changed: true, added: ['dead|sess-9'], gone: [] });
   eq('diff: same lines in another order is no change', diffScans(['a', 'b'], ['b', 'a']).changed, false);
   eq('board: only the scanner fields, nulls for missing ones', boardOf([[{ key: 'TCK-1', work_status: 'planning', title: 'x' }], []]).issues[0], { key: 'TCK-1', work_status: 'planning', work_status_at: null, bound_session_id: null, branch: null, worktree: null, pinned_at: null, priority: null, open_question_count: null });
   eq('ticks: a scan every interval, in 10-second ticks, at least one', [ticksPerScan(300), ticksPerScan(60), ticksPerScan(1)], [30, 6, 1]);
@@ -513,7 +697,8 @@ async function selftest() {
     const file = path.join(root, 'coord', 'watch-state.json');
     eq('saved state: none yet is null; the start state then waits for its first reads', [readSaved(file), startState(readSaved(file))], [null, { last: null, ticks: 0 }]);
     const seen = { last: ['TCK-1|implementing'], requests: [5], answered: [194], ticks: 7 };
-    eq('saved state: written whole', [saveState(seen, file, Date.parse('2026-12-10T08:00:00Z')), JSON.parse(fs.readFileSync(file, 'utf8'))], [true, { savedAt: '2026-12-10T08:00:00.000Z', last: ['TCK-1|implementing'], requests: [5], answered: [194] }]);
+    const none = { pauseId: null, paused: null, running: null, waits: null, statuses: null, main: null };
+    eq('saved state: written whole', [saveState(seen, file, Date.parse('2026-12-10T08:00:00Z')), JSON.parse(fs.readFileSync(file, 'utf8'))], [true, { savedAt: '2026-12-10T08:00:00.000Z', last: ['TCK-1|implementing'], requests: [5], answered: [194], ...none }]);
     eq('saved state: a new watcher starts from it, its ticks at 0', startState(readSaved(file)), { last: ['TCK-1|implementing'], requests: [5], answered: [194], ticks: 0 });
     eq('saved state: odd values are not trusted (they read as no baseline)', [startState({ last: 'x', requests: ['5'], answered: [1.5] }), startState(null), startState([])], [{ last: null, ticks: 0 }, { last: null, ticks: 0 }, { last: null, ticks: 0 }]);
     fs.writeFileSync(file, '{not json');
@@ -546,9 +731,11 @@ async function selftest() {
   eq('heartbeat: the Chief\'s session, running, role chief, this machine and its folder; no note', heartbeatBody(agents, 42, 'mac'), { session_id: 'chief-sid-1', state: 'running', role: 'chief', machine: 'mac', cwd: '/Users/me/temp_cGit/md-manager' });
   eq('heartbeat: a Chief that is not listed, an odd id or no list gives none', [heartbeatBody(agents, 9, 'mac'), heartbeatBody([{ pid: 42, sessionId: 'has space' }], 42, 'mac'), heartbeatBody(null, 42, 'mac'), heartbeatBody([{ pid: 42 }], 42, 'mac')], [null, null, null, null]);
   eq('heartbeat: the real watcher reports the Chief found by its pid in claude agents, to the heartbeat route', [
-    code.includes('const body = heartbeatBody(agentsList(), args.chiefPid, os.hostname());'),
+    code.includes('const body = heartbeatBody(agentsList(), args.chiefPid, os.hostname(), paused);'),
     code.includes("return call('POST', '/api/mcp/coordination/sessions/heartbeat', body);"),
   ], [true, true]);
+  eq('heartbeat: while the pause stands it says paused; only true counts', [heartbeatBody(agents, 42, 'mac', true).state, heartbeatBody(agents, 42, 'mac', 'yes').state, heartbeatBody(agents, 42, 'mac').state], ['paused', 'running', 'running']);
+  eq('heartbeat: the real watcher passes the stored pause', [code.includes('heartbeat: async (paused) => {'), code.includes('await deps.heartbeat(state.paused === true);')], [true, true]);
   eq('heartbeat: a long machine name is cut to 100 characters, and no folder is sent when there is none', heartbeatBody([{ pid: 42, sessionId: 's1' }], 42, 'm'.repeat(140)), { session_id: 's1', state: 'running', role: 'chief', machine: 'm'.repeat(100) });
 
   // TCK-2000: --wake watches until a change, prints one line and exits; a heartbeat every HEARTBEAT_MS.
@@ -582,6 +769,10 @@ async function selftest() {
   eq('watch: a heartbeat at the start and every 5 minutes while it watches', w1.beats, [0, 300_000]);
   const w2 = await run({ alive: [true, true, false] });
   eq('watch: the Chief ends: one GONE line, exit 0', [w2.code, w2.out], [0, ['GONE: the Chief (pid 42) has ended']]);
+  const pausedBeats = [];
+  await watch({ chiefPid: 42, interval: 300 }, { ...deps, heartbeat: async (p) => { pausedBeats.push(p); }, openRequests: async () => [{ id: 1, route: 'chief', status: 'open' }], answeredDecisions: async () => [] },
+    { alive: () => true, now: () => 0, sleep: async () => {}, save: () => {}, read: () => ({ last: fingerprint(scanResult), requests: [], answered: [], pauseId: 3, paused: true }), log: () => {}, out: () => {} });
+  eq('watch: with the pause saved as standing, the heartbeat says paused', pausedBeats, [true]);
   const w3 = await (async () => {
     const out = [];
     const code = await watch({ chiefPid: 42, interval: 300 }, { ...deps, heartbeat: async () => { throw new Error('HTTP 503'); }, openRequests: async () => [{ id: 1, route: 'chief', status: 'open' }], answeredDecisions: async () => [] },
@@ -589,6 +780,155 @@ async function selftest() {
     return [code, out];
   })();
   eq('watch: a failed heartbeat or save never ends it; a change found on the first tick exits at once', w3, [0, ["CHANGE: 1 new question(s) or plan(s) on the Chief's route"]]);
+
+  // TCK-2000 (AC16): the other triggers. The first read sets each baseline; a failed read changes nothing.
+  const sess = (id, st, extra = {}) => ({ session_id: id, state: st, ...extra });
+  {
+    let pause = { paused: false, message_id: null, by: null };
+    let sessions = [sess('s1', 'running'), sess('s2', 'idle')];
+    let fail = false;
+    const pd = { pause: async () => { if (fail) throw new Error('HTTP 503'); return pause; }, sessions: async () => { if (fail) throw new Error('HTTP 503'); return sessions; } };
+    const st = {};
+    eq('pause: the first read is a baseline', await checkPause(pd, st), null);
+    pause = { paused: true, message_id: 12, by: 'owner' };
+    eq('pause: a new pause wakes the Chief, named by its sender', await checkPause(pd, st), { pause: { paused: true, by: 'the owner' } });
+    eq('pause: the same pause again is no change', await checkPause(pd, st), null);
+    sessions = [sess('s1', 'running'), sess('s2', 'running'), sess('chief-1', 'running', { role: 'chief' })];
+    eq('pause: a session that starts running while the pause stands wakes the Chief (the Chief itself does not count)', await checkPause(pd, st), { runningWhilePaused: ['s2'] });
+    eq('pause: one that was already running is no change', await checkPause(pd, st), null);
+    fail = true;
+    eq('pause: a failed read changes nothing', [await checkPause(pd, st), st.pauseId, st.paused, st.running], [null, 12, true, ['s1', 's2']]);
+    fail = false;
+    pause = { paused: false, message_id: 13, by: 'chief' };
+    eq('pause: a continue from the Chief wakes it too, named', await checkPause(pd, st), { pause: { paused: false, by: 'the Chief of Staff' } });
+    sessions = [sess('s1', 'running'), sess('s2', 'running'), sess('s3', 'running')];
+    eq('pause: with no pause standing, a session that starts running is no change', await checkPause(pd, st), null);
+    sessions = [sess('s1', 'running'), sess('s9', 'waiting', { ticket: null, waiting: { kind: 'question', since: '2026-12-10T08:00:00Z' } })];
+    eq('waits: a session that starts waiting wakes the Chief, also one with no ticket', await checkPause(pd, st), { waits: ['s9'] });
+    eq('waits: the same wait again is no change', await checkPause(pd, st), null);
+    sessions = [sess('s1', 'running'), sess('s9', 'waiting', { waiting: { kind: 'plan', since: '2026-12-10T08:05:00Z' } })];
+    eq('waits: a later wait of the same session wakes it again', await checkPause(pd, st), { waits: ['s9'] });
+    sessions = [sess('s9', 'gone', { waiting: { kind: 'plan', since: '2026-12-10T08:09:00Z' } })];
+    eq("waits: a gone session's wait is no change", await checkPause(pd, st), null);
+    eq('pause: an old deps without the readers reads nothing', await checkPause({}, {}), null);
+    const split = { pauseId: 20, paused: false, running: [], waits: [] };
+    eq('pause: a failed sessions read never hides a pause', [await checkPause({ pause: async () => ({ paused: true, message_id: 21, by: 'owner' }), sessions: async () => { throw new Error('HTTP 503'); } }, split), split.running], [{ pause: { paused: true, by: 'the owner' } }, []]);
+    eq('pause: a failed pause read never hides a new wait', [await checkPause({ pause: async () => { throw new Error('HTTP 503'); }, sessions: async () => [sess('s8', 'waiting', { waiting: { kind: 'plan', since: 't8' } })] }, split), split.pauseId], [{ waits: ['s8'] }, 21]);
+    const cold = {};
+    eq('waits: on the first read, a session already waiting is the baseline, not a change', [await checkPause({ pause: async () => ({ paused: false, message_id: null }), sessions: async () => [sess('s7', 'waiting', { waiting: { kind: 'question', since: 't0' } })] }, cold), cold.waits], [null, ['s7|t0']]);
+    const both = { pauseId: 4, paused: false, running: ['s1'], waits: [] };
+    eq('pause: a pause and a session that starts running in the same read: both are named', await checkPause({ pause: async () => ({ paused: true, message_id: 5, by: 'owner' }), sessions: async () => [sess('s1', 'running'), sess('s4', 'running')] }, both), { pause: { paused: true, by: 'the owner' }, runningWhilePaused: ['s4'] });
+  }
+  {
+    let board = { implementing: [{ key: 'TCK-1', work_status: 'implementing' }] };
+    let reads = 0;
+    const bd = { listIssues: async (s) => { reads++; return board[s] || []; } };
+    const listsOf = () => Promise.all(ACTIVE_STATUSES.map((s) => bd.listIssues(s)));
+    const st = { ticks: 0, lists: await listsOf() };
+    reads = 0;
+    eq('board: a scan tick uses the board its scan read (no second read); the first is a baseline', [await checkBoard(bd, st, true), reads, st.statuses, st.lists], [null, 0, { 'TCK-1': 'implementing' }, null]);
+    st.ticks = 3;
+    eq('board: between scans, with no ticket at Deploying, nothing is read', [await checkBoard(bd, st, false), reads], [null, 0]);
+    board = { deploying: [{ key: 'TCK-1', work_status: 'deploying' }], planning: [{ key: 'TCK-7', work_status: 'planning' }] };
+    st.lists = await listsOf();
+    reads = 0;
+    eq('board: a changed status and a new ticket wake the Chief', await checkBoard(bd, st, true), ['TCK-1 implementing -> deploying', 'TCK-7 new -> planning']);
+    st.ticks = 3;
+    eq('board: at Deploying, tick 3 (30 s) reads the board', [await checkBoard(bd, st, false), reads], [null, ACTIVE_STATUSES.length]);
+    reads = 0;
+    st.ticks = 4;
+    eq('board: at Deploying, a tick that is not a multiple of 3 reads nothing', [await checkBoard(bd, st, false), reads], [null, 0]);
+    st.ticks = 6;
+    board = { planning: [{ key: 'TCK-7', work_status: 'planning' }] };
+    eq('board: at Deploying, every 3 ticks (30 s) the board is read; a shipped ticket leaves the active list', [await checkBoard(bd, st, false), reads], [['TCK-1 deploying -> not active'], ACTIVE_STATUSES.length]);
+    const failed = { ticks: 0, statuses: { 'TCK-1': 'deploying' }, lists: null };
+    eq('board: a scan whose board read failed changes nothing', [await checkBoard(bd, failed, true), failed.statuses], [null, { 'TCK-1': 'deploying' }]);
+    const st2 = { ticks: 3, statuses: { 'TCK-2': 'deploying' } };
+    eq('board: a failed read at Deploying changes nothing', [await checkBoard({ listIssues: async () => { throw new Error('HTTP 503'); } }, st2, false), st2.statuses], [null, { 'TCK-2': 'deploying' }]);
+  }
+  {
+    let sha = 'a'.repeat(40);
+    let reads = 0;
+    const md = { remoteHead: async () => { reads++; if (sha === 'throw') throw new Error('x'); return sha; } };
+    const st = { ticks: 0 };
+    eq('main: the first read is a baseline', [await checkMain(md, st), st.main], [null, 'a'.repeat(40)]);
+    sha = 'b'.repeat(40);
+    st.ticks = 5;
+    eq('main: it is read only every 6 ticks (60 s)', [await checkMain(md, st), reads], [null, 1]);
+    st.ticks = 6;
+    eq('main: origin/main moved wakes the Chief', await checkMain(md, st), 'b'.repeat(40));
+    st.ticks = 12;
+    eq('main: the same commit is no change', await checkMain(md, st), null);
+    for (const odd of [null, '', 'not-a-sha', 'throw']) {
+      sha = odd;
+      st.ticks = 18;
+      eq(`main: an odd answer (${odd}) changes nothing`, [await checkMain(md, st), st.main], [null, 'b'.repeat(40)]);
+    }
+    eq('main: an old deps without the reader reads nothing', await checkMain({}, { ticks: 0 }), null);
+  }
+  {
+    const calls = [];
+    const fakeCall = async (m, p) => (calls.push([m, p]), p.startsWith('/api/mcp/coordination/inbox') ? { messages: [], cursor: 0, pause: { paused: true, message_id: 5, by: 'owner' } } : { sessions: [{ session_id: 's1' }] });
+    let listed = 0;
+    const sessionOf = chiefSessionOf(42, () => (++listed < 2 ? [] : [{ pid: 7, sessionId: 'other' }, { pid: 42, sessionId: 'chief-sid-1' }]));
+    eq("readers: the pause comes from one message of the Chief's inbox, by its pid until claude agents lists it", [await pauseReader(fakeCall, sessionOf)(), calls.splice(0)], [{ paused: true, message_id: 5, by: 'owner' }, [['GET', '/api/mcp/coordination/inbox?session=chief-pid-42&limit=1']]]);
+    await pauseReader(fakeCall, sessionOf)();
+    await pauseReader(fakeCall, sessionOf)();
+    eq("readers: then by the Chief's session id, looked up once and kept", [calls.splice(0).map((c) => c[1]), listed], [['/api/mcp/coordination/inbox?session=chief-sid-1&limit=1', '/api/mcp/coordination/inbox?session=chief-sid-1&limit=1'], 2]);
+    eq('readers: a reply with no pause is no pause', [await pauseReader(async () => ({ messages: [] }), () => 's')(), await pauseReader(async () => ({ pause: 'x' }), () => 's')()], [null, null]);
+    eq('readers: the sessions list', [await sessionsReader(fakeCall)(), calls.splice(0)], [[{ session_id: 's1' }], [['GET', SESSIONS_PATH]]]);
+    eq('readers: the real watcher uses these readers', [code.includes('pause: pauseReader(call, chiefSessionOf(args.chiefPid)),'), code.includes('sessions: sessionsReader(call),')], [true, true]);
+  }
+  eq('lease: a ship lease stops the fetch; an expired one or another resource does not; an unreadable list counts as held',
+    [shipLeaseHeld({ leases: [{ resource: 'ship', expired: false }] }), shipLeaseHeld({ leases: [{ resource: 'ship', expired: true }] }), shipLeaseHeld({ leases: [{ resource: 'test-db', expired: false }] }), shipLeaseHeld({ leases: [] }), shipLeaseHeld(null), shipLeaseHeld({})],
+    [true, false, false, false, true, true]);
+  {
+    const runs = [];
+    const fake = (status, stdout = '') => (cmd, argv, opts) => (runs.push([cmd, argv, opts.timeout, opts.env.GIT_TERMINAL_PROMPT]), { status, stdout });
+    eq('fetch: git fetch -q origin in the repo, 20 s, no password prompt', [await fetchOrigin('/r', async () => ({ leases: [] }), fake(0)), runs.splice(0)], [true, [['git', ['-C', '/r', 'fetch', '-q', 'origin'], 20_000, '0']]]);
+    eq('fetch: a held ship lease skips it', [await fetchOrigin('/r', async () => ({ leases: [{ resource: 'ship' }] }), fake(0)), runs.splice(0)], [false, []]);
+    eq('fetch: an unreadable lease list skips it', [await fetchOrigin('/r', async () => { throw new Error('HTTP 503'); }, fake(0)), runs.splice(0)], [false, []]);
+    eq('fetch: a failed fetch says so', await fetchOrigin('/r', async () => ({ leases: [] }), fake(128)), false);
+    runs.splice(0);
+    eq('main: git ls-remote origin refs/heads/main, 20 s, no password prompt', [remoteMain('/r', fake(0, `${'c'.repeat(40)}\trefs/heads/main\n`)), runs.splice(0)], ['c'.repeat(40), [['git', ['-C', '/r', 'ls-remote', 'origin', 'refs/heads/main'], 20_000, '0']]]);
+    eq('main: a failed or empty ls-remote is null', [remoteMain('/r', fake(2, 'x')), remoteMain('/r', fake(0, ''))], [null, null]);
+    eq('the real watcher fetches and reads origin/main through these', [code.includes(['remoteHead: async () => ', 'remoteMain(args.repo)'].join('')), code.includes(['fetch: async () => ', "fetchOrigin(args.repo, () => call('GET', '/api/mcp/coordination/leases'))"].join(''))], [true, true]);
+  }
+  {
+    const order = [];
+    const td = { ...deps, listIssues: async () => (order.push('list'), []), scan: async () => (order.push('scan'), scanResult), fetch: async () => { order.push('fetch'); throw new Error('offline'); } };
+    const st = { last: fingerprint(scanResult), ticks: 0 };
+    await tick(td, st, 3);
+    eq('tick: the fetch comes before the scan, and a failed fetch does not stop it', [order[0], order[order.length - 1]], ['fetch', 'scan']);
+    order.length = 0;
+    await tick(td, st, 3);
+    eq('tick: no fetch between scans', order, []);
+    const all = {
+      ...deps,
+      listIssues: async (s) => (s === 'deploying' ? [{ key: 'TCK-1', work_status: 'deploying' }] : []),
+      remoteHead: async () => 'b'.repeat(40),
+      pause: async () => ({ paused: true, message_id: 4, by: 'chief' }),
+      sessions: async () => [sess('s5', 'waiting', { waiting: { kind: 'question', since: 't1' } })],
+    };
+    const seen = startState({ last: fingerprint(scanResult), pauseId: 3, paused: false, running: [], waits: [], statuses: { 'TCK-1': 'implementing' }, main: 'a'.repeat(40) });
+    eq('tick: each trigger is named in the change list (a saved state is the baseline)', (await tick(all, seen, 6)).changes, ['the sessions were paused (by the Chief of Staff)', '1 session(s) started waiting: s5', "a ticket's status changed: TCK-1 implementing -> deploying", `origin/main moved to ${'b'.repeat(8)}`]);
+    eq('saved state: the triggers are saved and read back', startState(JSON.parse(JSON.stringify({ last: [], pauseId: seen.pauseId, paused: seen.paused, running: seen.running, waits: seen.waits, statuses: seen.statuses, main: seen.main }))), { last: [], ticks: 0, pauseId: 4, paused: true, running: [], waits: ['s5|t1'], statuses: { 'TCK-1': 'deploying' }, main: 'b'.repeat(40) });
+    const file2 = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'coord-watch-test-')), 'w.json');
+    try {
+      saveState({ ...seen, last: [] }, file2, 0);
+      eq('saved state: the triggers are written to the file and a new watcher starts from them', startState(readSaved(file2)), { last: [], requests: undefined, answered: undefined, ticks: 0, pauseId: 4, paused: true, running: [], waits: ['s5|t1'], statuses: { 'TCK-1': 'deploying' }, main: 'b'.repeat(40) });
+    } finally {
+      fs.rmSync(path.dirname(file2), { recursive: true, force: true });
+    }
+    eq('changes: each trigger has its line', changesOf({ pause: { paused: false, by: 'the owner' }, runningWhilePaused: ['s2', 's3'], answered: { fresh: [1] } }), ['1 card(s) answered by the owner', 'the pause ended (by the owner)', '2 session(s) run although the pause stands: s2, s3']);
+    eq('saved state: odd trigger values are not trusted', startState({ pauseId: '4', paused: 'yes', running: [1], waits: 'x', statuses: { a: 1 }, main: 'zz' }), { last: null, ticks: 0 });
+    const out = [];
+    let p = { paused: false, message_id: 7, by: 'owner' };
+    let k = 0;
+    const code2 = await watch({ chiefPid: 42, interval: 300 }, { ...deps, openRequests: async () => [], answeredDecisions: async () => [], sessions: async () => [], pause: async () => (k++ === 2 ? (p = { paused: true, message_id: 8, by: 'owner' }) : p) },
+      { alive: () => true, now: () => 0, sleep: async () => {}, save: () => {}, read: () => ({ last: fingerprint(scanResult), requests: [], answered: [] }), log: () => {}, out: (l) => out.push(l) });
+    eq('watch: a pause pressed while it watches: one CHANGE line, exit 0', [code2, out], [0, ['CHANGE: the sessions were paused (by the owner)']]);
+  }
 
   eq('alive: this process yes, an ended one no, pid 1 (another user: EPERM) yes', [alive(process.pid), alive(spawnSync(process.execPath, ['-e', '0']).pid), alive(1)], [true, false, true]);
   eq('session id: the row with this pid, else null', [sessionIdIn([{ pid: 7, sessionId: 'a' }, { pid: 42, sessionId: 'b' }], 42), sessionIdIn([{ pid: 42 }], 42), sessionIdIn(null, 42)], ['b', null, null]);
