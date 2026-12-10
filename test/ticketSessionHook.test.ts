@@ -403,12 +403,138 @@ describe('TCK-1835: forward only, closed tickets, re-check, plan-mode line, conf
     });
   }
 
-  it('RED: an approved plan sets implementing only from ready_to_implement', async () => {
+  it('RED: an approved plan sets implementing only from ready_to_implement (a cached planning is read from the server again: TCK-2000)', async () => {
     const home = sandbox();
     seed(home, { ...BOUND, status: 'planning' });
     respond = statusReply();
     await run(home, { hook_event_name: 'PostToolUse', tool_name: 'ExitPlanMode', permission_mode: 'default' });
-    expect(requests).toHaveLength(0);
+    expect(requests.filter((q) => q.method === 'POST')).toHaveLength(0);
+  });
+
+  // TCK-2000 (TCK-1948 left at Ready to implement for 19 minutes after the Chief approved its held plan): the cache said
+  // planning while the server said ready_to_implement, so the approval's PostToolUse moved nothing.
+  const ticketReply = (workStatus: string, extra: Record<string, unknown> = {}) => (method: string, url: string, body: any): Reply =>
+    method === 'GET' && url === '/api/mcp/backlog/issues/TCK-12'
+      ? { status: 200, body: { issue: { key: 'TCK-12', work_status: workStatus, bound_session_id: BOUND_SID, bound_machine: "Tester's Mac", ...extra } } }
+      : statusReply()(method, url, body);
+
+  it('TCK-2000: an approved plan whose cache still says planning reads the server and reaches implementing at once', async () => {
+    const home = sandbox();
+    seed(home, { ...BOUND, status: 'planning' });
+    respond = ticketReply('ready_to_implement');
+    await run(home, { hook_event_name: 'PostToolUse', tool_name: 'ExitPlanMode', permission_mode: 'default' });
+    expect(requests.map((q) => [q.method, q.url, q.body && q.body.status])).toEqual([
+      ['GET', '/api/mcp/backlog/issues/TCK-12', undefined],
+      ['POST', '/api/mcp/backlog/issues/TCK-12/status', 'implementing'],
+    ]);
+    expect(readCacheFile(home).status).toBe('implementing');
+  });
+
+  it('TCK-2000: a failed move from ready_to_implement is read again and tried once more', async () => {
+    const home = sandbox();
+    seed(home, { ...BOUND, status: 'ready_to_implement' });
+    let posts = 0;
+    respond = (method: string, url: string, body: any) => {
+      if (method === 'POST' && url.endsWith('/status') && ++posts === 1) return { status: 503, body: {} };
+      return ticketReply('ready_to_implement')(method, url, body);
+    };
+    await run(home, { hook_event_name: 'PostToolUse', tool_name: 'ExitPlanMode', permission_mode: 'default' });
+    expect(requests.map((q) => [q.method, q.body && q.body.status])).toEqual([['POST', 'implementing'], ['GET', undefined], ['POST', 'implementing']]);
+    expect(readCacheFile(home).status).toBe('implementing');
+  });
+
+  it('TCK-2000: a plan approved while the server still says planning (the move at PreToolUse failed) makes both steps now', async () => {
+    const home = sandbox();
+    seed(home, { ...BOUND, status: 'planning' });
+    respond = ticketReply('planning');
+    await run(home, { hook_event_name: 'PostToolUse', tool_name: 'ExitPlanMode', permission_mode: 'default' });
+    expect(requests.map((q) => [q.method, q.body && q.body.status])).toEqual([['GET', undefined], ['POST', 'ready_to_implement'], ['POST', 'implementing']]);
+    expect(readCacheFile(home).status).toBe('implementing');
+    // A refused first step makes no second one.
+    const refused = sandbox();
+    seed(refused, { ...BOUND, status: 'planning' });
+    requests.length = 0;
+    respond = (method: string, url: string, body: any) => (method === 'POST' ? { status: 503, body: {} } : ticketReply('planning')(method, url, body));
+    await run(refused, { hook_event_name: 'PostToolUse', tool_name: 'ExitPlanMode', permission_mode: 'default' });
+    expect(requests.map((q) => [q.method, q.body && q.body.status])).toEqual([['GET', undefined], ['POST', 'ready_to_implement']]);
+  });
+
+  it('TCK-2000: the two steps use the ticket as the server shows it: its machine, from a cached planning or a failed ready_to_implement', async () => {
+    const approve = { hook_event_name: 'PostToolUse', tool_name: 'ExitPlanMode', permission_mode: 'default' };
+    const issueOf = (ws: string, machine = "Tester's Mac") => ({ issue: { key: 'TCK-12', work_status: ws, bound_session_id: BOUND_SID, bound_machine: machine } });
+    // The server's machine goes into the first step and the cache, also when the second step fails.
+    const home = sandbox();
+    seed(home, { ...BOUND, status: 'planning', machine: 'Old Mac' });
+    respond = (method: string, url: string, body: any) => {
+      if (method === 'GET') return { status: 200, body: issueOf('planning', 'New Mac') };
+      if (body && body.status === 'implementing') return { status: 503, body: {} };
+      return { status: 200, body: issueOf(body.status, 'New Mac') };
+    };
+    await run(home, approve);
+    expect(requests.map((q) => [q.method, q.body && q.body.status, q.body && q.body.machine])).toEqual([['GET', undefined, undefined], ['POST', 'ready_to_implement', 'New Mac'], ['POST', 'implementing', 'New Mac']]);
+    expect(readCacheFile(home)).toMatchObject({ status: 'ready_to_implement', machine: 'New Mac' });
+    // A failed move from a cached ready_to_implement, and the server says planning: both steps, never implementing first.
+    const rti = sandbox();
+    seed(rti, { ...BOUND, status: 'ready_to_implement' });
+    requests.length = 0;
+    let posts = 0;
+    respond = (method: string, url: string, body: any) => {
+      if (method === 'GET') return { status: 200, body: issueOf('planning') };
+      if (++posts === 1) return { status: 503, body: {} };
+      return { status: 200, body: issueOf(body.status) };
+    };
+    await run(rti, approve);
+    expect(requests.map((q) => [q.method, q.body && q.body.status])).toEqual([['POST', 'implementing'], ['GET', undefined], ['POST', 'ready_to_implement'], ['POST', 'implementing']]);
+    expect(readCacheFile(rti).status).toBe('implementing');
+  });
+
+  it('TCK-2000: read again, the cache gets the server\'s status and machine; a failed read keeps it, an answer with no ticket drops it', async () => {
+    const approve = { hook_event_name: 'PostToolUse', tool_name: 'ExitPlanMode', permission_mode: 'default' };
+    // The server's status goes into the cache, also when it does not move.
+    const past = sandbox();
+    seed(past, { ...BOUND, status: 'planning' });
+    respond = ticketReply('iterating');
+    await run(past, approve);
+    expect(readCacheFile(past).status).toBe('iterating');
+    // The server's machine goes into the cache and into the move.
+    const moved = sandbox();
+    seed(moved, { ...BOUND, status: 'planning', machine: 'Old Mac' });
+    requests.length = 0;
+    respond = ticketReply('ready_to_implement', { bound_machine: 'New Mac' });
+    await run(moved, approve);
+    expect(requests.filter((q) => q.method === 'POST').map((q) => q.body.machine)).toEqual(['New Mac']);
+    expect(readCacheFile(moved).machine).toBe('New Mac');
+    // A failed read (503) keeps the cache as it was, and moves nothing.
+    const failed = sandbox();
+    seed(failed, { ...BOUND, status: 'planning' });
+    requests.length = 0;
+    respond = () => ({ status: 503, body: {} });
+    await run(failed, approve);
+    expect(requests.map((q) => q.method)).toEqual(['GET']);
+    expect(readCacheFile(failed)).toMatchObject({ key: 'TCK-12', status: 'planning' });
+    // An answer with no ticket in it drops the cache.
+    const empty = sandbox();
+    seed(empty, { ...BOUND, status: 'planning' });
+    respond = () => ({ status: 200, body: {} });
+    await run(empty, approve);
+    expect(fs.existsSync(cacheFile(empty))).toBe(false);
+  });
+
+  it('TCK-2000: read again, a ticket the server does not show at ready_to_implement, or no longer bound here, does not move', async () => {
+    for (const [workStatus, extra] of [['iterating', {}], ['shipped', {}], ['ready_to_implement', { bound_session_id: 'someone-else-0000-0000-0000-000000000000' }]] as const) {
+      const home = sandbox();
+      seed(home, { ...BOUND, status: 'planning' });
+      requests.length = 0;
+      respond = ticketReply(workStatus, extra);
+      await run(home, { hook_event_name: 'PostToolUse', tool_name: 'ExitPlanMode', permission_mode: 'default' });
+      expect([workStatus, requests.filter((q) => q.method === 'POST')]).toEqual([workStatus, []]);
+    }
+    // No longer bound to this session: the cache is dropped.
+    const gone = sandbox();
+    seed(gone, { ...BOUND, status: 'planning' });
+    respond = ticketReply('ready_to_implement', { bound_session_id: 'someone-else-0000-0000-0000-000000000000' });
+    await run(gone, { hook_event_name: 'PostToolUse', tool_name: 'ExitPlanMode', permission_mode: 'default' });
+    expect(fs.existsSync(cacheFile(gone))).toBe(false);
   });
 
   for (const status of ['shipped', 'merged', 'dropped']) {

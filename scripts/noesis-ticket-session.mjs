@@ -903,6 +903,29 @@ async function setStatus(sessionId, entry, status, cwd) {
   }
 }
 
+/**
+ * Reads the bound ticket from the server again now (TCK-2000), whatever the cache's age: its status and machine go into
+ * the cache. Returns the fresh entry, or null when the ticket is no longer bound to this session (the cache is dropped)
+ * or the server cannot be read.
+ */
+async function reread(sessionId, entry, cwd) {
+  const cfg = loadConfig(cwd);
+  if (!cfg) return null;
+  try {
+    const res = await api(cfg, 'GET', keyPath(entry.key));
+    const issue = res && res.issue;
+    if (!issue || issue.bound_session_id !== entry.bound_session_id) {
+      dropCache(sessionId);
+      return null;
+    }
+    const fresh = { ...entry, status: issue.work_status, machine: issue.bound_machine ?? entry.machine };
+    writeCache(sessionId, fresh);
+    return fresh;
+  } catch {
+    return null;
+  }
+}
+
 /** Re-check a stale cache against the server; returns the entry, or a note when it is gone. */
 async function recheck(sessionId, entry, cwd) {
   if (Date.now() - (entry.checkedAt || 0) < RECHECK_MS) return { entry };
@@ -2139,7 +2162,19 @@ async function decideTicket(p, sw) {
     }
     if (p.tool_name === 'ExitPlanMode') {
       const entry = readCache(sid);
-      if (entry) await setStatus(sid, entry, 'implementing', cwd);
+      if (!entry || (await setStatus(sid, entry, 'implementing', cwd))) return null;
+      // TCK-2000: the approved plan reaches Implementing now, also when the cache is stale. The hook that moved the
+      // ticket to Ready to implement can be stopped after the server took the change and before it wrote the cache (a
+      // held plan's hooks run side by side), so the cache may still say planning; or the call just failed. Then the
+      // ticket is read from the server again and moved. A server that still says planning means the move to Ready to
+      // implement failed at PreToolUse (this event fires only for an approved plan), so both steps are made now.
+      if (entry.status !== 'planning' && entry.status !== 'ready_to_implement') return null;
+      let fresh = await reread(sid, entry, cwd);
+      if (fresh && fresh.status === 'planning') {
+        const ready = await setStatus(sid, fresh, 'ready_to_implement', cwd);
+        fresh = ready ? { ...fresh, status: ready } : null;
+      }
+      if (fresh) await setStatus(sid, fresh, 'implementing', cwd);
       return null;
     }
     if (TICKET_TOOL.test(p.tool_name || '')) {
