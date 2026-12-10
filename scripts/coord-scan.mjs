@@ -129,6 +129,24 @@ function worktrees(main) {
   return out;
 }
 
+/** Statuses after which a ticket's ship worktree no longer belongs to a live ship. */
+const CLOSED = ['shipped', 'merged', 'dropped'];
+
+/**
+ * The ticket number of a ship worktree, or null (TCK-2000). A ticket ships from `<main folder>-tck-<n>-ship`
+ * beside the main checkout or from `<main>/.claude/worktrees/tck-<n>-ship`, and its pre-push suites start test
+ * servers there. The folder-name test below (`-tck-<n>$`) never matched them, so C10 called them stale.
+ */
+export function shipTicketOf(wtPath, main) {
+  const w = path.resolve(wtPath);
+  const m = path.resolve(main);
+  const besideMain = /^(.*)-tck-(\d+)-ship$/i.exec(path.basename(w));
+  if (besideMain && besideMain[1] === path.basename(m) && path.dirname(w) === path.dirname(m)) return Number(besideMain[2]);
+  const inside = /^tck-(\d+)-ship$/i.exec(path.basename(w));
+  if (inside && path.dirname(w) === path.join(m, '.claude', 'worktrees')) return Number(inside[1]);
+  return null;
+}
+
 function ticketNumberOf(wt) {
   const m = /(?:^|[/-])tck-(\d+)(?:$|[^\d])/i.exec(wt.branch || '') || /-tck-(\d+)$/i.exec(path.basename(wt.path));
   return m ? Number(m[1]) : null;
@@ -655,10 +673,15 @@ export function scan({ repo, board, agents, npm, plans = {}, withProcesses = tru
   // C10: local servers by worktree (observe only: a cleanup is never decided here).
   let processes = [];
   if (withProcesses) {
+    // A ship worktree belongs to its ticket while that ticket is on the board and not closed (TCK-2000).
+    const statusOf = new Map((Array.isArray(board) ? board : board.issues || []).map((t) => [String(t.key).toUpperCase(), t.work_status]));
     processes = listen().map((l) => {
       const wt = worktreeOf(l.cwd, wts);
       const owner = wt ? lead.find((t) => path.resolve(t.worktree) === path.resolve(wt.path)) : null;
-      return { pid: l.pid, command: l.command, ports: l.ports, cwd: l.cwd, worktree: wt ? wt.path : null, ticket: owner ? owner.key : null, orphan: Boolean(wt) && !owner && path.resolve(wt.path) !== path.resolve(main) };
+      const shipN = wt && !owner ? shipTicketOf(wt.path, main) : null;
+      const shipStatus = shipN ? statusOf.get(`TCK-${shipN}`) : undefined;
+      const shipOwner = shipStatus && !CLOSED.includes(shipStatus) ? `TCK-${shipN}` : null;
+      return { pid: l.pid, command: l.command, ports: l.ports, cwd: l.cwd, worktree: wt ? wt.path : null, ticket: owner ? owner.key : shipOwner, ship: Boolean(shipOwner), orphan: Boolean(wt) && !owner && !shipOwner && path.resolve(wt.path) !== path.resolve(main) };
     });
   }
   // C10: a server in a worktree no active ticket works in (a shipped or dead loop's backend). Listed for
@@ -700,7 +723,7 @@ function report(r) {
   if (r.hot) out.push('', r.hot.error ? `Hot orphans (C21): the check failed (${r.hot.error}), so none is listed` : `Hot orphans (C21): ${r.hot.rows}`);
   const orphans = r.processes.filter((p) => p.orphan);
   if (r.processes.length) out.push('', `Local servers: ${r.processes.length} (${orphans.length} in a worktree with no active ticket)`);
-  for (const p of r.processes) out.push(`  pid ${p.pid} ${p.command} :${p.ports.join(',')} ${p.worktree ? path.basename(p.worktree) : p.cwd || '?'}${p.ticket ? ` (${p.ticket})` : p.orphan ? ' (no active ticket)' : ''}`);
+  for (const p of r.processes) out.push(`  pid ${p.pid} ${p.command} :${p.ports.join(',')} ${p.worktree ? path.basename(p.worktree) : p.cwd || '?'}${p.ticket ? ` (${p.ticket}${p.ship ? ', its ship worktree' : ''})` : p.orphan ? ' (no active ticket)' : ''}`);
   return out.join('\n');
 }
 
@@ -1355,6 +1378,60 @@ function selftest() {
       // This package's own .gitignore ignores a node_modules link, not only a folder.
       const own = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '.gitignore'), 'utf8');
       eq('submodule: this package\'s .gitignore has the rule `node_modules` with no slash', /^node_modules$/m.test(own), true);
+    }
+
+    // TCK-2000: C10 and ship worktrees. TCK-8 ships from sm-tck-8-ship (its pre-push suite runs a test server
+    // there) while its loop worktree is sm-tck-8; TCK-11 ships from .claude/worktrees/tck-11-ship.
+    {
+      const hr = path.join(root, 'ship-case'); fs.mkdirSync(hr);
+      const sm = path.join(hr, 'sm'); fs.mkdirSync(sm); sh(sm, 'init', '-q', '-b', 'main');
+      sh(sm, 'config', 'user.email', 't@t'); sh(sm, 'config', 'user.name', 't'); sh(sm, 'config', 'commit.gpgsign', 'false');
+      write(sm, 'a.txt', 'a\n'); sh(sm, 'add', '-A'); sh(sm, 'commit', '-q', '-m', 'base');
+      const wtAt = (p, branch) => { sh(sm, 'worktree', 'add', '-q', ...(branch ? ['-b', branch] : ['--detach']), p, 'main'); return p; };
+      const own8 = wtAt(path.join(hr, 'sm-tck-8'), 'loop/tck-8');
+      const ship8 = wtAt(path.join(hr, 'sm-tck-8-ship'));
+      const ship9 = wtAt(path.join(hr, 'sm-tck-9-ship'));
+      const ship10 = wtAt(path.join(hr, 'sm-tck-10-ship'));
+      fs.mkdirSync(path.join(sm, '.claude', 'worktrees'), { recursive: true });
+      const ship11 = wtAt(path.join(sm, '.claude', 'worktrees', 'tck-11-ship'));
+      const look8 = wtAt(path.join(hr, 'smx-tck-8-ship')); // another checkout's name, not this main's
+      const nested8 = wtAt(path.join(hr, 'sub', 'sm-tck-8-ship')); // the right name in another folder
+      const bShip = { issues: [{ key: 'TCK-8', work_status: 'deploying' }, { key: 'TCK-9', work_status: 'shipped' }, { key: 'TCK-11', work_status: 'ready_to_merge' }, { key: 'TCK-12', work_status: 'dropped' }] };
+      const listen8 = () => [
+        { pid: 801, command: 'node', ports: [51061], cwd: path.join(ship8, 'src', 'backend') },
+        { pid: 802, command: 'node', ports: [5701], cwd: own8 },
+        { pid: 901, command: 'node', ports: [51094], cwd: ship9 },
+        { pid: 1001, command: 'node', ports: [51100], cwd: ship10 },
+        { pid: 1101, command: 'node', ports: [51200], cwd: ship11 },
+        { pid: 1201, command: 'node', ports: [51300], cwd: look8 },
+        { pid: 1301, command: 'node', ports: [51400], cwd: nested8 },
+      ];
+      const rShip = scan({ repo: sm, board: bShip, agents: [], npm: null, listen: listen8, hot: () => ({ checkedAt: 'x', hot: [] }) });
+      eq('C10: no row for the ship worktree of an open ticket (beside main, or under .claude/worktrees); a row for a shipped ticket\'s, one with no ticket on the board, and look-alike names',
+        rShip.conflicts.filter((c) => c.kind === 'C10').map((c) => c.a).sort(), ['pid-1001', 'pid-1201', 'pid-1301', 'pid-901']);
+      eq('C10: the ship worktree\'s server is listed as its ticket\'s ship', rShip.processes.filter((x) => x.ship).map((x) => [x.pid, x.ticket]), [[801, 'TCK-8'], [1101, 'TCK-11']]);
+      eq('C10: the report names the ship worktree', report(rShip).includes('(TCK-8, its ship worktree)'), true);
+      // A ship worktree of a dropped ticket is stale again.
+      const ship12 = wtAt(path.join(hr, 'sm-tck-12-ship'));
+      const rDrop = scan({ repo: sm, board: bShip, agents: [], npm: null, listen: () => [{ pid: 1202, command: 'node', ports: [51500], cwd: ship12 }], hot: () => ({ checkedAt: 'x', hot: [] }) });
+      eq('C10: a dropped ticket\'s ship worktree is reported', rDrop.conflicts.filter((c) => c.kind === 'C10').map((c) => c.a), ['pid-1202']);
+      // More statuses and look-alike names (verifier round 1): merged is closed; created is open; a name that only
+      // starts or ends like a ship name, or names a shorter main, is not one.
+      const ship13 = wtAt(path.join(hr, 'sm-tck-13-ship')); const ship14 = wtAt(path.join(hr, 'sm-tck-14-ship'));
+      const looks = [path.join(hr, 'sm-tck-8-ship-old'), path.join(hr, 'sm-tck-8-ship2'), path.join(sm, '.claude', 'worktrees', 'tck-11-ship-old'), path.join(sm, '.claude', 'worktrees', 'old-tck-11-ship'), path.join(hr, 's-tck-8-ship')].map((p) => wtAt(p));
+      const bMore = { issues: [...bShip.issues, { key: 'TCK-13', work_status: 'merged' }, { key: 'TCK-14', work_status: 'created' }] };
+      const listenMore = () => [
+        { pid: 1301, command: 'node', ports: [52001], cwd: ship13 }, { pid: 1401, command: 'node', ports: [52002], cwd: ship14 },
+        ...looks.map((cwd, i) => ({ pid: 2001 + i, command: 'node', ports: [53000 + i], cwd })),
+        { pid: 801, command: 'node', ports: [51061], cwd: ship8 },
+      ];
+      const rMore = scan({ repo: sm, board: bMore, agents: [], npm: null, listen: listenMore, hot: () => ({ checkedAt: 'x', hot: [] }) });
+      eq('C10: a merged ticket\'s ship worktree and every look-alike name are reported; a created ticket\'s ship worktree is not', rMore.conflicts.filter((c) => c.kind === 'C10').map((c) => c.a).sort(), ['pid-1301', 'pid-2001', 'pid-2002', 'pid-2003', 'pid-2004', 'pid-2005']);
+      eq('C10: a closed ticket\'s ship server is listed with no ticket', rMore.processes.filter((x) => x.pid === 1301).map((x) => [x.ticket, x.ship, x.orphan]), [[null, false, true]]);
+      // --board also takes a plain list of tickets.
+      const rArray = scan({ repo: sm, board: bMore.issues, agents: [], npm: null, listen: listenMore, hot: () => ({ checkedAt: 'x', hot: [] }) });
+      eq('C10: a plain-list board maps ship worktrees the same way', rArray.conflicts.filter((c) => c.kind === 'C10').map((c) => c.a).sort(), ['pid-1301', 'pid-2001', 'pid-2002', 'pid-2003', 'pid-2004', 'pid-2005']);
+      eq('shipTicketOf: only this main checkout\'s ship names', [shipTicketOf(ship8, sm), shipTicketOf(ship11, sm), shipTicketOf(look8, sm), shipTicketOf(nested8, sm), shipTicketOf(own8, sm), shipTicketOf(path.join(sm, '.claude', 'worktrees', 'tck-11'), sm), shipTicketOf(path.join(hr, 'tck-11-ship'), sm), shipTicketOf(path.join(hr, 'other', '.claude', 'worktrees', 'tck-11-ship'), sm)], [8, 11, null, null, null, null, null, null]);
     }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
