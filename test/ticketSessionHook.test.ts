@@ -1593,6 +1593,183 @@ describe('TCK-1890: the Chief of Staff — inbox, pause flag, heartbeat, warn-on
     expect((await run(home, read, ON)).ctx).not.toMatch(/\[coord\]/);
   });
 
+  it('TCK-2000: a turn end reports idle, running while background work is live, or paused; SessionEnd reports gone, never at /clear', async () => {
+    const stop = (extra: Record<string, unknown> = {}) => ({ hook_event_name: 'Stop', cwd: '/work/md-manager-tck-12', background_tasks: [], session_crons: [], ...extra });
+    const stateOf = async (home: string, payload: Record<string, unknown>) => {
+      requests.length = 0;
+      await run(home, payload, ON);
+      return beatCalls().map((c) => c.body.state);
+    };
+    const home = boundHome();
+    expect(await stateOf(home, stop())).toEqual(['idle']);
+    // The report never carries a note: the server keeps the one the session or the Chief wrote.
+    expect(beatCalls()[0].body).toEqual({ session_id: HOOK_SID, state: 'idle', machine: os.hostname(), cwd: '/work/md-manager-tck-12', ticket: 'TCK-12' });
+    expect(inboxCalls()).toHaveLength(0);
+    expect(await stateOf(home, stop({ background_tasks: [{ type: 'subagent', status: 'running' }] }))).toEqual(['running']);
+    expect(await stateOf(home, stop({ background_tasks: [{ type: 'shell', status: 'completed' }, { type: 'subagent', status: 'failed' }] }))).toEqual(['idle']);
+    expect(await stateOf(home, stop({ session_crons: [{ id: 'w1' }] }))).toEqual(['running']);
+    // While the owner's pause stands, every report says paused, the turn end too.
+    writeState(home, { ...readState(home), paused: true, pause: { message_id: 3, since: 't', body: 'lid' } });
+    expect(await stateOf(home, stop({ background_tasks: [{ type: 'subagent', status: 'running' }] }))).toEqual(['paused']);
+    writeState(home, { ...readState(home), paused: false });
+    delete (readState(home) as Record<string, unknown>).pause;
+    expect(await stateOf(home, { hook_event_name: 'SessionEnd', reason: 'prompt_input_exit', cwd: '/w' })).toEqual(['gone']);
+    expect(await stateOf(home, { hook_event_name: 'SessionEnd', reason: 'clear', cwd: '/w' })).toEqual([]);
+    // A subagent's turn end reports nothing, and a session the Chief never hears from reports nothing.
+    expect(await stateOf(home, stop({ agent_id: 'a1' }))).toEqual([]);
+    expect(await stateOf(sandbox(), stop())).toEqual([]);
+    // COORD_INBOX=off: no report.
+    requests.length = 0;
+    await run(home, stop(), { ...ON, COORD_INBOX: 'off' });
+    expect(beatCalls()).toHaveLength(0);
+  });
+
+  it('TCK-2000: after an idle turn end the next tool call reports running at once; the inbox keeps its minute', async () => {
+    const home = boundHome();
+    await run(home, read, ON); // the first read and its running report
+    requests.length = 0;
+    await run(home, { hook_event_name: 'Stop', cwd: '/tmp', background_tasks: [], session_crons: [] }, ON);
+    expect(beatCalls().map((c) => c.body.state)).toEqual(['idle']);
+    requests.length = 0;
+    await run(home, read, ON); // within the inbox minute
+    expect(beatCalls().map((c) => c.body.state)).toEqual(['running']);
+    expect(inboxCalls()).toHaveLength(0);
+    requests.length = 0;
+    await run(home, read, ON); // same state, same minute: nothing
+    expect(requests).toHaveLength(0);
+  });
+
+  it('TCK-2000: a read that brings the pause reports paused in the same call; a continue reports running at once', async () => {
+    const home = boundHome();
+    box = { messages: [], cursor: 0, pause: { paused: true, since: '2026-12-10T05:00:00Z', message_id: 5, body: 'Pause at a safe point.', by: 'owner' } };
+    await run(home, prompt, ON);
+    expect(beatCalls().map((c) => c.body.state)).toEqual(['running', 'paused']);
+    // Paused and reported: the next reads inside 5 minutes repeat the pause line but send no new report.
+    requests.length = 0;
+    writeState(home, { ...readState(home), inboxAt: Date.now() - 61_000 });
+    await run(home, read, ON);
+    expect(beatCalls()).toHaveLength(0);
+    // The continue arrives: running at once.
+    box = { messages: [], cursor: 0, pause: { paused: false, since: '2026-12-10T05:10:00Z', message_id: 6, body: 'Continue.', by: 'owner' } };
+    requests.length = 0;
+    writeState(home, { ...readState(home), inboxAt: Date.now() - 61_000 });
+    await run(home, read, ON);
+    // Paused was already reported, so only the change goes out.
+    expect(beatCalls().map((c) => c.body.state)).toEqual(['running']);
+  });
+
+  // TCK-2000, verifier round 1: the reports sent at once must not turn a failing server into a call on every tool call.
+  it('TCK-2000: a failing heartbeat (500) is tried at most once a minute, also by the reports sent at once', async () => {
+    const home = boundHome();
+    respond = (m: string, u: string) => (u === '/api/mcp/coordination/sessions/heartbeat' ? { status: 500, body: {} } : coordReply(m, u));
+    await run(home, read, ON); // the first read: its heartbeat fails
+    expect(beatCalls()).toHaveLength(1);
+    requests.length = 0;
+    for (let i = 0; i < 3; i++) await run(home, read, ON);
+    expect(beatCalls()).toHaveLength(0);
+    // A turn end inside that minute sends nothing either; a session's end still tries once.
+    await run(home, { hook_event_name: 'Stop', cwd: '/tmp', background_tasks: [], session_crons: [] }, ON);
+    expect(beatCalls()).toHaveLength(0);
+    await run(home, { hook_event_name: 'SessionEnd', reason: 'logout', cwd: '/tmp' }, ON);
+    expect(beatCalls().map((c) => c.body.state)).toEqual(['gone']);
+    // A minute after the failure, the next tool call tries again at once, and a success clears the stamp.
+    respond = coordReply;
+    writeState(home, { ...readState(home), beatFailAt: Date.now() - 61_000 });
+    requests.length = 0;
+    await run(home, read, ON);
+    expect(beatCalls().map((c) => c.body.state)).toEqual(['running']);
+    expect(readState(home).beatFailAt).toBeUndefined();
+  });
+
+  it('TCK-2000: a read whose heartbeat fails sends no second heartbeat for the pause it brings', async () => {
+    const home = boundHome();
+    respond = (m: string, u: string) => (u === '/api/mcp/coordination/sessions/heartbeat' ? { status: 500, body: {} } : coordReply(m, u));
+    box = { messages: [], cursor: 0, pause: { paused: true, since: '2026-12-10T05:00:00Z', message_id: 5, body: 'Pause at a safe point.', by: 'owner' } };
+    const r = await run(home, prompt, ON);
+    expect(r.ctx).toMatch(/\[coord\] PAUSED/);
+    expect(beatCalls().map((c) => c.body.state)).toEqual(['running']);
+    // A minute later the server answers again, and the next read reports the pause.
+    respond = coordReply;
+    writeState(home, { ...readState(home), inboxAt: Date.now() - 61_000, beatFailAt: Date.now() - 61_000 });
+    requests.length = 0;
+    await run(home, read, ON);
+    expect(beatCalls().map((c) => c.body.state)).toEqual(['paused']);
+  });
+
+  it('TCK-2000: a hanging heartbeat costs one wait a minute, not one on every tool call', async () => {
+    const home = boundHome();
+    respond = (m: string, u: string) => (u === '/api/mcp/coordination/sessions/heartbeat' ? 'hang' : coordReply(m, u));
+    await run(home, read, ON); // waits for the timeout once
+    const ms: number[] = [];
+    for (let i = 0; i < 3; i++) ms.push((await run(home, read, ON)).ms);
+    expect(Math.max(...ms)).toBeLessThan(1500);
+    const stop = await run(home, { hook_event_name: 'Stop', cwd: '/tmp', background_tasks: [], session_crons: [] }, ON);
+    expect(stop.ms).toBeLessThan(1500);
+  }, 40000);
+
+  it('TCK-2000: a prompt more than a minute after an idle turn end reports running at once, not 5 minutes later', async () => {
+    const home = boundHome();
+    await run(home, read, ON);
+    await run(home, { hook_event_name: 'Stop', cwd: '/tmp', background_tasks: [], session_crons: [] }, ON);
+    writeState(home, { ...readState(home), inboxAt: Date.now() - 120_000 });
+    requests.length = 0;
+    await run(home, prompt, ON);
+    expect(beatCalls().map((c) => c.body.state)).toEqual(['running']);
+    expect(inboxCalls()).toHaveLength(1);
+  });
+
+  it('TCK-2000: a session in a listed repo with no ticket reports idle at Stop and gone at SessionEnd', async () => {
+    const home = sandbox({ enabled: true, repos: [{ remote: REMOTE, deployBranch: 'main' }] });
+    const dir = gitRepo(REMOTE, 'main');
+    await run(home, { hook_event_name: 'Stop', cwd: dir, background_tasks: [], session_crons: [] }, ON);
+    await run(home, { hook_event_name: 'SessionEnd', reason: 'other', cwd: dir }, ON);
+    expect(beatCalls().map((c) => [c.body.state, c.body.ticket])).toEqual([['idle', undefined], ['gone', undefined]]);
+  });
+
+  it('TCK-2000: a session bound to a closed ticket outside a listed repo reports nothing; inside one it reports with no ticket', async () => {
+    const home = boundHome({ ...SAME, status: 'shipped' });
+    await run(home, { hook_event_name: 'Stop', cwd: '/tmp', background_tasks: [], session_crons: [] }, ON);
+    expect(beatCalls()).toHaveLength(0);
+    const listed = sandbox({ enabled: true, repos: [{ remote: REMOTE, deployBranch: 'main' }] });
+    seed(listed, { ...SAME, status: 'shipped' });
+    await run(listed, { hook_event_name: 'Stop', cwd: gitRepo(REMOTE, 'main'), background_tasks: [], session_crons: [] }, ON);
+    expect(beatCalls().map((c) => [c.body.state, 'ticket' in c.body])).toEqual([['idle', false]]);
+  });
+
+  it('TCK-2000: after a continue (paused: false stored) reports say idle and running again; a SessionEnd while paused says gone', async () => {
+    const home = boundHome();
+    writeState(home, { paused: false, beatState: 'paused', beatAt: Date.now() - 1000, inboxAt: Date.now() - 1000 });
+    await run(home, { hook_event_name: 'Stop', cwd: '/tmp', background_tasks: [], session_crons: [] }, ON);
+    await run(home, read, ON); // inside the inbox minute: the state changed, so running goes out at once
+    expect(beatCalls().map((c) => c.body.state)).toEqual(['idle', 'running']);
+    requests.length = 0;
+    writeState(home, { ...readState(home), paused: true, pause: { message_id: 3, since: 't', body: 'lid' } });
+    await run(home, { hook_event_name: 'SessionEnd', reason: 'logout', cwd: '/tmp' }, ON);
+    expect(beatCalls().map((c) => c.body.state)).toEqual(['gone']);
+  });
+
+  it('TCK-2000: after a continue, a read inside 5 minutes sends no report when running was the last one', async () => {
+    const home = boundHome();
+    writeState(home, { paused: false, beatAt: Date.now() - 1000, beatState: 'running', inboxAt: Date.now() - 61_000 });
+    await run(home, read, ON);
+    expect(inboxCalls()).toHaveLength(1);
+    expect(beatCalls()).toHaveLength(0);
+  });
+
+  it('TCK-2000: every finished task status counts as finished at a turn end', async () => {
+    const home = boundHome();
+    for (const status of ['completed', 'failed', 'cancelled', 'canceled', 'killed', 'done', 'error', 'Completed']) {
+      requests.length = 0;
+      await run(home, { hook_event_name: 'Stop', cwd: '/tmp', background_tasks: [{ type: 'shell', status }], session_crons: [] }, ON);
+      expect([status, beatCalls().map((c) => c.body.state)]).toEqual([status, ['idle']]);
+    }
+    for (const task of [{ type: 'shell', status: 'running' }, { type: 'subagent', status: 'pending' }, { type: 'shell' }]) {
+      requests.length = 0;
+      await run(home, { hook_event_name: 'Stop', cwd: '/tmp', background_tasks: [task], session_crons: [] }, ON);
+      expect([task, beatCalls().map((c) => c.body.state)]).toEqual([task, ['running']]);
+    }
+  });
+
   it('a session neither bound nor in a listed repo makes no call; COORD_INBOX=off makes none either', async () => {
     const r = await run(sandbox(), prompt, ON);
     expect(r.json).toBeNull();

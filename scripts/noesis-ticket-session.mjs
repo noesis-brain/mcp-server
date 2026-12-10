@@ -1050,8 +1050,79 @@ function messageLine(m) {
 }
 
 /**
+ * The session's state as the Chief view shows it (TCK-2000). The hook used to report only `running`, so a session that
+ * finished or closed stayed "running" for a week. It never sends a note: the server keeps the note the session or the
+ * Chief wrote (INC-5a).
+ */
+const heartbeatBody = (ids, cwd, entry, st, state) => {
+  const host = oneLine(os.hostname(), 100);
+  return {
+    session_id: ids[0],
+    state,
+    ...(fits(host, 100) ? { machine: host } : {}),
+    ...(fits(cwd, 500) ? { cwd } : {}),
+    ...(openEntry(entry) ? { ticket: entry.key } : {}),
+    ...(fits(st.name, 100) ? { name: st.name } : {}),
+  };
+};
+
+/** A background task that has finished (the Stop input's task statuses, Claude Code 2.1.309). */
+const FINISHED_TASK = /^(completed|failed|cancelled|canceled|killed|done|error)$/i;
+
+/**
+ * The state a turn's end reports: paused while the owner's pause stands; running while a background task is unfinished
+ * or a wakeup is armed (that work wakes the session again); idle otherwise.
+ */
+export function stopState(p, st) {
+  if (st && st.paused === true) return 'paused';
+  const tasks = Array.isArray(p.background_tasks) ? p.background_tasks : [];
+  const crons = Array.isArray(p.session_crons) ? p.session_crons : [];
+  if (crons.length || tasks.some((t) => !FINISHED_TASK.test(String(t && t.status)))) return 'running';
+  return 'idle';
+}
+
+/** A heartbeat failed less than a minute ago: the reports sent at once wait, so a down or hanging server costs one try a minute. */
+const beatFailedRecently = (st, now) => typeof st.beatFailAt === 'number' && now - st.beatFailAt < COORD_INBOX_MS && now >= st.beatFailAt;
+
+/**
+ * Sends one heartbeat. The failure is stamped before the call, so a call that hangs or a hook stopped in the middle
+ * counts as a failure; a success clears the stamp and records the state reported.
+ */
+async function sendBeat(cfg, sessionId, st, body, now) {
+  st.beatFailAt = now;
+  writeCoord(sessionId, st);
+  try {
+    await api(cfg, 'POST', '/api/mcp/coordination/sessions/heartbeat', body);
+  } catch {
+    return false;
+  }
+  delete st.beatFailAt;
+  st.beatAt = now;
+  st.beatState = body.state;
+  writeCoord(sessionId, st);
+  return true;
+}
+
+/**
+ * Reports a state now, at a turn's end or a session's end (TCK-2000): `gone` at a SessionEnd, except a /clear. A turn's
+ * end sends nothing while a heartbeat failed less than a minute ago; a session's end always tries once.
+ */
+async function reportEnd(p, entry, now = Date.now()) {
+  const ids = sessionIds(p.session_id, entry);
+  if (process.env.COORD_INBOX === 'off' || !ids.length) return;
+  if (p.hook_event_name === 'SessionEnd' && p.reason === 'clear') return;
+  const cfg = loadConfig(p.cwd);
+  if (!cfg) return;
+  const st = readCoord(p.session_id);
+  const ending = p.hook_event_name === 'SessionEnd';
+  if (!ending && beatFailedRecently(st, now)) return;
+  await sendBeat(cfg, p.session_id, st, heartbeatBody(ids, p.cwd, entry, st, ending ? 'gone' : stopState(p, st)), now);
+}
+
+/**
  * At most once a minute: the messages since this session's cursors and the pause flag, as context lines;
- * and at most every 5 minutes, the session's heartbeat. Both of the session's ids are read (see
+ * and at most every 5 minutes, the session's heartbeat, at once when its state changed (TCK-2000), except while a heartbeat
+ * failed less than a minute ago. Both of the session's ids are read (see
  * sessionIds), each with its own cursor; a broadcast both answers carry is shown once. The minute is
  * stamped before the calls, so a slow or failing API is tried again only a minute later. Every field of
  * the answer is folded to one line, so an answer cannot add a line of its own. Silent when the API is down.
@@ -1060,30 +1131,30 @@ async function coordCheck(sessionId, cwd, entry, now = Date.now()) {
   const ids = sessionIds(sessionId, entry);
   if (process.env.COORD_INBOX === 'off' || !ids.length) return null;
   const st = readCoord(sessionId);
-  if (typeof st.inboxAt === 'number' && now - st.inboxAt < COORD_INBOX_MS && now >= st.inboxAt) return null;
+  // At a prompt or a tool call the session works, or waits at the owner's pause (TCK-2000).
+  const want = st.paused === true ? 'paused' : 'running';
+  const throttled = typeof st.inboxAt === 'number' && now - st.inboxAt < COORD_INBOX_MS && now >= st.inboxAt;
+  if (throttled && (st.beatState === want || beatFailedRecently(st, now))) return null;
   const cfg = loadConfig(cwd);
   if (!cfg) return null;
+  if (throttled) {
+    // Only the state changed (the first tool call after an idle turn end): report it at once; the inbox keeps its cadence.
+    await sendBeat(cfg, sessionId, st, heartbeatBody(ids, cwd, entry, st, want), now);
+    return null;
+  }
   st.inboxAt = now;
   writeCoord(sessionId, st);
-  const host = oneLine(os.hostname(), 100);
   const beat =
-    typeof st.beatAt === 'number' && now - st.beatAt < COORD_HEARTBEAT_MS && now >= st.beatAt
+    st.beatState === want && typeof st.beatAt === 'number' && now - st.beatAt < COORD_HEARTBEAT_MS && now >= st.beatAt
       ? null
-      : api(cfg, 'POST', '/api/mcp/coordination/sessions/heartbeat', {
-          session_id: ids[0],
-          state: 'running',
-          ...(fits(host, 100) ? { machine: host } : {}),
-          ...(fits(cwd, 500) ? { cwd } : {}),
-          ...(openEntry(entry) ? { ticket: entry.key } : {}),
-          ...(fits(st.name, 100) ? { name: st.name } : {}),
-        });
+      : sendBeat(cfg, sessionId, st, heartbeatBody(ids, cwd, entry, st, want), now);
   const cursors = st.cursors && typeof st.cursors === 'object' ? st.cursors : {};
   const since = (id) => (Number.isInteger(cursors[id]) && cursors[id] >= 0 ? cursors[id] : 0);
-  const [beatRes, ...boxes] = await Promise.allSettled([
+  // sendBeat records its own result, so only the inbox answers are read here.
+  const [, ...boxes] = await Promise.allSettled([
     beat,
     ...ids.map((id) => api(cfg, 'GET', `/api/mcp/coordination/inbox?session=${encodeURIComponent(id)}&since=${since(id)}`)),
   ]);
-  if (beat && beatRes.status === 'fulfilled') st.beatAt = now;
   const seen = new Map();
   let pause = null;
   let more = false;
@@ -1134,6 +1205,9 @@ async function coordCheck(sessionId, cwd, entry, now = Date.now()) {
       lines.push(pausedLine(stored || {}));
     }
   }
+  // The pause just started or ended in this read: the Chief view shows it now, not at the next report (TCK-2000).
+  const after = st.paused === true ? 'paused' : 'running';
+  if (after !== want && !beatFailedRecently(st, now)) await sendBeat(cfg, sessionId, st, heartbeatBody(ids, cwd, entry, st, after), now);
   writeCoord(sessionId, st);
   return lines.length ? lines.join('\n') : null;
 }
@@ -1955,7 +2029,13 @@ export async function decide(p) {
     return null;
   }
   await endWait(p).catch(() => null);
-  if (p.agent_id || event === 'Stop' || event === 'SessionEnd') return null;
+  if (p.agent_id) return null;
+  if (event === 'Stop' || event === 'SessionEnd') {
+    // The session's state at a turn's end or its end (TCK-2000), for the same sessions the Chief hears from.
+    const ended = readCache(p.session_id);
+    if (openEntry(ended) || repoOf(p.cwd, sw)) await reportEnd(p, ended).catch(() => null);
+    return null;
+  }
   if (event !== 'PreToolUse' && event !== 'UserPromptSubmit') return decideTicket(p, sw);
   // The Chief of Staff, only for a bound session or a session in a listed repo. It runs beside the
   // ticket steps, so the hook still answers within one network timeout.
