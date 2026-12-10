@@ -170,11 +170,25 @@ function mapTicket(t, wts, main, agentsBySid) {
   return { worktree: hit ? hit[1] : null, mapBy: hit ? hit[0] : null, session: agent || null, sessionId: sid || null };
 }
 
+// Whether a worktree's submodule changed only by untracked content that is all node_modules (TCK-2000).
+// coord-start.mjs links md-manager-mcp-server/node_modules in every worktree, and the package's
+// .gitignore said `node_modules/`, which matches a folder but not a link: so every ticket looked like
+// an MCP change (false C2 and C7 rows). A commit, a tracked edit or any other untracked file still counts.
+function onlyNodeModulesLink(wtPath, sub) {
+  const line = git(wtPath, ['status', '--porcelain=v2', '--', sub]).out.split('\n').find((l) => l.startsWith('1 ') && l.endsWith(` ${sub}`));
+  if (!line) return false;
+  const [, xy, field] = line.split(' ');
+  if (xy !== '.M' || field !== 'S..U') return false;
+  const others = lines(git(path.join(wtPath, sub), ['ls-files', '--others', '--exclude-standard']).out);
+  return others.length > 0 && others.every((f) => f === 'node_modules' || f.startsWith('node_modules/'));
+}
+
 function changedFiles(wt, base) {
   const committed = base ? lines(git(wt.path, ['diff', '--name-only', `${base}`, 'HEAD']).out) : [];
   // The raw output: "XY path" starts with a space when only the worktree changed, and a trim
   // would cut it off the first line.
-  const raw = git(wt.path, ['status', '--porcelain=v1', '-uall']).raw.split('\n').filter(Boolean);
+  const raw = git(wt.path, ['status', '--porcelain=v1', '-uall']).raw.split('\n').filter(Boolean)
+    .filter((l) => !(l.slice(3) === MCP_DIR && onlyNodeModulesLink(wt.path, MCP_DIR)));
   const uncommitted = raw.map((l) => l.slice(3).replace(/^"|"$/g, '').split(' -> ').pop());
   return { committed: committed.filter(keep), uncommitted: uncommitted.filter(keep), statusLines: raw };
 }
@@ -1293,6 +1307,54 @@ function selftest() {
       eq('base CLI: --base names the ref', [jb && jb.main.ref, jb && jb.tickets.find((x) => x.key === 'TCK-21').committed], ['loop/tck-21', []]);
       const cliBare = cli('--base', '--json');
       eq('base CLI: a --base with no ref is refused, not ignored', [cliBare.status, cliBare.stderr.includes('--base needs a ref')], [2, true]);
+    }
+
+    // TCK-2000: md-manager-mcp-server as a real submodule. coord-start.mjs links its node_modules in every
+    // worktree; with the old `node_modules/` rule that link was untracked content, so every ticket was "MCP changed".
+    {
+      const sr = path.join(root, 'submodule-case'); fs.mkdirSync(sr);
+      const cfg = (d) => { sh(d, 'config', 'user.email', 't@t'); sh(d, 'config', 'user.name', 't'); sh(d, 'config', 'commit.gpgsign', 'false'); };
+      const pkg = path.join(sr, 'mcp-origin'); fs.mkdirSync(pkg); sh(pkg, 'init', '-q', '-b', 'main'); cfg(pkg);
+      write(pkg, 'package.json', '{ "version": "2.12.0" }\n'); write(pkg, 'src/a.ts', 'export const a = 1;\n'); write(pkg, '.gitignore', 'node_modules/\n');
+      sh(pkg, 'add', '-A'); sh(pkg, 'commit', '-q', '-m', 'mcp base');
+      const p = path.join(sr, 'md'); fs.mkdirSync(p); sh(p, 'init', '-q', '-b', 'main'); cfg(p);
+      write(p, 'README.md', 'md\n'); sh(p, 'add', '-A'); sh(p, 'commit', '-q', '-m', 'base');
+      sh(p, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', pkg, MCP_DIR); sh(p, 'commit', '-q', '-m', 'add mcp');
+      const nm = path.join(sr, 'shared-node-modules'); fs.mkdirSync(nm);
+      const wtSub = (n) => {
+        const w = path.join(sr, `md-tck-${n}`); sh(p, 'worktree', 'add', '-q', '-b', `loop/tck-${n}`, w, 'main');
+        sh(w, '-c', 'protocol.file.allow=always', 'submodule', 'update', '-q', '--init');
+        fs.symlinkSync(nm, path.join(w, MCP_DIR, 'node_modules'));
+        return w;
+      };
+      const s31 = wtSub(31); write(s31, 'README.md', 'md 31\n'); write(s31, `${MCP_DIR}.code-workspace`, '{}\n'); // the link, and changes in the parent repository (one named like the MCP folder)
+      const s32 = wtSub(32); write(path.join(s32, MCP_DIR), 'src/a.ts', 'export const a = 32;\n'); // a tracked edit in the submodule
+      const s33 = wtSub(33); write(path.join(s33, MCP_DIR), 'src/new.ts', 'export const n = 1;\n'); // another untracked file
+      const s34 = wtSub(34); write(path.join(s34, MCP_DIR), 'src/b.ts', 'export const b = 1;\n'); sh(path.join(s34, MCP_DIR), 'add', 'src/b.ts'); sh(path.join(s34, MCP_DIR), '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'own'); // a commit in the submodule
+      const s35 = wtSub(35); fs.mkdirSync(path.join(s35, MCP_DIR, 'node_modules-x')); write(path.join(s35, MCP_DIR), 'node_modules-x/y.js', 'x\n'); // a name that only starts like node_modules
+      const s36 = wtSub(36); write(path.join(s36, MCP_DIR), 'src/c.ts', 'export const c = 1;\n'); sh(path.join(s36, MCP_DIR), 'add', 'src/c.ts'); sh(path.join(s36, MCP_DIR), '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'own'); sh(s36, 'add', MCP_DIR); // a new pointer, staged in the parent
+      eq('submodule: the fixture link shows as untracked content in the submodule, also beside a submodule commit or a staged pointer', [s31, s34, s36].map((w) => git(w, ['status', '--porcelain=v2', '--', MCP_DIR]).out.split(' ').slice(1, 3).join(' ')), ['.M S..U', '.M SC.U', 'MM S..U']);
+      const bs = { issues: [31, 32, 33, 34, 35, 36].map((n) => ({ key: `TCK-${n}`, work_status: 'implementing' })) };
+      // Read-only here too: tracked files with a new date make a plain `git status` rewrite an index.
+      const later2 = new Date(Date.now() + 5000);
+      for (const w of [s31, s33]) { fs.utimesSync(path.join(w, 'README.md'), later2, later2); fs.utimesSync(path.join(w, MCP_DIR, 'package.json'), later2, later2); }
+      const idxOf = (d) => git(d, ['rev-parse', '--path-format=absolute', '--git-path', 'index']).out;
+      const indexes = [s31, s32, s33, s34, s35, s36].flatMap((w) => [idxOf(w), idxOf(path.join(w, MCP_DIR))]);
+      const hashIdx = () => indexes.map((f) => { try { return createHash('sha256').update(fs.readFileSync(f)).digest('hex'); } catch { return null; } });
+      const idxBefore = hashIdx();
+      const rs = scan({ repo: p, board: bs, agents: [], npm: '2.12.0', withProcesses: false });
+      eq('submodule: read-only: the scan rewrote no parent or submodule index', hashIdx(), idxBefore);
+      const mcpOf = (k) => Boolean(rs.tickets.find((x) => x.key === k).mcp);
+      eq('submodule: the node_modules link alone is not "MCP changed"; a tracked edit, another untracked file, a submodule commit, a look-alike name and a staged pointer are', [31, 32, 33, 34, 35, 36].map((n) => mcpOf(`TCK-${n}`)), [false, true, true, true, true, true]);
+      eq('submodule: no C7 row names a ticket whose only MCP change is the link', rs.conflicts.filter((c) => c.kind === 'C7' && (c.a === 'TCK-31' || c.b === 'TCK-31')).length, 0);
+      eq('submodule: the link does not count among the ticket\'s files; the parent repository\'s own changes still do', rs.tickets.find((x) => x.key === 'TCK-31').uncommitted, ['README.md', `${MCP_DIR}.code-workspace`]);
+      // The link plus a tracked edit is still a change (the link check never hides a real one).
+      write(path.join(s31, MCP_DIR), 'src/a.ts', 'export const a = 31;\n');
+      const rs2 = scan({ repo: p, board: bs, agents: [], npm: '2.12.0', withProcesses: false });
+      eq('submodule: the link plus a tracked edit is "MCP changed"', Boolean(rs2.tickets.find((x) => x.key === 'TCK-31').mcp), true);
+      // This package's own .gitignore ignores a node_modules link, not only a folder.
+      const own = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '.gitignore'), 'utf8');
+      eq('submodule: this package\'s .gitignore has the rule `node_modules` with no slash', /^node_modules$/m.test(own), true);
     }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

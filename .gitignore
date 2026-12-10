@@ -1,5 +1,5 @@
-# Dependencies
-node_modules/
+# Dependencies (no slash: also a node_modules link, which coord-start.mjs makes in every worktree, TCK-2000)
+node_modules
 
 # Build output
 dist/
