@@ -8,6 +8,7 @@
 //   node coord-close.mjs candidates [--self-pid <pid>] [same options as check] [--json]
 //   node coord-close.mjs ask --session <id> [--by-message] [same options as check] [--json]
 //   node coord-close.mjs close --session <id> [same options as check] [--json]
+//   node coord-close.mjs gone --session <id> [--agents <agents.json>] [--json]
 //   node coord-close.mjs --selftest
 //
 // `check` gives each local interactive Claude Code session a verdict: yes, no or maybe. Each reason
@@ -49,6 +50,13 @@
 // unique id when only shells run in it, reports the session as gone, and prints
 // `claude --resume <id>`. It never closes the Chief's own session or a background agent.
 //
+// `gone` (TCK-2000) marks a dead session `gone` on the server, so the Chief view stops showing it
+// running and "Sessions waiting for you" drops its wait. coord-scan.mjs lists such a session (`dead`),
+// and `gone` reads every fact again first: the server's row (not gone yet), that the session is this
+// computer's (its machine is this host, or its transcript is under ~/.claude/projects), that
+// `claude agents --json` does not list it, and that it has not reported for DEAD_AFTER_S. The report
+// keeps the row's ticket, folder and machine. It stops nothing and types nothing.
+//
 // It only reads: `claude agents --json`, `ps`, `lsof`, git (with GIT_OPTIONAL_LOCKS=0), the files
 // named above, the installed hook and skills, and `npm view`. Its API calls are GETs. Check and
 // candidates write nothing; `record` and `ask` write only the session's file under
@@ -71,6 +79,8 @@ const MCP_DIR = 'md-manager-mcp-server';
 const MCP_PACKAGE = '@noesis-brain/mcp-server';
 const HOOK_SCRIPT = 'noesis-ticket-session.mjs';
 const TRANSCRIPT_TAIL_BYTES = 8 * 1024 * 1024;
+/** A session that has not reported for this long, and that no Claude Code process runs, is dead (TCK-2000). */
+export const DEAD_AFTER_S = 600;
 const WAKEUP_MIN_S = 60;
 const WAKEUP_MAX_S = 3600;
 export const GROUP_SIZE = 4;
@@ -1093,6 +1103,42 @@ export function actDeps(args, base = realDeps(args)) {
   };
 }
 
+// ── gone: a dead session (TCK-2000) ──────────────────────────────────────────
+
+/**
+ * Marks a dead session gone on the server, after reading every fact again (see the header). Returns
+ * {gone, sessionId, why?, already?, ticket?}. It never marks a session of another computer, one that
+ * `claude agents` lists, one it cannot read, or one that reported in the last DEAD_AFTER_S.
+ */
+export async function markGone(args, deps) {
+  const sid = args.session;
+  const no = (why) => ({ gone: false, sessionId: sid, why });
+  if (!sidOk(sid)) return no('not a session id');
+  const list = await deps.get('/api/mcp/coordination/sessions');
+  if (!list || !Array.isArray(list.sessions)) return no('could not read the sessions from the server');
+  const row = list.sessions.find((s) => s && s.session_id === sid);
+  if (!row) return no('the server lists no such session');
+  if (row.state === 'gone') return { gone: true, already: true, sessionId: sid, why: 'it is already gone' };
+  const host = deps.host();
+  const mine = (typeof row.machine === 'string' && row.machine !== '' && row.machine === host) || Boolean(transcriptFile(sid, deps.configDir()));
+  if (!mine) return no(`it is not this computer's session (machine ${row.machine || 'unknown'}, and no transcript here)`);
+  const agents = deps.agents();
+  if (!Array.isArray(agents)) return no('could not read `claude agents --json`');
+  if (agents.some((a) => a && a.sessionId === sid)) return no('`claude agents` lists it: it still runs');
+  const age = typeof row.age_seconds === 'number' ? row.age_seconds : Number.NaN;
+  if (!Number.isFinite(age) || age < DEAD_AFTER_S) return no(`it reported ${Number.isFinite(age) ? `${Math.floor(age / 60)} min` : 'at an unknown time'} ago; a session is marked gone only after ${DEAD_AFTER_S / 60} min`);
+  const ticket = typeof row.ticket === 'string' && /^TCK-\d{1,9}$/.test(row.ticket) ? row.ticket : null;
+  const ok = await deps.post('/api/mcp/coordination/sessions/heartbeat', {
+    session_id: sid,
+    state: 'gone',
+    ...(row.machine ? { machine: row.machine } : {}),
+    ...(row.cwd ? { cwd: row.cwd } : {}),
+    ...(ticket ? { ticket } : {}),
+    note: 'no Claude Code process on this computer: marked gone by the Chief of Staff',
+  });
+  return ok ? { gone: true, sessionId: sid, ticket } : no('the server did not take the report');
+}
+
 // ── --prove-read-only ────────────────────────────────────────────────────────
 
 // The commands a check may run. Everything else (and git's writing subcommands) is a side effect.
@@ -1884,6 +1930,42 @@ async function selftest() {
     ].join('\n'), NOW);
     eq('tab ids come only from the results of the session\'s own Chrome tab tools', tt.tabIds, [11586499, 11586500]);
     eq('a stopped wakeup is not armed', readTranscript(line({ type: 'assistant', timestamp: iso(NOW - 10_000), message: { content: [{ type: 'tool_use', name: 'ScheduleWakeup', input: { stop: true } }] } }), NOW).wakeupAt, 0);
+
+    // gone (TCK-2000): a dead session is marked gone only after every fact is read again.
+    {
+      const DEAD = 'dddddddd-0000-4000-8000-000000000001';
+      const ELSEWHERE = 'eeeeeeee-0000-4000-8000-000000000002';
+      const deadRow = (over = {}) => ({ session_id: DEAD, machine: 'this-mac', cwd: '/work/md-manager-tck-7', ticket: 'TCK-7', state: 'idle', note: 'INC-3', age_seconds: 900, last_seen_at: '2026-11-14T12:45:00Z', name: 'tck-7', role: null, ...over });
+      const posts = [];
+      const goneDeps = (over = {}) => ({
+        get: async (p) => (p === '/api/mcp/coordination/sessions' ? { sessions: [deadRow(), deadRow({ session_id: ELSEWHERE, machine: 'other-pc', ticket: null })] } : null),
+        post: async (p, body) => { posts.push([p, body]); return true; },
+        agents: () => [{ sessionId: 'ffffffff-0000-4000-8000-000000000003', cwd: '/w' }],
+        host: () => 'this-mac',
+        configDir: () => cfg,
+        ...over,
+      });
+      const g = async (session, over) => { posts.length = 0; const r = await markGone({ session }, goneDeps(over)); return [r.gone, r.why || null, posts.length]; };
+      posts.length = 0;
+      const ok = await markGone({ session: DEAD }, goneDeps());
+      eq('gone: a dead session of this computer is reported gone with its own ticket, folder and machine, and a note', [ok.gone, ok.ticket, posts], [true, 'TCK-7', [['/api/mcp/coordination/sessions/heartbeat', { session_id: DEAD, state: 'gone', machine: 'this-mac', cwd: '/work/md-manager-tck-7', ticket: 'TCK-7', note: 'no Claude Code process on this computer: marked gone by the Chief of Staff' }]]]);
+      eq('gone: a session of another computer is never marked', await g(ELSEWHERE), [false, "it is not this computer's session (machine other-pc, and no transcript here)", 0]);
+      write(path.join(cfg, 'projects', '-other', `${ELSEWHERE}.jsonl`), '{}\n');
+      posts.length = 0;
+      await markGone({ session: ELSEWHERE }, goneDeps());
+      eq('gone: ... unless its transcript is on this computer (its machine name changed); the report keeps the row\'s own machine', posts.map((x) => [x[1].state, x[1].machine]), [['gone', 'other-pc']]);
+      eq('gone: a session that `claude agents` lists still runs', await g(DEAD, { agents: () => [{ sessionId: DEAD, cwd: '/w' }] }), [false, '`claude agents` lists it: it still runs', 0]);
+      eq('gone: an unreadable `claude agents` marks nothing', await g(DEAD, { agents: () => null }), [false, 'could not read `claude agents --json`', 0]);
+      const aged = (n) => ({ get: async () => ({ sessions: [deadRow({ age_seconds: n })] }) });
+      eq(`gone: ${DEAD_AFTER_S / 60} min without a report is the limit: ${DEAD_AFTER_S - 1} s is too early, ${DEAD_AFTER_S} s marks it`, [await g(DEAD, aged(DEAD_AFTER_S - 1)), (await g(DEAD, aged(DEAD_AFTER_S))).slice(0, 1), DEAD_AFTER_S], [[false, 'it reported 9 min ago; a session is marked gone only after 10 min', 0], [true], 600]);
+      eq('gone: an unknown age marks nothing', await g(DEAD, aged(null)), [false, 'it reported at an unknown time ago; a session is marked gone only after 10 min', 0]);
+      eq('gone: a row already gone is left alone; an unknown session or an unreadable list marks nothing', [await g(DEAD, { get: async () => ({ sessions: [deadRow({ state: 'gone' })] }) }), await g('aaaaaaaa-0000-4000-8000-00000000000a'), await g(DEAD, { get: async () => null }), await g('../x')],
+        [[true, 'it is already gone', 0], [false, 'the server lists no such session', 0], [false, 'could not read the sessions from the server', 0], [false, 'not a session id', 0]]);
+      posts.length = 0;
+      await markGone({ session: DEAD }, goneDeps({ get: async () => ({ sessions: [deadRow({ ticket: 'TCK-x', cwd: null, machine: 'this-mac' })] }) }));
+      eq('gone: a bad ticket or an empty folder is left out of the report, never sent', posts.map((x) => Object.keys(x[1])), [['session_id', 'state', 'machine', 'note']]);
+      eq('gone: a report the server refuses is not a gone', await g(DEAD, { post: async () => false }), [false, 'the server did not take the report', 0]);
+    }
   } finally {
     if (savedCfg === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = savedCfg;
     fs.rmSync(root, { recursive: true, force: true });
@@ -1921,7 +2003,7 @@ function parseArgs(argv) {
   return args;
 }
 
-const USAGE = 'usage: coord-close.mjs ask --session <id> [--by-message] [--closed <file>] [--json] | close --session <id> [--closed <file>] [--json] | check [--session <id> | --pid <pid> | --all [--save]] [--closed <file>] [--repo <main checkout>] [--agents <file>] [--json] [--prove-read-only] | record (--pid <pid> | --session <id>) --verdict yes|no [--left <text>]... | candidates [--self-pid <pid>] [--json] [--prove-read-only] | --selftest';
+const USAGE = 'usage: coord-close.mjs ask --session <id> [--by-message] [--closed <file>] [--json] | close --session <id> [--closed <file>] [--json] | gone --session <id> [--agents <file>] [--json] | check [--session <id> | --pid <pid> | --all [--save]] [--closed <file>] [--repo <main checkout>] [--agents <file>] [--json] [--prove-read-only] | record (--pid <pid> | --session <id>) --verdict yes|no [--left <text>]... | candidates [--self-pid <pid>] [--json] [--prove-read-only] | --selftest';
 
 /** The Claude Code process this script runs under (the nearest `claude` among its parents), or null. */
 export function selfSessionPid(ps, from = process.pid) {
@@ -1978,6 +2060,13 @@ async function main(argv) {
         ? (r.asked ? (r.by === 'message' ? `ready: send this to ${r.name} with SendMessage:\n${r.line}` : `asked ${r.name || r.sessionId}${r.confirmed ? ' (it arrived as a prompt)' : ' (not confirmed in its transcript within 60 s)'}`) : `not asked: ${r.why}`)
         : [r.closed ? `closed ${r.name || r.sessionId} (${r.folder}); to reopen it: ${r.resume}` : `not closed: ${r.why}`, ...r.steps.map((x) => `  ${x}`)].join('\n'));
       return args.cmd === 'ask' ? (r.asked ? 0 : 1) : r.closed ? 0 : 1;
+    }
+    if (args.cmd === 'gone') {
+      if (!args.session) { console.error('gone needs --session <id>'); return 2; }
+      const d = actDeps(args, deps);
+      const r = await markGone(args, { ...d, host: () => os.hostname().slice(0, 100) });
+      console.log(args.json ? JSON.stringify(r, null, 2) : r.gone ? (r.already ? `${r.sessionId}: ${r.why}` : `marked ${r.sessionId} gone${r.ticket ? ` (${r.ticket})` : ''}`) : `not marked gone: ${r.why}`);
+      return r.gone ? 0 : 1;
     }
     if (args.cmd === 'record') {
       const sid = args.session || (args.pid ? sessionOfPid(args.pid, deps) : null);

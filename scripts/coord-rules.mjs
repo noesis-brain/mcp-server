@@ -23,6 +23,11 @@
 //   - C17 with `answered` (TCK-1983): a `wake` for a stopped loop whose card the owner answered after
 //     it last read its inbox; the Chief sends its line with SendMessage, once per answered card.
 //
+//   - the scan's `dead` list (TCK-2000): a session of this computer that no Claude Code process runs. A
+//     `mark-gone` (coord-close.mjs gone --session <id>, which reads every fact again before it reports the
+//     session gone). It is a rule: no card, no decide, no wait; a session that still lives reports again and is
+//     shown running. The list is no conflict row: the server takes conflict kinds C1 to C21 only.
+//
 // Every action has a key (kind, the pair, the action), so the Chief acts once per conflict, not on
 // every scan: it passes the keys it already acted on as `done`.
 //
@@ -50,6 +55,7 @@ export const HOT_STOP = { reversible: false, shared: false, userVisible: false, 
 const TAB_CLEANUP = { reversible: true, shared: false, userVisible: true, touches: [], confidence: 'high', evidence: 'measured' };
 
 const ticketNumber = (k) => Number(String(k).slice(4));
+const SID_RE = /^[A-Za-z0-9-]{8,64}$/;
 const ANSWER_RE = /^[A-D]$/;
 
 /** The line the Chief sends a stopped loop whose card the owner answered (TCK-1983): the card, the answer, and what to do. */
@@ -86,6 +92,7 @@ function sessionOf(scan, key) {
  *   close-tabs {ids, tickets}   (C20: close these sure-orphan loop tabs, after the cleanup decide)
  *   stop-process {pid, started, folder, ticket, command}   (C21: coord-hot.mjs stop, then the decide that records it)
  *   wake       {to_session, name, ticket, decision, line}   (C17: SendMessage the line to a stopped loop whose card was answered)
+ *   mark-gone  {session, name, ticket}   (the scan's dead list: coord-close.mjs gone --session <id> marks it gone)
  * Conflicts whose key is in `done` give no action.
  */
 export function rulesFor(scan, done = []) {
@@ -295,6 +302,13 @@ export function rulesFor(scan, done = []) {
       default:
         push(c, 'note', { type: 'note', text: `${c.kind} ${c.a}${c.b ? ` / ${c.b}` : ''}: ${c.detail}` });
     }
+  }
+  // The dead sessions (TCK-2000): one mark-gone each. Once marked, the server lists the session as gone, and the scan
+  // lists it no more.
+  for (const d of Array.isArray(scan.dead) ? scan.dead : []) {
+    if (!d || typeof d.sessionId !== 'string' || !SID_RE.test(d.sessionId)) continue;
+    const ticket = isTicket(d.ticket) ? d.ticket : null;
+    push({ kind: 'dead', a: d.sessionId, b: ticket || '' }, 'mark-gone', { type: 'mark-gone', session: d.sessionId, name: typeof d.name === 'string' ? d.name : null, ticket });
   }
   // C1: one card for the whole lane, keyed by its tickets, so a ticket that joins the lane makes a new card.
   if (lane.length >= 2) {
@@ -516,6 +530,16 @@ function selftest() {
   eq('rules C21: a worktree process names its ticket in both actions', (() => { const r = rulesFor({ conflicts: [{ ...c21, evidence: { ...c21.evidence, kind: 'worktree', ticket: 'TCK-7', folder: '/w/md-manager-tck-7' } }] }); return [r[0].ticket, r[1].ticket, r[1].evidence]; })(), ['TCK-7', 'TCK-7', ['TCK-7', '/w/md-manager-tck-7']]);
   eq('rules C21: C21 rows never count toward the ship lane', laneCard([shipScan.conflicts[0], { ...c21, a: 'TCK-9' }]).card.options[0].label, 'Ship TCK-9 first, then TCK-10');
   eq('rules C20: C20 rows never count toward the ship lane (a stored row naming a ticket included)', laneCard([shipScan.conflicts[0], ...[1, 2, 3].map((n) => ({ kind: 'C20', severity: 'low', a: 'TCK-9', b: '', detail: `x${n}`, evidence: {} }))]).card.options[0].label, 'Ship TCK-9 first, then TCK-10');
+  // The scan's dead list (TCK-2000): a session of this computer that no process runs.
+  const D = 'd1d1d1d1-0000-4000-8000-000000000001';
+  const dead1 = { sessionId: D, name: 'tck-7', ticket: 'TCK-7', state: 'idle', machine: 'this-mac', ageSeconds: 900, missingSince: 't', scans: 2, detail: 'tck-7 · TCK-7: mark it gone' };
+  const rd = rulesFor({ conflicts: [], dead: [dead1] });
+  eq('rules dead: one mark-gone for the session, with its name and ticket; no card, no decide, no message', rd, [{ key: `dead|${D}|TCK-7|mark-gone`, type: 'mark-gone', session: D, name: 'tck-7', ticket: 'TCK-7' }]);
+  eq('rules dead: done keys: a session is marked once', rulesFor({ conflicts: [], dead: [dead1] }, rd.map((x) => x.key)).length, 0);
+  eq('rules dead: a session with no ticket or a bad ticket is marked with ticket null, and a missing name is null', [rulesFor({ dead: [{ ...dead1, ticket: null }] })[0].ticket, rulesFor({ dead: [{ ...dead1, ticket: 'TCK-x' }] })[0].ticket, rulesFor({ dead: [{ ...dead1, name: undefined }] })[0].name, rulesFor({ dead: [{ ...dead1, name: 7 }] })[0].name, rulesFor({ dead: [{ ...dead1, name: { x: 1 } }] })[0].name], [null, null, null, null, null]);
+  eq('rules dead: an entry with no session id or a bad one gives no action; a scan with no list gives none', [rulesFor({ dead: [{ ...dead1, sessionId: '../x' }, { ...dead1, sessionId: undefined }, null, 'x'] }).length, rulesFor({}).length, rulesFor({ dead: 'x' }).length, rulesFor({ dead: { sessionId: D, ticket: null } }).length, rulesFor({ dead: 5 }).length], [0, 0, 0, 0, 0]);
+  eq('rules dead: two dead sessions make two actions, in the scan\'s order', rulesFor({ dead: [dead1, { ...dead1, sessionId: 'd2d2d2d2-0000-4000-8000-000000000002', ticket: null }] }).map((x) => x.session), [D, 'd2d2d2d2-0000-4000-8000-000000000002']);
+  eq('rules dead: the ship lane order does not change with dead sessions', laneCard([shipScan.conflicts[0]]).card.options[0].label, rulesFor({ ...shipScan, conflicts: [shipScan.conflicts[0]], dead: [dead1, dead1] }).find((a) => a.card).card.options[0].label);
   console.log(failed ? `${failed} FAILED` : 'all passed');
   return failed ? 1 : 0;
 }

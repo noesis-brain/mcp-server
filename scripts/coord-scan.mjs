@@ -35,6 +35,17 @@
 // watcher's scan post the same rows. It saves this run's CPU samples to ~/.claude/coord/cpu-samples.json,
 // the one file the scanner writes: the 15-minute window needs a sample from an earlier run.
 //
+// Dead sessions (TCK-2000): a session row the server lists (from --requests) that is not gone, belongs
+// to this computer (its machine is this host, or its transcript is under ~/.claude/projects), that
+// `claude agents --json` did not list in this scan and in the scan before, and that has not reported
+// for DEAD_AFTER_S (10 minutes). They are the result's `dead` list, not conflict rows: the server
+// takes conflict kinds C1 to C21 only, and the watcher posts `conflicts` as they are. The Chief marks
+// each one gone with `coord-close.mjs gone --session <id>`, which reads every fact again. "Two scans in
+// a row" needs the scan before, so the sessions this scan missed are saved to
+// ~/.claude/coord/absent-sessions.json (COORD_ABSENT_FILE for tests; '' saves nothing): the second
+// file the scanner writes. When `claude agents` cannot be read, no session is counted as missing and
+// the list is emptied; without --requests the file is left as it is.
+//
 // It only reads: git status, diff, rev-list and worktree list, the files of each worktree, the
 // loop registry (~/.claude/loop-supervisor/<session>.json), the tail of a planning ticket's session
 // transcript and its plan file, `claude agents --json`, `lsof` and
@@ -52,6 +63,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { look as hotLook } from './coord-hot.mjs';
+import { DEAD_AFTER_S, transcriptFile } from './coord-close.mjs';
 
 const ACTIVE = ['planning', 'ready_to_implement', 'implementing', 'iterating', 'ready_to_merge', 'deploying'];
 const MCP_DIR = 'md-manager-mcp-server';
@@ -152,10 +164,12 @@ function ticketNumberOf(wt) {
   return m ? Number(m[1]) : null;
 }
 
-function loadAgents(file) {
+/** The `claude agents --json` list, or null when it cannot be read: a dead session is never inferred from a failed read. */
+export function loadAgents(file, run = spawnSync) {
   if (file) return JSON.parse(fs.readFileSync(file, 'utf8'));
-  const r = spawnSync('claude', ['agents', '--json'], { encoding: 'utf8', timeout: 20_000 });
-  try { return JSON.parse(r.stdout); } catch { return []; }
+  const r = run('claude', ['agents', '--json'], { encoding: 'utf8', timeout: 20_000 });
+  if (r.status !== 0 || r.error) return null;
+  try { const v = JSON.parse(r.stdout); return Array.isArray(v) ? v : null; } catch { return null; }
 }
 
 function sidecar(sid) {
@@ -411,6 +425,64 @@ export function unreadAnswer(t, decisions, readAt) {
   };
 }
 
+// ── Dead sessions (TCK-2000) ─────────────────────────────────────────────────
+
+const SID_RE = /^[A-Za-z0-9-]{8,64}$/;
+/** Where the sessions the last scan missed are saved: '' (COORD_ABSENT_FILE) saves nothing. */
+export const absentFile = () => (process.env.COORD_ABSENT_FILE !== undefined ? process.env.COORD_ABSENT_FILE : path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'coord', 'absent-sessions.json'));
+
+/** The sessions the last scan missed: {<session id>: {since, scans}}; an unreadable file is none. */
+export function readAbsent(file = absentFile()) {
+  if (!file) return {};
+  try {
+    const v = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return v && v.sessions && typeof v.sessions === 'object' && !Array.isArray(v.sessions) ? v.sessions : {};
+  } catch { return {}; }
+}
+
+/** Saves the sessions this scan missed (a whole-file write through a temporary file, so a reader never sees half of it). */
+export function saveAbsent(sessions, file = absentFile(), now = Date.now()) {
+  if (!file || !sessions) return false;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ savedAt: new Date(now).toISOString(), sessions }));
+  fs.renameSync(tmp, file);
+  return true;
+}
+
+/**
+ * The server's session rows that are dead on this computer (see the header). Returns them (`rows`) and the list of
+ * missing sessions to save, which is null (save nothing) when the session list was not read, and empty when
+ * `claude agents` could not be read, so a failed read never counts toward "two scans in a row".
+ */
+export function deadSessions({ sessions, agents, prev = {}, now = Date.now(), host = os.hostname(), hasTranscript = (sid) => Boolean(transcriptFile(sid)) }) {
+  if (!Array.isArray(sessions)) return { rows: [], absent: null };
+  if (!Array.isArray(agents)) return { rows: [], absent: {} };
+  const listed = new Set(agents.map((a) => a && a.sessionId).filter(Boolean));
+  const here = String(host).slice(0, 100);
+  const rows = [];
+  const absent = {};
+  for (const s of sessions) {
+    const sid = s && s.session_id;
+    if (typeof sid !== 'string' || !SID_RE.test(sid) || s.state === 'gone' || listed.has(sid)) continue;
+    const mine = (typeof s.machine === 'string' && s.machine !== '' && s.machine === here) || hasTranscript(sid);
+    if (!mine) continue;
+    const before = prev && prev[sid] && typeof prev[sid] === 'object' ? prev[sid] : null;
+    const scans = before && Number.isSafeInteger(before.scans) && before.scans > 0 ? before.scans + 1 : 1;
+    const since = before && typeof before.since === 'string' && !Number.isNaN(Date.parse(before.since)) ? before.since : new Date(now).toISOString();
+    absent[sid] = { since, scans };
+    const age = typeof s.age_seconds === 'number' ? s.age_seconds : Number.NaN;
+    if (scans < 2 || !Number.isFinite(age) || age < DEAD_AFTER_S) continue;
+    const ticket = cleanKey(s.ticket);
+    const name = clean(s.name || sid.slice(0, 8), 60);
+    rows.push({
+      sessionId: sid, name, ticket, state: clean(s.state, 20), machine: clean(s.machine || '', 100) || null, ageSeconds: Math.floor(age), missingSince: since, scans,
+      detail: clean(`${name}${ticket ? ` · ${ticket}` : ''}: no Claude Code process runs it on this computer (missing since ${since}), and its last report is ${Math.floor(age / 60)} min old: mark it gone`, 400),
+    });
+  }
+  return { rows, absent };
+}
+
 // ── C20: can a session close? ────────────────────────────────────────────────
 
 // The server refuses a whole report when one string holds a control or invisible character
@@ -500,7 +572,7 @@ export function closeRows(saved, now = Date.now()) {
   return rows;
 }
 
-export function scan({ repo, board, agents, npm, plans = {}, withProcesses = true, listen = listeners, hot = (main) => hotLook({ repo: main }), closeCheck = null, decisions = null, inboxRead = inboxReadAt, now = Date.now(), base: baseGiven = null, requests = null }) {
+export function scan({ repo, board, agents, npm, plans = {}, withProcesses = true, listen = listeners, hot = (main) => hotLook({ repo: main }), closeCheck = null, decisions = null, inboxRead = inboxReadAt, now = Date.now(), base: baseGiven = null, requests = null, absent = {}, host = os.hostname(), hasTranscript }) {
   const main = mainCheckout(repo);
   if (!main) throw new Error(`not a git repository: ${repo}`);
   const baseInfo = baseRef(main, baseGiven);
@@ -727,10 +799,12 @@ export function scan({ repo, board, agents, npm, plans = {}, withProcesses = tru
   // C20: one row per session from the saved close check, and one for the loop tabs no session owns.
   const c20 = closeRows(closeCheck, now);
   conflicts.push(...c20);
+  // The dead sessions of this computer (TCK-2000): a list of their own, never a conflict row.
+  const dead = deadSessions({ sessions: requests ? requests.sessions : null, agents, prev: absent, now, host, ...(hasTranscript ? { hasTranscript } : {}) });
   conflicts.sort((x, y) => SEVERITY[x.severity] - SEVERITY[y.severity] || x.kind.localeCompare(y.kind));
   const close = closeCheck ? { checkedAt: closeCheck.checkedAt || null, rows: c20.length } : null;
   const hotSummary = hotLookResult ? { checkedAt: hotLookResult.checkedAt || null, repo: hotLookResult.repo || null, error: hotLookResult.error || null, rows: (hotLookResult.hot || []).length } : null;
-  return { generatedAt: new Date().toISOString(), close, hot: hotSummary, main: { path: main, ref: mainRef, base: baseInfo.sha, baseNote: baseInfo.fallback, phases: mainPhases.length, nextPhase: mainMax + 1, mcpVersion: mainVersion, npmLatest: npm, distStale: Boolean(dist && dist.newestSource > dist.builtAt) }, tickets, conflicts, processes };
+  return { generatedAt: new Date().toISOString(), close, hot: hotSummary, dead: dead.rows, absent: dead.absent, main: { path: main, ref: mainRef, base: baseInfo.sha, baseNote: baseInfo.fallback, phases: mainPhases.length, nextPhase: mainMax + 1, mcpVersion: mainVersion, npmLatest: npm, distStale: Boolean(dist && dist.newestSource > dist.builtAt) }, tickets, conflicts, processes };
 }
 
 function report(r) {
@@ -747,6 +821,7 @@ function report(r) {
   out.push('', r.conflicts.length ? 'Conflicts:' : 'Conflicts: none');
   for (const c of r.conflicts) out.push(`  [${c.severity}] ${c.kind} ${c.a} <-> ${c.b}: ${c.detail}`);
   if (r.hot) out.push('', r.hot.error ? `Hot orphans (C21): the check failed (${r.hot.error}), so none is listed` : `Hot orphans (C21): ${r.hot.rows}`);
+  if (r.dead && r.dead.length) out.push('', `Dead sessions (mark them gone with coord-close.mjs gone --session <id>): ${r.dead.length}`, ...r.dead.map((d) => `  ${d.sessionId} ${d.detail}`));
   const orphans = r.processes.filter((p) => p.orphan);
   if (r.processes.length) out.push('', `Local servers: ${r.processes.length} (${orphans.length} in a worktree with no active ticket)`);
   for (const p of r.processes) out.push(`  pid ${p.pid} ${p.command} :${p.ports.join(',')} ${p.worktree ? path.basename(p.worktree) : p.cwd || '?'}${p.ticket ? ` (${p.ticket}${p.ship ? ', its ship worktree' : ''})` : p.orphan ? ' (no active ticket)' : ''}`);
@@ -841,6 +916,16 @@ function selftest() {
     eq('C7: two MCP changes, and neither is above npm', kinds('C7'), [['TCK-2', 'TCK-4'], ['TCK-2', 'npm'], ['TCK-4', 'npm']]);
     eq('C7: the old version is named', r.conflicts.some((c) => c.kind === 'C7' && c.detail.includes('2.11.1')), true);
     eq('C7: different versions are medium', r.conflicts.filter((c) => c.kind === 'C7' && c.b !== 'npm').map((c) => c.severity), ['medium']);
+    // TCK-2000 INC-6: loadAgents is null when `claude agents` fails; every user of the list treats null (or an odd value) as empty.
+    for (const bad of [null, {}, 'oops']) {
+      let rb = null;
+      let threw = null;
+      try { rb = scan({ repo: w2, board, agents: bad, npm: '2.12.0', withProcesses: false }); } catch (e) { threw = e.message; }
+      const c17 = rb && rb.conflicts.find((c) => c.kind === 'C17' && c.a === 'TCK-4');
+      eq(`agents ${JSON.stringify(bad)}: the scan runs, TCK-4's session reads as not running (C17 medium), and no C1 live-session row`,
+        [threw, rb && rb.tickets.find((t) => t.key === 'TCK-4').sessionState, c17 && c17.severity, c17 && c17.evidence.state, rb && rb.conflicts.some((c) => c.kind === 'C1' && c.b === 'sessions')],
+        [null, 'not running', 'medium', 'not running', false]);
+    }
     eq('C17: a waiting session on an implementing ticket is low; an idle one is a stopped loop (medium)', [r.conflicts.find((c) => c.kind === 'C17').severity, (() => { const r2 = scan({ repo: w2, board, agents: [{ ...agents[0], status: 'idle', waitingFor: undefined }, agents[1]], npm: '2.12.0', withProcesses: false }); const c = r2.conflicts.find((x) => x.kind === 'C17'); return [c.severity, /loop has stopped/.test(c.detail)]; })()], ['low', ['medium', true]]);
     eq('C16: TCK-2 and TCK-3 conflict with main in src/x.ts (high); TCK-4 is only behind', r.conflicts.filter((c) => c.kind === 'C16').map((c) => [c.a, c.severity, c.evidence.mainConflicts]), [['TCK-2', 'high', ['src/x.ts']], ['TCK-3', 'high', ['src/x.ts']], ['TCK-4', 'low', []]]);
     eq('C17: a waiting session is reported', r.conflicts.filter((c) => c.kind === 'C17').map((c) => c.detail), ['its session is waiting (input needed)']);
@@ -1483,6 +1568,59 @@ function selftest() {
       eq('C10: a plain-list board maps ship worktrees the same way', rArray.conflicts.filter((c) => c.kind === 'C10').map((c) => c.a).sort(), ['pid-1301', 'pid-2001', 'pid-2002', 'pid-2003', 'pid-2004', 'pid-2005']);
       eq('shipTicketOf: only this main checkout\'s ship names', [shipTicketOf(ship8, sm), shipTicketOf(ship11, sm), shipTicketOf(look8, sm), shipTicketOf(nested8, sm), shipTicketOf(own8, sm), shipTicketOf(path.join(sm, '.claude', 'worktrees', 'tck-11'), sm), shipTicketOf(path.join(hr, 'tck-11-ship'), sm), shipTicketOf(path.join(hr, 'other', '.claude', 'worktrees', 'tck-11-ship'), sm)], [8, 11, null, null, null, null, null, null]);
     }
+
+    // Dead sessions (TCK-2000): a session of this computer that no process runs, after two scans in a row.
+    {
+      const D1 = 'd1d1d1d1-0000-4000-8000-000000000001'; // this computer, its ticket TCK-7, 15 min unseen
+      const D2 = 'd2d2d2d2-0000-4000-8000-000000000002'; // another computer, no transcript here
+      const D3 = 'd3d3d3d3-0000-4000-8000-000000000003'; // another machine name, but its transcript is here
+      const D4 = 'd4d4d4d4-0000-4000-8000-000000000004'; // this computer, seen 5 min ago
+      const D5 = 'd5d5d5d5-0000-4000-8000-000000000005'; // this computer, already gone
+      const D6 = 'd6d6d6d6-0000-4000-8000-000000000006'; // this computer, `claude agents` lists it
+      const T0 = Date.parse('2026-12-10T06:00:00Z');
+      const sess = (sid, over = {}) => ({ session_id: sid, machine: 'this-mac', cwd: '/w', ticket: null, state: 'running', note: null, age_seconds: 900, name: null, role: null, waiting: null, ...over });
+      const sessions = [sess(D1, { ticket: 'TCK-7', name: 'tck-7', state: 'idle', waiting: { kind: 'question', detail: 'Ship: x', since: 't', agent: null } }), sess(D2, { machine: 'other-pc' }), sess(D3, { machine: 'old-name' }), sess(D4, { age_seconds: 300 }), sess(D5, { state: 'gone' }), sess(D6)];
+      const agentsNow = [{ sessionId: D6, cwd: '/w', status: 'idle' }];
+      const here = (sid) => sid === D3;
+      const dead = (prev, over = {}) => deadSessions({ sessions, agents: agentsNow, prev, now: T0, host: 'this-mac', hasTranscript: here, ...over });
+      const first = dead({});
+      eq('dead: the first scan that misses a session lists none; it saves this computer\'s missing sessions (not gone, not listed)', [first.rows.length, Object.keys(first.absent).sort(), first.absent[D1]], [0, [D1, D3, D4].sort(), { since: '2026-12-10T06:00:00.000Z', scans: 1 }]);
+      const second = dead(first.absent, { now: T0 + 60_000 });
+      eq('dead: the second scan in a row lists each session unseen for 10 min; the first miss keeps its time', [second.rows.map((r) => [r.sessionId, r.ticket]), second.absent[D1], second.absent[D4]], [[[D1, 'TCK-7'], [D3, null]], { since: '2026-12-10T06:00:00.000Z', scans: 2 }, { since: '2026-12-10T06:00:00.000Z', scans: 2 }]);
+      const r1 = second.rows[0];
+      eq('dead: an entry names the session, its ticket, the first miss and the age, and asks to mark it gone', r1, { sessionId: D1, name: 'tck-7', ticket: 'TCK-7', state: 'idle', machine: 'this-mac', ageSeconds: 900, missingSince: '2026-12-10T06:00:00.000Z', scans: 2, detail: 'tck-7 · TCK-7: no Claude Code process runs it on this computer (missing since 2026-12-10T06:00:00.000Z), and its last report is 15 min old: mark it gone' });
+      eq('dead: a session of another computer is never counted; one whose transcript is here is', [Object.keys(second.absent).includes(D2), Object.keys(second.absent).includes(D3)], [false, true]);
+      eq(`dead: ${DEAD_AFTER_S} s unseen is enough, ${DEAD_AFTER_S - 1} s is not, and an unknown age is never enough`, [600, 599, null, '900'].map((age) => dead({ [D1]: { since: 'x', scans: 1 } }, { sessions: [sess(D1, { age_seconds: age })] }).rows.length), [1, 0, 0, 0]);
+      eq('dead: a missing start time in the saved list restarts it now; a bad count restarts the count', [dead({ [D1]: { since: 'soon', scans: 1 } }).absent[D1], dead({ [D1]: { since: '2026-12-10T05:00:00Z', scans: 'two' } }).rows.length], [{ since: '2026-12-10T06:00:00.000Z', scans: 2 }, 0]);
+      const back = dead(second.absent, { agents: [{ sessionId: D1, cwd: '/w' }, ...agentsNow] });
+      eq('dead: a session that runs again leaves the list, so a later miss starts again at one scan', [back.absent[D1], dead(back.absent).rows.map((r) => r.sessionId).includes(D1)], [undefined, false]);
+      eq('dead: an unreadable `claude agents` counts no session and empties the list; without the session list nothing is saved', [dead(second.absent, { agents: null }), dead(second.absent, { sessions: null })], [{ rows: [], absent: {} }, { rows: [], absent: null }]);
+      eq('dead: a bad session id is skipped', dead({}, { sessions: [sess('../../x'), sess('short'), sess(null)] }), { rows: [], absent: {} });
+      eq('dead: the machine name is compared as the hook sends it (cut to 100 characters)', Object.keys(dead({}, { sessions: [sess(D1, { machine: 'm'.repeat(100) })], host: 'm'.repeat(140) }).absent), [D1]);
+      // The real files: two CLI scans in a row, the second lists the session and the rules make one mark-gone.
+      const absentAt = path.join(root, 'c22', 'absent.json');
+      // D2 is another computer's session with no transcript here; D3's machine name differs, but its transcript is in
+      // the CLI's own config folder: the real transcript lookup (not a test stub) decides both.
+      const c22Req = path.join(root, 'c22-requests.json'); fs.writeFileSync(c22Req, JSON.stringify({ requests: [], sessions: [sess(D1, { machine: os.hostname().slice(0, 100), ticket: 'TCK-7' }), sess(D2, { machine: 'other-pc' }), sess(D3, { machine: 'old-name' })] }));
+      fs.mkdirSync(path.join(root, 'cfg-c22', 'projects', '-w'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'cfg-c22', 'projects', '-w', `${D3}.jsonl`), '{}\n');
+      const c22Agents = path.join(root, 'c22-agents.json'); fs.writeFileSync(c22Agents, JSON.stringify(agentsNow));
+      const c22Board = path.join(root, 'c22-board.json'); fs.writeFileSync(c22Board, JSON.stringify({ issues: [] }));
+      const cli22 = (json = true) => spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--board', c22Board, '--repo', w2, '--agents', c22Agents, '--npm-latest', '2.12.0', '--requests', c22Req, ...(json ? ['--json'] : [])], { encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: path.join(root, 'cfg-c22'), COORD_HOT_SAMPLES: '', COORD_ABSENT_FILE: absentAt }, timeout: 120_000 });
+      const run1 = JSON.parse(cli22().stdout);
+      const saved1 = JSON.parse(fs.readFileSync(absentAt, 'utf8'));
+      const run2 = JSON.parse(cli22().stdout);
+      eq('dead CLI: the first scan saves the miss and lists none; the second reads it and lists the session', [run1.dead.length, Object.keys(saved1.sessions).sort(), saved1.sessions[D1].scans, run2.dead.map((d) => d.sessionId).sort(), JSON.parse(fs.readFileSync(absentAt, 'utf8')).sessions[D1].scans], [0, [D1, D3].sort(), 1, [D1, D3].sort(), 2]);
+      eq('dead CLI: a dead session is never a conflict row (the server takes kinds C1 to C21 only), and the report text lists it', [run2.conflicts.some((c) => c.a === D1 || !/^C([1-9]|1[0-9]|2[01])$/.test(c.kind)), (() => { const text = cli22(false).stdout; return /Dead sessions \(mark them gone with coord-close\.mjs gone --session <id>\): 2\n  d1d1d1d1-0000-4000-8000-000000000001 /.test(text); })()], [false, true]);
+      const rules22 = spawnSync(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.url)), 'coord-rules.mjs'), '--scan', (() => { const f = path.join(root, 'c22-scan.json'); fs.writeFileSync(f, JSON.stringify(run2)); return f; })(), '--json'], { encoding: 'utf8', timeout: 60_000 });
+      eq('dead CLI: the rules make one mark-gone per dead session; never for another computer\'s', JSON.parse(rules22.stdout).filter((x) => x.type === 'mark-gone').map((x) => [x.session, x.ticket]).sort(), [[D1, 'TCK-7'], [D3, null]].sort());
+      fs.writeFileSync(c22Req, '{not json');
+      cli22();
+      eq('dead CLI: a scan without a readable session list leaves the saved list as it is (the text scan made it 3)', JSON.parse(fs.readFileSync(absentAt, 'utf8')).sessions[D1].scans, 3);
+      eq('dead CLI: COORD_ABSENT_FILE=\'\' saves nothing', [(() => { const was = process.env.COORD_ABSENT_FILE; process.env.COORD_ABSENT_FILE = ''; try { return [absentFile(), saveAbsent({ x: 1 }), readAbsent()]; } finally { if (was === undefined) delete process.env.COORD_ABSENT_FILE; else process.env.COORD_ABSENT_FILE = was; } })()], [['', false, {}]]);
+      // loadAgents fails closed: a failed or odd `claude agents` is null, never an empty list.
+      eq('dead: loadAgents is null when `claude agents` fails, prints no JSON, or prints a non-list', [loadAgents(null, () => ({ status: 1, stdout: '[]' })), loadAgents(null, () => ({ status: 0, stdout: 'oops' })), loadAgents(null, () => ({ status: 0, stdout: '{}' })), loadAgents(null, () => ({ status: null, error: new Error('ETIMEDOUT'), stdout: '' })), loadAgents(null, () => ({ status: 0, stdout: '[{"sessionId":"x"}]' }))], [null, null, null, null, [{ sessionId: 'x' }]]);
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1521,6 +1659,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     process.exit(2);
   }
   const plans = args.plans ? JSON.parse(fs.readFileSync(args.plans, 'utf8')) : {};
-  const result = scan({ repo: path.resolve(args.repo || process.cwd()), board: JSON.parse(fs.readFileSync(args.board, 'utf8')), agents: loadAgents(args.agents), npm: npmLatest(args['npm-latest']), plans, closeCheck: readCloseCheck(args['close-check']), decisions: readDecisions(args.decisions), base: typeof args.base === 'string' ? args.base : null, requests: readRequests(args.requests) });
+  const result = scan({ repo: path.resolve(args.repo || process.cwd()), board: JSON.parse(fs.readFileSync(args.board, 'utf8')), agents: loadAgents(args.agents), npm: npmLatest(args['npm-latest']), plans, closeCheck: readCloseCheck(args['close-check']), decisions: readDecisions(args.decisions), base: typeof args.base === 'string' ? args.base : null, requests: readRequests(args.requests), absent: readAbsent() });
+  // The dead sessions count the scans in a row that missed a session: this scan's list is the next one's `absent`.
+  try { saveAbsent(result.absent); } catch (e) { console.error(`coord-scan: could not save the absent sessions (${e.message})`); }
   console.log(args.json ? JSON.stringify(result, null, 2) : report(result));
 }
