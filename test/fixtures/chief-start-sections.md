@@ -221,6 +221,12 @@ with `route: "chief"`, the oldest first:
 8. Each answer is recorded as a judgment call (category `question`, `plan` or `ship`) under "Judgment calls to review". In
    `observe` mode the owner reviews it; in `off` mode no request reaches you (the owner answers in the terminal). A
    `NOT_OPEN` answer means the owner or the session got there first: go on.
+9. **A Ticket question** (header `Ticket`, TCK-2000) comes from a session with no ticket, at plan approval or a
+   commit, so the request names no ticket and point 1 has no ticket to read. Read the tickets that its options name,
+   with `mcp__noesis__backlog_get`, and the request's `tail`. Pick the open ticket that this work belongs to, or
+   "Create a new ticket from my words" when none fits. Never pick "No ticket for this work": only the owner chooses
+   it, and the server refuses it (`OWNER_GATE`). When you are not sure, hand it to the owner (point 5). A Ticket
+   question at a merge or a push, and every `Waiting` question, stays in the session's terminal for the owner.
 
 ## Watch mode
 

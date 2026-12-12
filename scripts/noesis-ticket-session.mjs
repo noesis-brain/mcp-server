@@ -86,7 +86,8 @@
 //     it, so the Chief view's "Needs you" lists it. Kill switch: COORD_WAITS=off.
 //   - the requests (TCK-1926): `--hold`, from its own PreToolUse entry, holds a bound session's question or plan
 //     approval with no dialog until the Chief of Staff or the owner answers it on the Chief view, then applies the
-//     answer (a plan's through the PermissionRequest that follows). Kill switch: COORD_REQUESTS=off.
+//     answer (a plan's through the PermissionRequest that follows). With no ticket bound, it holds only the hook's own
+//     Ticket question at plan approval or a commit (TCK-2000 AC12). Kill switch: COORD_REQUESTS=off.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -638,6 +639,41 @@ function writeGate(sessionId, entry) {
   fs.writeFileSync(gatePath(sessionId), JSON.stringify({ ...entry, at: Date.now() }));
 }
 
+// TCK-2000 (AC12): the step the which-ticket gate just stopped, so `--hold` may let its Ticket question wait for the
+// owner or the Chief of Staff on the Chief view. Only plan approval and a commit qualify; a merge or a push stays with the
+// owner in the terminal.
+const ticketAskPath = (sessionId) => path.join(cacheDir(), `${String(sessionId).replace(/[^A-Za-z0-9_-]/g, '')}.ticketask.json`);
+/** How long after the gate stopped a step its Ticket question may still wait on the Chief view. */
+const TICKET_ASK_MS = 10 * 60 * 1000;
+const TICKET_ASK_MOMENTS = ['plan', 'commit'];
+
+function noteTicketAsk(sessionId, moment) {
+  try {
+    fs.mkdirSync(cacheDir(), { recursive: true });
+    fs.writeFileSync(ticketAskPath(sessionId), JSON.stringify({ moment, at: Date.now() }));
+  } catch {
+    /* no file: the question shows in the terminal, as before */
+  }
+}
+
+/**
+ * The step ('plan' or 'commit') whose Ticket question may wait for the owner or the Chief of Staff, or null. Only the
+ * hook's own question counts: one question headed Ticket, asked within TICKET_ASK_MS of the gate stopping plan approval
+ * or a commit. Any other question, and the Ticket question of a merge or a push, stays in the terminal.
+ */
+export function ticketAskMoment(sessionId, toolInput, now = Date.now()) {
+  const qs = toolInput && Array.isArray(toolInput.questions) ? toolInput.questions : null;
+  if (!qs || qs.length !== 1 || !qs[0] || String(qs[0].header || '').trim().toLowerCase() !== ASK_HEADER.toLowerCase()) return null;
+  let rec;
+  try {
+    rec = JSON.parse(fs.readFileSync(ticketAskPath(sessionId), 'utf8'));
+  } catch {
+    return null;
+  }
+  if (!rec || !TICKET_ASK_MOMENTS.includes(rec.moment) || typeof rec.at !== 'number' || rec.at > now || now - rec.at > TICKET_ASK_MS) return null;
+  return rec.moment;
+}
+
 const loopSession = (sessionId, sw) => fs.existsSync(path.join(sw.loopMarkerDir, `${String(sessionId).replace(/[^A-Za-z0-9_-]/g, '')}.json`));
 
 const MOMENT = { plan: 'approving this plan', commit: 'this git commit', merge: 'this merge', push: 'this push' };
@@ -663,25 +699,25 @@ async function candidates(cfg, dir) {
   return { list, note: list.length ? '' : 'no open ticket' };
 }
 
-function gateReason(hit, cands) {
+function gateReason(hit, cands, moment = hit.kind) {
   const fmt = (i) => {
     const title = String(i.title || '').replace(/\s+/g, ' ').trim();
     const where = i.bound_session_id ? `, bound on ${i.bound_machine || 'another session'}` : '';
     return `${i.key} (${i.work_status}${where}): ${title.length > 90 ? title.slice(0, 89) + '…' : title}`;
   };
   const lines = [
-    `[tck-session] No Jot ticket is bound to this session, and ${MOMENT[hit.kind]} in ${hit.repo.remote} needs one. The owner decides which ticket this work belongs to; do not retry until the owner has answered.`,
+    `[tck-session] No Jot ticket is bound to this session, and ${MOMENT[hit.kind]} in ${hit.repo.remote} needs one. The owner or the Chief of Staff decides which ticket this work belongs to; do not retry until one of them has answered. ${TICKET_ASK_MOMENTS.includes(moment) ? 'This question waits on the Chief view, where the owner or the Chief of Staff answers it (TCK-2000).' : 'At a merge or a push, only the owner answers it, in the terminal.'}`,
     `Ask with AskUserQuestion: one question whose header is exactly "${ASK_HEADER}", with options: up to two likely tickets (label = the key, e.g. "TCK-12"), then "${NEW_TICKET}", then "${NO_TICKET}".`,
     cands.list.length
       ? `Likely tickets: ${cands.list.map(fmt).join(' · ')}. If none fits, search with mcp__noesis__backlog_get(query: …).`
       : `No likely ticket to list (${cands.note}); search with mcp__noesis__backlog_get(query: …) before you ask.`,
-    `Then: a ticket -> mcp__noesis__backlog_bind(key, status: the status the work has really reached), and retry. A new ticket -> create it from the owner's words (mcp__noesis__backlog_upsert_issue), bind it, and retry. "${NO_TICKET}" -> retry; this hook records the answer. Never bind a ticket the owner did not choose, and never answer the question yourself.`,
+    `Then: a ticket -> mcp__noesis__backlog_bind(key, status: the status the work has really reached), and retry. A new ticket -> create it from the owner's words (mcp__noesis__backlog_upsert_issue), bind it, and retry. "${NO_TICKET}" -> retry; this hook records the answer. Never bind a ticket that the owner or the Chief of Staff did not choose, and never answer the question yourself.`,
   ];
   return lines.join('\n');
 }
 
 const loopNote = (hit) =>
-  `[tck-session] No Jot ticket is bound to this /cc-loop session (${MOMENT[hit.kind]} in ${hit.repo.remote}). Go on without one: never bind a ticket the owner did not choose, and add a NEEDS-ATTENTION line to the loop state: "no Jot ticket was bound to this loop".`;
+  `[tck-session] No Jot ticket is bound to this /cc-loop session (${MOMENT[hit.kind]} in ${hit.repo.remote}). Go on without one: never bind a ticket that the owner or the Chief of Staff did not choose, and add a NEEDS-ATTENTION line to the loop state: "no Jot ticket was bound to this loop".`;
 
 const commitNote = (entry) =>
   `[tck-session] This commit belongs to ${entry.key} (status: ${entry.status}); it will carry the trailer "Ticket: ${entry.key}". If it is other work, tell the owner; with their OK, commit it with NOESIS_TICKET=none in front of the command (no trailer).`;
@@ -747,12 +783,12 @@ function answerNote(sessionId, answer) {
     return `[tck-session] Recorded: the owner chose no ticket for this session's work. Retry the step that was blocked.`;
   }
   if (lower.startsWith(NEW_TICKET.toLowerCase())) {
-    return `[tck-session] The owner wants a new ticket. Create it from the owner's own words (mcp__noesis__backlog_upsert_issue), bind it (mcp__noesis__backlog_bind), then retry the step that was blocked.`;
+    return `[tck-session] The owner or the Chief of Staff chose a new ticket. Create it from the owner's own words for this work (mcp__noesis__backlog_upsert_issue), bind it (mcp__noesis__backlog_bind), then retry the step that was blocked.`;
   }
   const keys = answer.match(/\bTCK-\d+\b/gi) || [];
   if (keys.length === 1) {
     const key = keys[0].toUpperCase();
-    return `[tck-session] The owner chose ${key}. Bind it now: mcp__noesis__backlog_bind(key: "${key}", status: the status the work has really reached), then retry the step that was blocked.`;
+    return `[tck-session] The owner or the Chief of Staff chose ${key}. Bind it now: mcp__noesis__backlog_bind(key: "${key}", status: the status the work has really reached), then retry the step that was blocked.`;
   }
   return null; // free text: Claude reads it and acts on it
 }
@@ -1837,8 +1873,9 @@ async function watchWait(sessionId, since, cwd) {
 // --- Requests (TCK-1926): a ticket session's question or plan approval waits for the Chief of Staff or the owner. ---
 // `--hold` runs from its own PreToolUse entry (AskUserQuestion|ExitPlanMode, timeout 3600 s, with a statusMessage),
 // so the session shows no dialog while it waits. The server decides whether there is a request at all (a ticket
-// bound, the kind not switched off, not a Ticket or Waiting question, not the Chief's own session) and who may answer
-// it. The hook polls it every 2 s:
+// bound, the kind not switched off, not a Ticket or Waiting question, not the Chief's own session; TCK-2000 AC12: or,
+// with no ticket, the hook's own Ticket question sent with a ticket_moment) and who may answer it. The hook polls it
+// every 2 s:
 //  - a question's answer: allow, with the answers (and the owner's notes) in the tool's input;
 //  - a plan's answer: no decision here. The decision goes to a local file, and PermissionRequest, which fires next,
 //    approves the plan in the mode the session had before plan mode, or sends it back with the owner's note;
@@ -2011,17 +2048,20 @@ export async function hold(p) {
   const sid = String(p.session_id || '');
   if (!kind || !SESSION_ID_RE.test(sid) || !loadSwitch()) return null;
   const entry = readCache(sid);
-  if (!openEntry(entry)) return null; // only a session bound to a ticket waits for the Chief
+  const ti = p.tool_input && typeof p.tool_input === 'object' ? p.tool_input : {};
+  // Only a session bound to a ticket waits for the Chief, and (TCK-2000 AC12) a session with none that asks the hook's
+  // own Ticket question at plan approval or a commit.
+  const ticketMoment = !openEntry(entry) && kind === 'question' ? ticketAskMoment(sid, ti) : null;
+  if (!openEntry(entry) && !ticketMoment) return null;
   const cfg = loadConfig(p.cwd);
   if (!cfg) return null;
   if (kind === 'plan') dropPlan(sid); // an older decision never applies to this plan
-  const ti = p.tool_input && typeof p.tool_input === 'object' ? p.tool_input : {};
   const tail = transcriptTail(p.transcript_path);
   let created = null;
   try {
     created = await api(cfg, 'POST', '/api/mcp/coordination/requests', {
       session_id: sid,
-      ticket: entry.key,
+      ...(ticketMoment ? { ticket_moment: ticketMoment } : { ticket: entry.key }),
       kind,
       ...(kind === 'question' ? { questions: ti.questions } : { plan: String(ti.plan || '') }),
       ...(tail ? { tail } : {}),
@@ -2116,7 +2156,12 @@ async function decideTicket(p, sw) {
     if (!entry) {
       const key = handedOver(p.prompt);
       if (!key) {
-        if (SHIP_PHRASE.test(String(p.prompt || '')) && !gateOpen(sid) && repoOf(cwd, sw) && gateApplies(p, sw)) return out(event, unboundShipNote());
+        if (SHIP_PHRASE.test(String(p.prompt || '')) && !gateOpen(sid) && repoOf(cwd, sw) && gateApplies(p, sw)) {
+          // This Ticket question comes before a merge or a push, so it stays in the terminal (TCK-2000 AC12): the note's
+          // moment no longer names an earlier plan or commit.
+          noteTicketAsk(sid, 'ship');
+          return out(event, unboundShipNote());
+        }
         return null;
       }
       return out(
@@ -2148,7 +2193,11 @@ async function decideTicket(p, sw) {
     const hits = findCheckpoints(p, sw);
     const hit = hits[0] || null;
     if (hit && !live && !gateOpen(sid) && gateApplies(p, sw) && !(hit.kind !== 'plan' && loopSession(sid, sw))) {
-      return pre({ permissionDecision: 'deny', permissionDecisionReason: gateReason(hit, await candidates(loadConfig(cwd), hit.dir)) });
+      // A call that also merges or pushes (`git commit … && git push`) asks at a merge or a push: the owner's (TCK-2000 AC12).
+      const late = hits.find((h) => h.kind === 'merge' || h.kind === 'push');
+      const moment = late ? late.kind : hit.kind;
+      noteTicketAsk(sid, moment);
+      return pre({ permissionDecision: 'deny', permissionDecisionReason: gateReason(hit, await candidates(loadConfig(cwd), hit.dir), moment) });
     }
     // The first push into a repo WITH a deploy branch: `git -C <mcp> push && git push origin HEAD:main`
     // pushes a listed repo without one first, and that must not hide the deploy push.

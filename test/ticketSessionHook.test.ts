@@ -849,14 +849,53 @@ describe('TCK-1838: per-computer switch and the which-ticket checkpoint', () => 
     expect((await run(home, { hook_event_name: 'PreToolUse', tool_name: 'ExitPlanMode', permission_mode: 'plan', cwd: repo })).json).toBeNull();
   });
 
+  it('TCK-2000: the gate notes the step it stopped, so the Ticket question of plan approval or a commit may wait on the Chief view', async () => {
+    const home = listedHome();
+    respond = listReply;
+    const repo = gitRepo(LISTED);
+    const file = path.join(home, '.claude', 'tck-bindings', `${HOOK_SID}.ticketask.json`);
+    const plan = await run(home, { hook_event_name: 'PreToolUse', tool_name: 'ExitPlanMode', permission_mode: 'plan', cwd: repo });
+    expect(denied(plan)).toBe(true);
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toMatchObject({ moment: 'plan' });
+    // The note carries the time of the stop: without it, or dated in the past, no Ticket question would ever wait.
+    const noted = JSON.parse(fs.readFileSync(file, 'utf8'));
+    expect(typeof noted.at).toBe('number');
+    expect(Math.abs(Date.now() - noted.at)).toBeLessThan(60 * 1000);
+    expect(reason(plan)).toContain('The owner or the Chief of Staff decides which ticket this work belongs to');
+    expect(reason(plan)).toContain('This question waits on the Chief view, where the owner or the Chief of Staff answers it (TCK-2000).');
+    expect(reason(plan)).toContain('Never bind a ticket that the owner or the Chief of Staff did not choose');
+    const commit = await run(home, bash('git commit -m x', repo));
+    expect([denied(commit), JSON.parse(fs.readFileSync(file, 'utf8')).moment]).toEqual([true, 'commit']);
+    const push = await run(home, bash('git push', repo));
+    expect([denied(push), JSON.parse(fs.readFileSync(file, 'utf8')).moment]).toEqual([true, 'push']);
+    expect(reason(push)).toContain('At a merge or a push, only the owner answers it, in the terminal.');
+    expect(reason(push)).not.toContain('waits on the Chief view');
+    // A commit and a push in one call asks at the push: the owner's.
+    const both = await run(home, bash('git commit -m x && git push origin HEAD', repo));
+    expect([denied(both), JSON.parse(fs.readFileSync(file, 'utf8')).moment]).toEqual([true, 'push']);
+    expect(reason(both)).toContain('At a merge or a push, only the owner answers it, in the terminal.');
+    expect(reason(both)).not.toContain('waits on the Chief view');
+    // A commit and a merge in one call asks at the merge: the owner's too.
+    const merged = await run(home, bash('git commit -m x && git merge feature/y', repo));
+    expect([denied(merged), JSON.parse(fs.readFileSync(file, 'utf8')).moment]).toEqual([true, 'merge']);
+    expect(reason(merged)).toContain('At a merge or a push, only the owner answers it, in the terminal.');
+    expect(reason(merged)).not.toContain('waits on the Chief view');
+    // "Ship it" with no ticket asks the Ticket question before a merge or a push: an earlier commit's note no longer counts.
+    await run(home, bash('git commit -m x', repo));
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).moment).toBe('commit');
+    const shipIt = await run(home, { hook_event_name: 'UserPromptSubmit', prompt: 'ship it', cwd: repo });
+    expect(shipIt.ctx).toContain('Before you merge or push, ask the owner which ticket this ships');
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).moment).toBe('ship');
+  });
+
   it('a ticket answer says to bind it (the gate stays closed); a new-ticket answer says to create one', async () => {
     const home = listedHome();
     respond = listReply;
     const a = await run(home, ask('TCK-77'));
-    expect(a.ctx).toMatch(/owner chose TCK-77\. Bind it now: mcp__noesis__backlog_bind\(key: "TCK-77"/);
+    expect(a.ctx).toMatch(/The owner or the Chief of Staff chose TCK-77\. Bind it now: mcp__noesis__backlog_bind\(key: "TCK-77"/);
     expect(denied(await run(home, bash('git commit -m x', gitRepo(LISTED))))).toBe(true);
     const b = await run(home, ask('Create a new ticket from my words'));
-    expect(b.ctx).toMatch(/wants a new ticket/);
+    expect(b.ctx).toMatch(/The owner or the Chief of Staff chose a new ticket\. Create it from the owner's own words for this work/);
     const c = await run(home, ask('No ticket for this work', 'Scope')); // another question: not ours
     expect(c.json).toBeNull();
     const d = await run(home, ask('please do TCK-1 and TCK-2 together')); // free text: Claude reads it
@@ -913,6 +952,7 @@ describe('TCK-1838: per-computer switch and the which-ticket checkpoint', () => 
     const r = await run(home, bash('git commit -m x', repo));
     expect(denied(r)).toBe(false);
     expect(r.ctx).toMatch(/No Jot ticket is bound to this \/cc-loop session/);
+    expect(r.ctx).toContain('never bind a ticket that the owner or the Chief of Staff did not choose');
     expect(r.ctx).toMatch(/NEEDS-ATTENTION/);
     expect(denied(await run(home, { hook_event_name: 'PreToolUse', tool_name: 'ExitPlanMode', permission_mode: 'plan', cwd: repo }))).toBe(true);
   });
@@ -2704,6 +2744,53 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
       additionalContext: '[chief] The owner answered this question on the Chief of Staff page.\nNote on "Which checks?": both, please',
     });
     expect(releaseCalls()).toEqual([]);
+  });
+
+  it('TCK-2000 (AC12): with no ticket bound, the hook\'s own Ticket question at plan approval or a commit waits for the owner or the Chief; anything else stays in the terminal', async () => {
+    const TQ = [{ question: 'Which ticket is this work for?', header: 'Ticket', multiSelect: false, options: [{ label: 'TCK-12', description: 'x' }, { label: 'Create a new ticket from my words', description: '' }, { label: 'No ticket for this work', description: '' }] }];
+    const askT = (questions: unknown[] = TQ) => askQ({ tool_input: { questions } });
+    const askFile = (home: string) => path.join(home, '.claude', 'tck-bindings', `${HOOK_SID}.ticketask.json`);
+    const write = (home: string, moment: string, ago = 0) => {
+      fs.mkdirSync(path.dirname(askFile(home)), { recursive: true });
+      fs.writeFileSync(askFile(home), JSON.stringify({ moment, at: Date.now() - ago }));
+    };
+    polls = [{ status: 'answered', answered_by: 'chief', answer: { answers: { 'Which ticket is this work for?': 'TCK-12' }, notes: {} } }];
+    // Held: plan approval and a commit, also 9 minutes after the stop (the window is 10 minutes).
+    for (const [moment, ago] of [['plan', 0], ['commit', 0], ['plan', 9 * 60 * 1000]] as Array<[string, number]>) {
+      const home = sandbox();
+      write(home, moment, ago);
+      requests.length = 0;
+      const r = await runHold(home, askT(), FAST);
+      expect(createCalls().map((c) => c.body), moment).toEqual([{ session_id: HOOK_SID, ticket_moment: moment, kind: 'question', questions: TQ }]);
+      expect(r.json?.hookSpecificOutput?.updatedInput?.answers, moment).toEqual({ 'Which ticket is this work for?': 'TCK-12' });
+    }
+    // In the terminal: a merge or a push, a stop older than 10 minutes or dated in the future, no stop at all, the
+    // Waiting question, and a Ticket question asked together with another one.
+    const cases: Array<[string | null, number, unknown[]]> = [
+      ['merge', 0, TQ], ['push', 0, TQ], ['plan', 11 * 60 * 1000, TQ], ['plan', -60 * 1000, TQ], ['plan', -15 * 1000, TQ], ['ship', 0, TQ], [null, 0, TQ],
+      ['plan', 0, [{ ...TQ[0], header: 'Waiting' }]], ['plan', 0, [TQ[0], QUESTIONS[0]]],
+    ];
+    for (const [moment, ago, qs] of cases) {
+      const home = sandbox();
+      if (moment) write(home, moment, ago);
+      requests.length = 0;
+      const r = await runHold(home, askT(qs), FAST);
+      expect(createCalls(), JSON.stringify([moment, ago, qs.length])).toEqual([]);
+      expect(r.json).toBeNull();
+    }
+    // A damaged note (its time is not a number) holds nothing either.
+    const damaged = sandbox();
+    fs.mkdirSync(path.dirname(askFile(damaged)), { recursive: true });
+    fs.writeFileSync(askFile(damaged), JSON.stringify({ moment: 'plan', at: 'yesterday' }));
+    requests.length = 0;
+    expect((await runHold(damaged, askT(), FAST)).json).toBeNull();
+    expect(createCalls()).toEqual([]);
+    // A bound session sends its ticket and never ticket_moment, also for a Ticket question.
+    const bound = boundHome();
+    write(bound, 'plan');
+    requests.length = 0;
+    await runHold(bound, askT(), FAST);
+    expect(createCalls().map((c) => c.body)).toEqual([{ session_id: HOOK_SID, ticket: 'TCK-12', kind: 'question', questions: TQ }]);
   });
 
   it('a slow server (a create that takes 3 s, as on a cold start) still holds: the hold waits longer than the hook\'s 2.5 s', async () => {

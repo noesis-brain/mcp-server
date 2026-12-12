@@ -825,6 +825,17 @@ describe('the /noesis-chief skill ships in this package (TCK-1890)', () => {
     ]) expect(template).toContain(sentence);
   });
 
+  it("TCK-2000 (AC12): step 3b point 9 quotes the hook's own Ticket labels, so the Chief's pick is one of the question's options", () => {
+    const hook = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'noesis-ticket-session.mjs'), 'utf8');
+    const label = (name: string) => (hook.match(new RegExp(`const ${name} = '([^']+)';`)) || [])[1];
+    const point9 = template.slice(template.indexOf('9. **A Ticket question**'), template.indexOf('### 3c. After a ship')).replace(/\s+/g, ' ');
+    expect(label('NEW_TICKET')).toBe('Create a new ticket from my words');
+    expect(label('NO_TICKET')).toBe('No ticket for this work');
+    expect(point9).toContain(`or "${label('NEW_TICKET')}" when none fits`);
+    expect(point9).toContain(`Never pick "${label('NO_TICKET')}"`);
+    expect(point9).not.toMatch(/"New ticket"/);
+  });
+
   it('starts only the tickets the owner hands it, through coord-start.mjs, within the limit (TCK-1974)', async () => {
     // Six blocks are pinned whole: the You-may table, the Arguments list, step 5, step 5b, the report list and the
     // Starting section. An added, removed or changed sentence there must be deliberate, so it changes
