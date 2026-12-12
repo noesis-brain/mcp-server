@@ -738,7 +738,7 @@ function shipNowNote(key, entry) {
 
 /** A ticket just set to ready_to_merge: the owner is asked now, with a question, not in a sentence. */
 const handOffNote = (key) =>
-  `[tck-session] ${key} is now ready_to_merge: only the owner's "ship it" is left. End this turn with AskUserQuestion, header "${SHIP_HEADER}", question "Ship ${key} now?", options "${SHIP_NOW}" and "Not yet" — a sentence at the end of a reply is easy to miss, and nothing asks again until the waiting list a day later. If the owner must still do something first (create a store, set a key, answer a question), it is not ready_to_merge: set it to iterating and post that step on the ticket (mcp__noesis__backlog_post_message, kind "question").`;
+  `[tck-session] ${key} is now ready_to_merge: only the owner's "ship it" is left. End this turn with AskUserQuestion, header "${SHIP_HEADER}", question "Ship ${key} now?", options "${SHIP_NOW}" (description "merge to main, push and verify the deploy") and "Not yet" (description "keep it at Ready to merge"); never write the word "ticket" or another ticket key into it, so the Chief of Staff may answer it under the ship rule (TCK-2000) — a sentence at the end of a reply is easy to miss, and nothing asks again until the waiting list a day later. If the owner must still do something first (create a store, set a key, answer a question), it is not ready_to_merge: set it to iterating and post that step on the ticket (mcp__noesis__backlog_post_message, kind "question").`;
 
 function answerNote(sessionId, answer) {
   const lower = answer.toLowerCase();

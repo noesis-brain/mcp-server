@@ -1617,7 +1617,9 @@ describe('TCK-1838: per-computer switch and the which-ticket checkpoint', () => 
     seed(home, { ...BOUND, status: 'iterating' });
     const r = await run(home, toolResult('set_status', 'ready_to_merge'));
     expect(r.ctx).toMatch(/TCK-12 is now ready_to_merge: only the owner's "ship it" is left\. End this turn with AskUserQuestion, header "Ship"/);
-    expect(r.ctx).toMatch(/options "Ship it now" and "Not yet"/);
+    // TCK-2000: the fixed words the ship rule leaves with the Chief of Staff.
+    expect(r.ctx).toContain('header "Ship", question "Ship TCK-12 now?", options "Ship it now" (description "merge to main, push and verify the deploy") and "Not yet" (description "keep it at Ready to merge")');
+    expect(r.ctx).toContain('never write the word "ticket" or another ticket key into it');
     expect(r.ctx).toMatch(/set it to iterating and post that step on the ticket/);
     expect(readCacheFile(home).status).toBe('ready_to_merge'); // the cache still follows the tool
     // Bound straight at ready_to_merge (the TCK-1819 case): the same question.

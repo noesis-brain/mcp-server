@@ -192,7 +192,7 @@ export async function run({ api, keep = false, accountFile, log = console.log })
       { k: 'D', sid: S.D, cwd: w.D, state: 'waiting', agent: 'waiting' },
     ];
     for (const s of live) need(await mcp('POST', '/sessions/heartbeat', { session_id: s.sid, machine: 'mock', cwd: s.cwd, ticket: t[s.k].key, state: s.state }), `heartbeat ${s.sid}`);
-    need(await mcp('POST', '/sessions/heartbeat', { session_id: S.chief, machine: 'mock', cwd: w.repo, state: 'running', note: 'Chief of Staff (mock)' }), 'heartbeat chief');
+    need(await mcp('POST', '/sessions/heartbeat', { session_id: S.chief, machine: 'mock', cwd: w.repo, state: 'running', role: 'chief', note: 'Chief of Staff (mock)' }), 'heartbeat chief');
 
     // 4. The Chief's scan, report and rules.
     const board = { issues: [
@@ -217,10 +217,13 @@ export async function run({ api, keep = false, accountFile, log = console.log })
         r = await mcp('POST', '/allocations/mcp-version', { npm_latest: NPM_LATEST, ticket: a.ticket, holder: S.chief, in_branches: a.inBranches || [] });
       }
       else if (a.type === 'decide') {
-        r = await mcp('POST', '/decisions', {
+        const decide = (card) => mcp('POST', '/decisions', {
           category: a.category, rubric: a.rubric, choice: clip(a.choice, 500), reason: a.reason ? clip(a.reason, 500) : null,
-          evidence: (a.evidence || []).slice(0, 10), ticket: a.ticket || null, session_id: S.chief, actor: 'chief', ...(a.card ? { card: a.card } : {}),
+          evidence: (a.evidence || []).slice(0, 10), ticket: a.ticket || null, session_id: S.chief, actor: 'chief', ...(card ? { card } : {}),
         });
+        r = await decide(a.card);
+        // TCK-2000: the ship lane goes without a card; its card is sent only when the server asks for one, as the skill says.
+        if (r.status === 409 && r.body && r.body.error_code === 'CARD_REQUIRED' && a.cardIfRequired) r = await decide(a.cardIfRequired);
       }
       if (r && r.status >= 300) check(`the Chief carries out ${a.key}`, false, `HTTP ${r.status} ${r.text}`);
       outcomes.set(a.key, r ? r.body : null);
@@ -237,7 +240,7 @@ export async function run({ api, keep = false, accountFile, log = console.log })
       return SESSIONS.every((sid, i) => got[i] === who.includes(sid));
     };
     // T2: each owner gate blocks exactly these tickets.
-    const BLOCKS = { ship: [t.A.key, t.B.key], 'stop-session': [t.B.key], 'prod-schema': [t.A.key], 'mcp-publish': [t.A.key], 'merge-tickets': [t.C.key, t.E.key] };
+    const BLOCKS = { 'stop-session': [t.B.key], 'prod-schema': [t.A.key], 'mcp-publish': [t.A.key], 'merge-tickets': [t.C.key, t.E.key] };
     const blocksRight = (d) => {
       const want = BLOCKS[d.category];
       const got = (d.card && d.card.blocks ? d.card.blocks.map((b) => b.key) : []).sort();
@@ -246,10 +249,12 @@ export async function run({ api, keep = false, accountFile, log = console.log })
 
     // 5. AC9: every collision is found, rules run without a card, judgments, owner gates, answers, C15.
     const C = {};
-    C.C1 = check('C1: the lane card waits for the owner and blocks A and B; B\'s second session is a stop-session card',
+    // TCK-2000: the lane is a ship judgment the owner reviews (observe), with no card; B's second session is still a card.
+    C.C1 = check('C1: the lane is a ship judgment for review with no card; B\'s second session is a stop-session card',
       has('C1', (c) => c.b === t.B.key || c.a === t.B.key) && has('C1', (c) => c.b === 'sessions' && c.a === t.B.key)
-      && decided('ship', (d) => d.status === 'pending' && blocksRight(d)).length === 1
-      && decided('stop-session', (d) => d.status === 'pending' && blocksRight(d)).length === 1);
+      && decided('ship', (d) => d.status === 'review' && d.card === null && [t.A.key, t.B.key].includes(d.ticket)).length === 1
+      && decided('stop-session', (d) => d.status === 'pending' && blocksRight(d)).length === 1,
+      `ship: ${JSON.stringify(decided('ship').map((d) => [d.status, d.card, d.ticket]))}`);
     C.C2 = check('C2: B and C change src/y.ts; who rebases is a judgment for review (observe)', has('C2', (c) => [c.a, c.b].includes(t.B.key) && [c.a, c.b].includes(t.C.key))
       && decided('rebase', (d) => d.status === 'review' && d.card === null).length >= 1);
     C.C4 = check('C4: A and C both use phase76; only C (the later ticket) is told to rename, to the next free number phase77', has('C4', (c) => [c.a, c.b].includes(t.A.key) && [c.a, c.b].includes(t.C.key))
@@ -291,7 +296,7 @@ export async function run({ api, keep = false, accountFile, log = console.log })
       has('C17', (c) => c.a === t.C.key && c.evidence && c.evidence.stopped === true) && sessions.some((s) => s.session_id === S.C && s.state === 'idle'));
     const pending = need(await owner('GET', '/decisions?status=pending&limit=200'), 'pending').decisions;
     C.C19 = check('C19: every owner gate waits as a card that names exactly what it blocks and how long it has waited',
-      pending.length === 5 && pending.every((d) => d.owner_gate && blocksRight(d) && typeof d.waiting_min === 'number'), `pending: ${pending.map((d) => `${d.category}:${(d.card && d.card.blocks || []).map((b) => b.key).join('+')}`).join(', ')}`);
+      pending.length === 4 && pending.every((d) => d.owner_gate && blocksRight(d) && typeof d.waiting_min === 'number'), `pending: ${pending.map((d) => `${d.category}:${(d.card && d.card.blocks || []).map((b) => b.key).join('+')}`).join(', ')}`);
     // C20: a handoff relayed between sessions, and one pause and one continue for everyone.
     const handoff = `Handoff from ${t.A.key}: the ship notes are in the ticket.`;
     need(await mcp('POST', '/messages', { to_session: S.B, kind: 'message', body: handoff, from_session: S.A, ticket: t.A.key }), 'handoff');
@@ -330,22 +335,24 @@ export async function run({ api, keep = false, accountFile, log = console.log })
       check(judgmentName,
         decided('rebase')[0].status === 'review' && switched.status === 200 && again.status === 201 && again.body.decision.status === 'auto' && again.body.result === 'proceed', `${switched.status} ${again.status} ${again.text}`);
     }
-    const lane = decided('ship')[0];
-    const gateName = 'AC9: owner gates always escalate: the ship policy is locked, and the loop surface cannot answer a card';
-    const answerName = 'AC9: the owner\'s answer reaches the right sessions: the Chief that asked, and A and B, whose ship it blocks; not C or D';
-    if (!lane) {
-      check(gateName, false, 'no ship card was recorded');
-      check(answerName, false, 'no ship card was recorded');
+    // TCK-2000: ship is a Thresholds category now; the owner gates stay locked. The stop-session card stands for them.
+    const gate = decided('stop-session')[0];
+    const gateName = 'AC9: owner gates always escalate: an owner-gate policy is locked, the ship policy is the owner\'s to set, and the loop surface cannot answer a card';
+    const answerName = 'AC9: the owner\'s answer reaches the right sessions: the Chief that asked, and B, whose ship it blocks; not A, C or D';
+    if (!gate) {
+      check(gateName, false, 'no stop-session card was recorded');
+      check(answerName, false, 'no stop-session card was recorded');
     } else {
-    const shipAuto = await owner('PUT', '/policy/ship', { mode: 'auto' });
-    const mcpAnswer = await mcp('POST', `/decisions/${lane.id}/answer`, { option: 'A' });
+    const gateAuto = await owner('PUT', '/policy/stop-session', { mode: 'auto' });
+    const shipObserve = await owner('PUT', '/policy/ship', { mode: 'observe' });
+    const mcpAnswer = await mcp('POST', `/decisions/${gate.id}/answer`, { option: 'A' });
     check(gateName,
-      shipAuto.status === 409 && mcpAnswer.status === 409 && mcpAnswer.body && mcpAnswer.body.error_code === 'OWNER_GATE', `${shipAuto.status} ${mcpAnswer.status}`);
-    const answered = await owner('POST', `/decisions/${lane.id}/answer`, { option: 'A' });
-    const heard = async (sid) => (await bodies(sid)).filter((b) => b.startsWith(`The owner answered card #${lane.id} `)).length;
+      gateAuto.status === 409 && shipObserve.status === 200 && mcpAnswer.status === 409 && mcpAnswer.body && mcpAnswer.body.error_code === 'OWNER_GATE', `${gateAuto.status} ${shipObserve.status} ${mcpAnswer.status}`);
+    const answered = await owner('POST', `/decisions/${gate.id}/answer`, { option: 'A' });
+    const heard = async (sid) => (await bodies(sid)).filter((b) => b.startsWith(`The owner answered card #${gate.id} `)).length;
     const counts = { chief: await heard(S.chief), A: await heard(S.A), B: await heard(S.B), C: await heard(S.C), D: await heard(S.D) };
     check(answerName,
-      answered.status === 200 && counts.chief === 1 && counts.A === 1 && counts.B === 1 && counts.C === 0 && counts.D === 0, JSON.stringify(counts));
+      answered.status === 200 && counts.chief === 1 && counts.A === 0 && counts.B === 1 && counts.C === 0 && counts.D === 0, JSON.stringify(counts));
     }
     check('AC9: C15 (the planning-ticket message) — see C15 above', C.C15);
 

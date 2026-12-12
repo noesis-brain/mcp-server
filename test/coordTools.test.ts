@@ -700,7 +700,7 @@ describe('the /noesis-chief skill ships in this package (TCK-1890)', () => {
     // The whole wake bullet, in step 3: when SendMessage fails, the owner wakes the session; the Chief never answers the card.
     const step3 = template.slice(template.indexOf('### 3. The rules'), template.indexOf('### 3b.'));
     expect(step3).toContain("- `wake` (C17, TCK-1983): the owner answered the card of a stopped loop after that session last read its inbox. When the action's `name` is a name `ListAgents` shows, send its `line` with `SendMessage` to that name: a message wakes an idle session. Add the key to `done.json` only when `SendMessage` succeeded. Otherwise write the session and the card in the report: the owner wakes that session by hand.\n");
-    expect(template).toContain('A newly\nanswered card wakes you the same way (TCK-1983): your pass then wakes the stopped loop that the card concerns (step 3,\n`wake`).');
+    expect(template).toContain('- a card the owner answered (TCK-1983): your pass then wakes the stopped loop that the card concerns (step 3,\n  `wake`);');
     expect(template).toContain('Also each stopped loop (a C17 row whose loop has stopped) that has a card waiting for the owner, found with `coord_decisions` and `status: "pending"`');
     // What the text says is what the scripts do: the scan takes --decisions, and the rules turn such a row into a wake.
     const rules = await import('../scripts/coord-rules.mjs');
@@ -726,11 +726,11 @@ describe('the /noesis-chief skill ships in this package (TCK-1890)', () => {
   it('keeps the owner gates with the owner, records picks as parallel or after a ship, and has a report-only mode', () => {
     expect(template).toContain('# /noesis-chief — the Chief of Staff, version 1');
     // TCK-1926: the owner's pause comes first on every pass and every wake; no pick while picks are off.
-    expect(template).toContain('### 0. Paused?\n\nRead `coord_inbox` first. When `pause.paused` is true, the owner pressed "Pause all" on the Chief view, and that\npauses you too.');
-    expect(template).toContain('1. Run steps 0–3c again (`done.json` keeps the rules from repeating). Step 0 comes first: a paused wake only reports `paused` and waits.');
+    expect(template).toContain('### 0. Paused?\n\nRead `coord_inbox` first. When `pause.paused` is true, the sessions are paused: the owner pressed "Pause all" on the\nChief view (`pause.by` is `owner`), or you sent the pause (`chief`). The pause holds you too.');
+    expect(template).toContain('1. Run steps 0–3c again (`done.json` keeps the rules from repeating). Step 0 comes first: a paused wake reports `paused`, tells the owner which sessions are safe, and waits.');
     // TCK-1926: the Chief reports its role, answers the questions and plans on its route, and pulls main after a ship.
     expect(template).toContain('report `coord_heartbeat` with `state: "running"` and `role: "chief"`');
-    expect(template).toContain('Report `coord_heartbeat` with `state: "paused"` and `role: "chief"`');
+    expect(template).toContain('Report `coord_heartbeat` with `state: "paused"`, `role: "chief"`');
     const at = (h: string) => template.indexOf(h);
     expect(at('### 3. The rules')).toBeLessThan(at('### 3b. Questions and plans that wait (TCK-1926)'));
     expect(at('### 3b. Questions and plans that wait (TCK-1926)')).toBeLessThan(at('### 3c. After a ship: pull the main checkout (TCK-1926)'));
@@ -838,6 +838,11 @@ describe('the /noesis-chief skill ships in this package (TCK-1890)', () => {
       ['### 5b. Start the queued tickets (TCK-1974)', '### 6. Report'],
       ['### 6. Report', 'Save the report as'],
       ['## Starting ticket sessions (`/noesis-chief start`)', '## Watch mode'],
+      // TCK-2000 (AC18): each of these says when the Chief acts on a pause, a Ship question, a dialog or a close ask.
+      ['### 0. Paused?', '### 1. The board'],
+      ['- `ask-close` (C20)', '- `wake` (C17'],
+      ['### 3b. Questions and plans that wait (TCK-1926)', '### 3c. After a ship'],
+      ['## Watch mode', '## What changed from version 0'],
     ].map(([from, to]) => section(from, to)).join('')).toBe(pinned);
     // The five steps for each queued ticket, in their order: no start before the card, the check and the record.
     const step5b = section('### 5b. Start the queued tickets (TCK-1974)', '### 6. Report');
@@ -854,16 +859,16 @@ describe('the /noesis-chief skill ships in this package (TCK-1890)', () => {
       "description: Run the Chief of Staff (TCK-1890) — the coordinator for parallel Claude Code sessions that build Noesis Jot tickets. It reads the Jot board and the running sessions, scans every ticket worktree for conflicts, applies the mechanical rules itself (messages, MCP versions), records its judgment calls for the owner's review, and sends the decisions that need the owner to the Chief view on the Jot page as Decision Cards checked by cold readers. Use when the user says '/noesis-chief', 'chief of staff', 'run the chief', 'coordinate my sessions', 'check my sessions for conflicts', 'which ticket should ship first', 'what is waiting for me', 'what blocks my sessions', 'what should I start next', or 'chief watch'. It also starts and watches a Claude Code session for each ticket the owner hands it (TCK-1974). Use it when the user says '/noesis-chief start TCK-1968 TCK-1969', 'start these tickets' or 'start sessions for TCK-…'. Use it too when the user names tickets in words, such as 'fix the recently found bugs'.",
       "argument-hint: \"[watch | close | start <ticket keys or words>] [--repo <main checkout>]\"",
       "The Chief view's Up next shows this order. A pick is a suggestion: you start only the tickets the owner hands you (step 5b).",
-      "- Start no session (step 5b needs the server's `start` category): list the start queue in the report instead. The queue does not keep watch mode on.",
-      "After the pass, if any ticket is active or the start queue holds tickets, start the scan watcher as a background task",
-      "(the Bash tool's `run_in_background`):",
+      "- Start no session (step 5b needs the server's `start` category): list the start queue in the report instead. In this mode the queue does not count as in flight (Watch mode), because nothing starts from it.",
+      "After every pass, while a ticket is active or anything is in flight, start the watcher as a background task (the Bash tool's",
+      "`run_in_background`). Also call `ScheduleWakeup` with 1800 seconds and the prompt `/noesis-chief watch` as a backup.",
       "2. When the start queue holds tickets, or `coord-start.mjs list` has a row whose ticket is still open, run step 5b too: a ship or a free slot may let the next ticket start.",
       "3. **What I did.** One line per message sent, per version handed out, per question or plan answered, per session started and per pull of the main checkout, with the rule.",
       "4. **Started sessions.** Each row of `coord-start.mjs list`: the ticket, its session, its state and what needs the owner. Then each ticket still in the start queue, with what it waits for. It waits for a free slot, a named ticket's ship, the owner's card, or a reason the owner must fix.",
       "4. Report only the new and the resolved findings, any new card, the questions and plans you answered or left, and any pull. Also report each session you started, and each one that needs the owner.",
       "- Since TCK-1974, the Chief starts a session for each ticket the owner hands it (`/noesis-chief start`). Before, a pick was only a suggestion.",
-      "`ScheduleWakeup` with 1800 seconds and the prompt `/noesis-chief watch`: that wake comes when",
-      "nothing changes, or when the watcher is not running. On a wake:",
+      "tokens. Start a new one after every pass. The `ScheduleWakeup` backup wakes you when nothing changes, or when the",
+      "watcher is not running. On a wake:",
     ]) expect(lines, line).toContain(line);
     // What the text says about the script is what the script does.
     const start = await import('../scripts/coord-start.mjs');
@@ -909,7 +914,7 @@ describe('the scan watcher ships in this package (TCK-1890)', () => {
     expect(mod.parseArgs(['--wake', '--chief-pid', '42', '--repo', '/r'])).toMatchObject({ wake: true, chiefPid: 42, repo: '/r' });
     expect(template).toContain('`ScheduleWakeup` with 1800 seconds and the prompt `/noesis-chief watch`');
     expect(template).toContain('S=<repo>/md-manager-mcp-server/scripts\nnode $S/coord-watch.mjs --wake --chief-pid $PPID --repo <repo>');
-    expect(template).toContain("(the Bash tool's `run_in_background`)");
+    expect(template).toContain("(the Bash tool's\n`run_in_background`)");
     expect(template).not.toContain('coord-watch.mjs --start');
     expect(template).toContain('There is no scan watcher in this mode: use only the `ScheduleWakeup` wake of Watch mode.');
     expect(mod.ACTIVE_STATUSES).toEqual(['planning', 'ready_to_implement', 'implementing', 'iterating', 'ready_to_merge', 'deploying']);
@@ -923,9 +928,88 @@ describe('the scan watcher ships in this package (TCK-1890)', () => {
       "`components`. A Planning ticket with no session bound also waits to start, so step 5 ranks it\nwith these fields.",
       "(the list gives only `link_count`: read the ticket's `links[].first` with `mcp__noesis__backlog_get` and its key).",
       "`$PPID` in the Bash tool is this session's Claude Code process. The watcher types nothing into any terminal (TCK-2000).",
-      "It saves what it saw in `~/.claude/coord/watch-state.json`, so the watcher you start after each pass wakes you\nat once for a change made while none ran.",
+      "It saves what it saw in `~/.claude/coord/watch-state.json`, so the watcher you start after each pass wakes you at\nonce for a change made while none ran.",
       "`priority`, `size`, `created_at`, `refined_text`, `refined_at`, `open_question_count`,",
     ]) expect(template).toContain(sentence);
+  });
+
+  // TCK-2000 (AC18): the five things the skill says, each pinned whole where a changed word would change what the Chief does.
+  it('(a) starts the watcher after every pass while a ticket is active or anything is in flight, with a ScheduleWakeup backup', () => {
+    const watchMode = template.slice(template.indexOf('## Watch mode'), template.indexOf('## What changed from version 0'));
+    expect(watchMode).toContain('After every pass, while a ticket is active or anything is in flight, start the watcher as a background task');
+    // The start rule and the stop rule meet: no state is left where the Chief neither watches nor stops.
+    expect(watchMode).toContain('When nothing is in flight and no ticket is active, stop.');
+    expect(watchMode).toContain([
+      '- a ticket at Deploying;', '- an open Ship question;', '- an open request on your route;', '- a pause that stands;',
+      '- tickets in the start queue;', '- a held ship lease;', '- a card the owner answered for a loop that stopped;', '- a session waiting at a dialog.',
+    ].join('\n'));
+    // What the watcher exits on, as AC16 lists it.
+    for (const trigger of ['- a pause or a continue, from the owner or from you;', '- a session that starts running while a pause stands;',
+      "- a ticket's status changed (it reads the board every 30 seconds while a ticket is at Deploying);", '- `origin/main` moved (`git ls-remote`, every minute);',
+      '- a session that started waiting at a dialog, also one with no ticket.']) expect(watchMode).toContain(trigger);
+    expect(watchMode).toContain('after `git fetch origin` with a 20-second\n  limit, except while a ship holds its lease');
+    // The watcher types nothing, and the text never asks it to (TCK-2000, NOT-do 6); its heartbeat keeps the Chief shown.
+    expect(watchMode).toContain('The watcher types nothing into any terminal (TCK-2000).');
+    for (const typing of ['iTerm', 'osascript', 'types `/noesis-chief watch`', 'write text', 'into this session']) expect(watchMode, typing).not.toContain(typing);
+    expect(watchMode).toContain('Every 5 minutes it also reports your heartbeat (role chief; `paused` while the\npause stands, otherwise `running`), so the Chief view keeps showing you.');
+  });
+
+  it('(b, c) reports a pause with the safe sessions, wakes the idle ones after a continue, and sends a continue only after a hand restart', () => {
+    const step0 = template.slice(template.indexOf('### 0. Paused?'), template.indexOf('### 1. The board'));
+    expect(step0).toContain('1. Report `coord_heartbeat` with `state: "paused"`, `role: "chief"` and a `note` that says since when and by whom');
+    expect(step0).toContain('which live sessions are paused (state `paused`), which are\n   already safe (`idle`, or waiting at a question or plan), and which are still working (`running`).');
+    expect(step0).toContain('`coord_decide` with\n   `category: "other"`');
+    expect(step0).toContain('Then call `coord_message` with `kind: "continue"`, `as_chief: true`');
+    expect(step0).toContain('When `coord_decide` answers `CARD_REQUIRED`, send no continue: name the restarted\n   sessions under Needs you in the report, and the owner presses Continue all.');
+    expect(step0).toContain('Send no continue for any other reason,\n   and send a pause only when the owner asks for one.');
+    expect(step0).toContain('"Chief of Staff: the pause has ended (Continue all). Go on with your\nnext step."');
+    // The judgment comes before the continue.
+    expect(step0.indexOf('`coord_decide` with')).toBeLessThan(step0.indexOf('`kind: "continue"`'));
+  });
+
+  it('(d) answers a Ship question only by the ship rule, hands the rest to the owner, and never presses a terminal dialog', () => {
+    const step3b = template.slice(template.indexOf('### 3b.'), template.indexOf('### 3c.'));
+    expect(step3b).toContain('4. **A Ship question** (header `Ship`, TCK-2000) comes to your route by the ship rule');
+    expect(step3b).toContain('pick "Ship it now" only when all of these hold:\n   - the ticket is at Ready to merge, and the request\'s `tail` shows its loop complete, with its full suites passed;\n   - no other ticket is at Deploying, and no session holds the ship lease (`coord_leases`);\n   - the ship lane (C1) puts this ticket first.');
+    expect(step3b).toContain('`coord_answer_request` with `to_owner: true` (for a plan, `plan: "to_owner"`) and a `note`');
+    expect(step3b).toContain('Never press a key in it, never type into it, and never answer it in another way.');
+    expect(template).toContain('or press a key in a dialog in a session\'s terminal |');
+    expect(step3b).not.toContain('(a Ship question, an owner gate');
+  });
+
+  it('(e) asks "Can I close the session?" by message only, marks dead sessions gone, and sends the lane card only on CARD_REQUIRED', () => {
+    const step3 = template.slice(template.indexOf('### 3. The rules'), template.indexOf('### 3b.'));
+    expect(step3).toContain('Ask by message only (TCK-2000).');
+    expect(step3).toContain('Never type the question into a terminal.');
+    expect(step3).not.toContain('iTerm2 tab, with the guards');
+    expect(step3).toContain('- `mark-gone` (TCK-2000): a dead session of this computer. Run `node $S/coord-close.mjs gone --session <session> --json`.');
+    expect(step3).toContain('Only when it answers `CARD_REQUIRED` (the owner switched ships off, or the order is above the level you may decide alone), check `cardIfRequired` as the card (step 4) and call again with it as `card`.');
+    const step2 = template.slice(template.indexOf('### 2. The scan, posted'), template.indexOf('### 3. The rules'));
+    expect(step2.match(/--requests ~\/\.claude\/coord\/requests\.json/g)).toHaveLength(2);
+    expect(step2).toContain('write `~/.claude/coord/requests.json` as `{"requests": [...], "sessions": [...]}`');
+  });
+
+  it('names only tool parameters the tools accept: kind and as_chief on coord_message, to_owner on coord_answer_request', async () => {
+    const schemas = new Map<string, Record<string, z.ZodTypeAny>>();
+    const { registerCoordTools } = await import('../src/tools/coord.js');
+    registerCoordTools({ tool: (name: string, _d: string, schema: Record<string, z.ZodTypeAny>) => schemas.set(name, schema) } as never, {} as never);
+    const msg = z.object(schemas.get('coord_message')!);
+    expect(msg.safeParse({ kind: 'continue', as_chief: true, body: 'The owner restarted the sessions.' }).success).toBe(true);
+    const ans = z.object(schemas.get('coord_answer_request')!);
+    expect(ans.safeParse({ id: 1, to_owner: true, note: 'n', reason: 'r' }).success).toBe(true);
+    expect(ans.safeParse({ id: 1, plan: 'to_owner', note: 'n', reason: 'r' }).success).toBe(true);
+    expect(template).toContain('`kind: "continue"`, `as_chief: true`');
+    expect(template).toContain('`to_owner: true`');
+  });
+
+  it('describes coord_decide with ship outside the owner gates (TCK-2000, AC9)', async () => {
+    const descriptions = new Map<string, string>();
+    const { registerCoordTools } = await import('../src/tools/coord.js');
+    registerCoordTools({ tool: (name: string, d: string) => descriptions.set(name, d) } as never, {} as never);
+    const d = descriptions.get('coord_decide')!;
+    expect(d).toContain('owner gates (prod-schema, mcp-publish, merge-tickets, stop-session) always wait.');
+    expect(d).toContain('A ship (category ship) follows the owner\'s ship mode like a judgment call, but only for a session with role chief that is not bound to that ticket; from any other session it waits.');
+    expect(d).not.toMatch(/owner gates \(ship,/);
   });
 
   it('refuses to run without the Chief pid, before it reads any API setting', () => {
