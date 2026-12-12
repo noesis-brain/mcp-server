@@ -280,6 +280,16 @@ The server exposes 19 MCP tools, grouped by domain:
 
 The `/noesis-ticket` skill drives them: start a ticket, `link` the session you are already in, set the status, refine, reset, or list. It also holds the procedure for new work in a bound session. A Shipped, Merged or Dropped ticket never moves (`TICKET_CLOSED`), and closing a ticket releases its binding.
 
+### Chief of Staff fixes (2.30.0)
+
+- The ticket hook reports each session's real state: `running` while it works, `idle` when its turn ended with nothing in flight, `paused` while the owner's pause stands, and `gone` when the session ends. A report without a note keeps the stored note.
+- An approved plan moves its ticket to Implementing at once, also when the hook's cached status is stale.
+- A session with no ticket lets its `Ticket` question wait on the Chief view at plan approval or a commit. The Chief may pick a ticket or a new ticket; only the owner may pick "No ticket for this work".
+- When the owner types new input into a session whose ticket is at Ready to merge or Iterating, the hook reminds the session to post the request on the ticket and set it to Iterating.
+- `coord_message` takes `kind`, so a session with role `chief` may send a pause or a continue to every session. `coord_answer_request` can hand any open question to the owner with a note.
+- `coord-scan.mjs` measures each ticket against `origin/main`, ignores the `node_modules` link in a worktree's MCP folder, knows ship worktrees, reads open Ship questions (`--requests`), and finds dead sessions that `coord-close.mjs gone` marks gone.
+- `coord-watch.mjs --wake` wakes the Chief by exiting, never by typing into a terminal.
+
 ### Sentence merge and resolved conflicts (2.29.0)
 
 - `sync_notes` merges a note that both sides changed by lines and then by sentences (English and CJK), so edits to different sentences of one paragraph, to neighbouring list items or table rows, and a paragraph added next to an edited one no longer conflict.

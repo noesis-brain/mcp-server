@@ -46,8 +46,13 @@ describe('the CLAUDE.md block and the changelog', () => {
     expect(BLOCK).toContain('for a conflict that remains, the local file gets a merge draft: edit its conflicting hunks, then call `sync_notes(files, resolved: true)`');
   });
 
-  it('the README has a changelog section for this version', () => {
-    expect(README).toContain(`### Sentence merge and resolved conflicts (${PKG.version})`);
-    expect(PKG.version).toBe('2.29.0');
+  it('the README keeps the changelog section of 2.29.0', () => {
+    expect(README).toContain('### Sentence merge and resolved conflicts (2.29.0)');
+  });
+
+  it('the README has a changelog section for the package version', () => {
+    const version = PKG.version.replace(/\./g, '\\.');
+    // read() joins the README into one line, so the heading is matched without line anchors.
+    expect(README).toMatch(new RegExp(`### [^#()]+ \\(${version}\\)`));
   });
 });
