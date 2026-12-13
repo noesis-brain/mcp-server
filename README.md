@@ -280,6 +280,11 @@ The server exposes 19 MCP tools, grouped by domain:
 
 The `/noesis-ticket` skill drives them: start a ticket, `link` the session you are already in, set the status, refine, reset, or list. It also holds the procedure for new work in a bound session. A Shipped, Merged or Dropped ticket never moves (`TICKET_CLOSED`), and closing a ticket releases its binding.
 
+### Ship phrases and the ship lease (2.31.0)
+
+- The ticket hook counts a ship phrase ("ship it", "merge to main", ...) only in a prompt the owner typed. A task notification, a message from another session or a compaction summary that quotes one no longer brings the ship steps.
+- A push to the deploy branch without the ship lease is now refused, not only warned about. When the hook cannot read the leases, the push is allowed and the guard log says `unchecked`. `COORD_GUARD=off` still switches the guard off, and the merge, npm-publish and test-db rules still only warn.
+
 ### Chief of Staff fixes (2.30.0)
 
 - The ticket hook reports each session's real state: `running` while it works, `idle` when its turn ended with nothing in flight, `paused` while the owner's pause stands, and `gone` when the session ends. A report without a note keeps the stored note.
