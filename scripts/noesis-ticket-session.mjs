@@ -796,9 +796,12 @@ function answerNote(sessionId, answer) {
 /**
  * A prompt the owner typed (TCK-2000): not a slash command, and not a machine message. A task notification, a local
  * command, a reminder or a message from another session starts with a tag, and the Chief of Staff's messages start with
- * "Chief of Staff:".
+ * "Chief of Staff:". A message from another session can also arrive as "Another Claude session sent a message:" before
+ * its tag, and a compaction summary starts "This session is being continued from a previous conversation" (TCK-2031:
+ * the Chief's message of 2026-12-07 quoted "Ship it" and made the hook report that the owner asked to ship).
  */
-const MACHINE_PROMPT_RE = /^\s*(?:<[a-z][\w-]*[\s>]|Chief of Staff:)/i;
+const MACHINE_PROMPT_RE =
+  /^\s*(?:<[a-z][\w-]*[\s>]|Chief of Staff:|Another Claude session sent a message:|This session is being continued from a previous conversation)/i;
 export function ownerTyped(prompt) {
   const t = String(prompt ?? '').trim();
   return t.length > 0 && !t.startsWith('/') && !MACHINE_PROMPT_RE.test(t);
@@ -2156,7 +2159,8 @@ async function decideTicket(p, sw) {
     if (!entry) {
       const key = handedOver(p.prompt);
       if (!key) {
-        if (SHIP_PHRASE.test(String(p.prompt || '')) && !gateOpen(sid) && repoOf(cwd, sw) && gateApplies(p, sw)) {
+        // Only the owner's own words ship (TCK-2031): a task notification that quotes "ship it" does not.
+        if (SHIP_PHRASE.test(String(p.prompt || '')) && ownerTyped(p.prompt) && !gateOpen(sid) && repoOf(cwd, sw) && gateApplies(p, sw)) {
           // This Ticket question comes before a merge or a push, so it stays in the terminal (TCK-2000 AC12): the note's
           // moment no longer names an earlier plan or commit.
           noteTicketAsk(sid, 'ship');
@@ -2181,7 +2185,7 @@ async function decideTicket(p, sw) {
       other && other !== entry.key
         ? `\nThe prompt hands over ${other} while this session holds ${entry.key}: bind ${other} with switch: true only if the owner means to move this session to it.`
         : '';
-    const shipping = SHIP_PHRASE.test(String(p.prompt || ''));
+    const shipping = SHIP_PHRASE.test(String(p.prompt || '')) && ownerTyped(p.prompt);
     const ship = shipping && !isClosed(entry.status) ? `\n${shipNote(entry)}` : '';
     const newInput = !shipping && NEW_INPUT_STATUSES.includes(entry.status) && ownerTyped(p.prompt) ? `\n${newInputNote(entry, plan)}` : '';
     return out(event, reminder(entry, plan) + switchNote + ship + newInput);

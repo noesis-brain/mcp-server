@@ -347,6 +347,9 @@ describe('ported from claude-config test/tck-session.test.js', () => {
       '/cc-loop resume', '  /noesis-ticket status', '<task-notification>\n<task-id>b1</task-id>\n</task-notification>', '<local-command-stdout>ok</local-command-stdout>',
       '<teammate-message from="tck-7">rebased</teammate-message>', '<cross-session-message from="chief">hi</cross-session-message>',
       'Chief of Staff: the owner answered your card #194 (A).', 'ship it', 'Merge it to main', '   ',
+      // TCK-2031: a peer message and a compaction summary are not the owner's words either.
+      'Another Claude session sent a message:\n<cross-session-message from="chief">The Pause button does nothing.</cross-session-message>',
+      'This session is being continued from a previous conversation that ran out of context. The Pause button does nothing.',
     ]) expect(await say('ready_to_merge', text), text).not.toMatch(NOTE);
   });
 
@@ -1580,6 +1583,42 @@ describe('TCK-1838: per-computer switch and the which-ticket checkpoint', () => 
     const other = await run(unbound, { hook_event_name: 'UserPromptSubmit', prompt: 'ship it', cwd: gitRepo('https://github.com/someone/else.git') });
     expect(other.json).toBeNull();
     expect(requests).toHaveLength(0);
+  });
+
+  // TCK-2031: only the owner's own words ship. The two real prompts come from session transcripts (fixture file):
+  // a verifier's task notification of 2026-12-13 that quotes "ship it", and the Chief's message of 2026-12-07.
+  it('RED (TCK-2031): a task notification, a peer message or a compaction summary that quotes a ship phrase brings no ship note', async () => {
+    const real = Object.fromEntries(
+      (JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'ship-phrase-prompts.json'), 'utf8')) as Array<{ kind: string; prompt: string }>).map((e) => [e.kind, e.prompt]),
+    );
+    const machine = [
+      real['task-notification'],
+      real['peer-message'],
+      'This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier part: the owner said "ship it".',
+      '<cross-session-message from="chief">Ship it now.</cross-session-message>',
+    ];
+    const bound = listedHome();
+    seed(bound, { ...BOUND, status: 'ready_to_merge' });
+    for (const prompt of machine) {
+      expect((await run(bound, { hook_event_name: 'UserPromptSubmit', prompt })).ctx ?? '', prompt.slice(0, 60)).not.toMatch(/ship steps/);
+    }
+    const unbound = listedHome();
+    const repo = gitRepo(LISTED);
+    for (const prompt of machine) {
+      expect((await run(unbound, { hook_event_name: 'UserPromptSubmit', prompt, cwd: repo })).ctx ?? '', prompt.slice(0, 60)).not.toMatch(/asked to ship/);
+    }
+    // The owner's own words still ship, bound and unbound, also when a tag or a machine prefix comes later in them:
+    // only a prompt that STARTS with one is a machine prompt.
+    for (const prompt of [
+      'ship it',
+      'ship it, then look at the <details> block',
+      'push it please. This session is being continued from a previous conversation, so recheck the plan',
+      'merge to main; the Chief of Staff: line was wrong',
+      'verify the deployment. Another Claude session sent a message: about it earlier',
+    ]) {
+      expect((await run(bound, { hook_event_name: 'UserPromptSubmit', prompt })).ctx, prompt).toMatch(/The ship steps for TCK-12/);
+    }
+    expect((await run(unbound, { hook_event_name: 'UserPromptSubmit', prompt: 'ship it, then look at the <details> block', cwd: repo })).ctx).toMatch(/asked to ship, and no Jot ticket is bound/);
   });
 
   // ── TCK-1858: a ticket waiting at ready_to_merge comes back to the owner ─────────────
