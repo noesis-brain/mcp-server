@@ -2262,26 +2262,78 @@ describe('TCK-1890: the Chief of Staff — inbox, pause flag, heartbeat, warn-on
     expect(guardLog(home)).toMatch(/ unchecked npm-publish-without-mcp-publish-lease /);
   });
 
-  it('guard: a push into the deploy branch needs the ship lease; a push of the feature branch does not', async () => {
+  it('RED (TCK-2031): a push into the deploy branch without the ship lease is refused; a push of the feature branch is not', async () => {
     const home = sandbox({ enabled: true, repos: [{ remote: REMOTE, deployBranch: 'main' }] });
     seed(home, BOUND);
     const dir = gitRepo(REMOTE, 'loop/tck-12');
     const bashIn = (command: string) => ({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd: dir });
     const env = { ...ON, COORD_INBOX: 'off' };
-    for (const command of ['git push origin HEAD:main', 'git push origin loop/tck-12:main', 'git push -u origin +HEAD:refs/heads/main', 'git push origin +main', 'git push origin loop/tck-12 && git push origin HEAD:main']) {
-      expect((await run(home, bashIn(command), env)).ctx, command).toMatch(/\[coord-guard\].*this push moves the deploy branch/);
+    const decision = (r: Run) => r.json?.hookSpecificOutput?.permissionDecision;
+    const reason = (r: Run) => String(r.json?.hookSpecificOutput?.permissionDecisionReason ?? '');
+    for (const command of ['git push origin HEAD:main', 'git push origin loop/tck-12:main', 'git push -u origin +HEAD:refs/heads/main', 'git push origin +main', 'git push origin loop/tck-12 && git push origin HEAD:main', 'git commit -m x && git push origin HEAD:main']) {
+      // The last one: the ticket gate answers the commit with a note only, and the refusal must still deny.
+      const r = await run(home, bashIn(command), env);
+      expect(decision(r), command).toBe('deny');
+      expect(reason(r), command).toMatch(/\[coord-guard\] Refused \(TCK-2031\): this push moves the deploy branch, and this session does not hold the ship lease/);
     }
     for (const command of ['git push origin loop/tck-12', 'git push', 'git push --dry-run origin HEAD:main']) {
-      expect((await run(home, bashIn(command), env)).ctx, command).not.toMatch(/coord-guard/);
+      const r = await run(home, bashIn(command), env);
+      expect(decision(r), command).not.toBe('deny');
+      expect(r.ctx, command).not.toMatch(/coord-guard/);
     }
-    leases = { leases: [{ resource: 'ship', holder: HOOK_SID, expired: false }], waiters: [] };
-    expect((await run(home, bashIn('git push origin HEAD:main'), env)).ctx).not.toMatch(/coord-guard/);
-    // On the deploy branch itself, a bare push and a merge both move it.
+    // A held ship lease allows it, also with the session id in another letter case.
+    for (const holder of [HOOK_SID, HOOK_SID.toUpperCase()]) {
+      leases = { leases: [{ resource: 'ship', holder, expired: false }], waiters: [] };
+      const r = await run(home, bashIn('git push origin HEAD:main'), env);
+      expect(decision(r), holder).not.toBe('deny');
+      expect(r.ctx, holder).not.toMatch(/coord-guard/);
+    }
+    // An expired lease, or one another session holds, does not.
+    for (const lease of [{ resource: 'ship', holder: HOOK_SID, expired: true }, { resource: 'ship', holder: 'another-session', expired: false }]) {
+      leases = { leases: [lease], waiters: [] };
+      expect(decision(await run(home, bashIn('git push origin HEAD:main'), env)), JSON.stringify(lease)).toBe('deny');
+    }
+    // On the deploy branch itself, a bare push is refused and a merge still only warns.
     execFileSync('git', ['-C', dir, 'checkout', '-q', '-b', 'main'], { stdio: 'ignore' });
     leases = { leases: [], waiters: [] };
-    expect((await run(home, bashIn('git push'), env)).ctx).toMatch(/this push moves the deploy branch/);
-    expect((await run(home, bashIn('git merge loop/tck-12'), env)).ctx).toMatch(/this merge goes into the deploy branch/);
-    expect(guardLog(home).match(/would-block (push|merge)-without-ship-lease/g)).toHaveLength(7);
+    expect(decision(await run(home, bashIn('git push'), env))).toBe('deny');
+    const merge = await run(home, bashIn('git merge loop/tck-12'), env);
+    expect(decision(merge)).not.toBe('deny');
+    expect(merge.ctx).toMatch(/\[coord-guard\] Warning \(warn-only, nothing is blocked\): this merge goes into the deploy branch/);
+    expect(guardLog(home).match(/ refused push-without-ship-lease /g)).toHaveLength(9);
+    expect(guardLog(home).match(/ would-block merge-without-ship-lease /g)).toHaveLength(1);
+  });
+
+  it('TCK-2031: the push is allowed when the leases cannot be read, and with COORD_GUARD=off', async () => {
+    const home = sandbox({ enabled: true, repos: [{ remote: REMOTE, deployBranch: 'main' }] });
+    seed(home, BOUND);
+    const dir = gitRepo(REMOTE, 'loop/tck-12');
+    const push = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'git push origin HEAD:main' }, cwd: dir };
+    const off = await run(home, push, { ...ON, COORD_INBOX: 'off', COORD_GUARD: 'off' });
+    expect(off.json?.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+    expect(off.ctx).not.toMatch(/coord-guard/);
+    respond = () => ({ status: 503, body: {} });
+    const down = await run(home, push, { ...ON, COORD_INBOX: 'off' });
+    expect(down.json?.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+    expect(down.ctx).not.toMatch(/coord-guard/);
+    // A 200 answer without a leases array cannot be read either.
+    respond = coordReply;
+    leases = {};
+    const empty = await run(home, push, { ...ON, COORD_INBOX: 'off' });
+    expect(empty.json?.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+    expect(empty.ctx).not.toMatch(/coord-guard/);
+    expect(guardLog(home).match(/ unchecked push-without-ship-lease /g)).toHaveLength(2);
+  });
+
+  it('TCK-2031: the ticket gate keeps its own denial when the push is also refused', async () => {
+    const home = sandbox({ enabled: true, repos: [{ remote: REMOTE, deployBranch: 'main' }] });
+    const dir = gitRepo(REMOTE, 'loop/tck-77');
+    respond = (method, url) => (url.startsWith('/api/mcp/backlog/issues') ? { status: 200, body: { issues: [] } } : coordReply(method, url));
+    const r = await run(home, { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'git push origin HEAD:main' }, cwd: dir }, { ...ON, COORD_INBOX: 'off' });
+    expect(r.json?.hookSpecificOutput?.permissionDecision).toBe('deny');
+    const why = String(r.json?.hookSpecificOutput?.permissionDecisionReason ?? '');
+    expect(why).toMatch(/\[tck-session\] No Jot ticket is bound/);
+    expect(why).not.toMatch(/coord-guard/);
   });
 
   it('guard: a commit with staged src/backend files warns unless it runs inside coord-lease run test-db', async () => {

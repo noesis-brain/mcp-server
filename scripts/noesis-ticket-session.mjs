@@ -1422,7 +1422,14 @@ const GUARD_TEXT = {
   'backend-commit-outside-test-db-lease': 'this commit has staged src/backend files in a checkout that may share its test database (the main checkout, a base without per-worktree test databases, or a DATABASE_URL_TEST override), so its pre-commit hook may run the backend suite on that shared database, and it is not run inside `node ~/.claude/tools/coord-lease.mjs run test-db --wait 120 -- git commit …`. Run it inside the lease, so two suites never share the database.',
 };
 
-/** Warn-only: one warning per guarded action this session is not covered for, and one log line each. */
+/** The rules that refuse instead of warning (TCK-2031: TCK-1953 and TCK-2001 pushed to main without the ship lease). */
+const REFUSED_RULES = new Set(['push-without-ship-lease']);
+
+/**
+ * One warning per guarded action this session is not covered for, and one log line each; a rule in REFUSED_RULES
+ * gives a refusal instead, which the PreToolUse answer turns into a deny. A lease rule whose leases could not be read
+ * is only logged as unchecked, so a down API never refuses. Returns { text, refuse } or null.
+ */
 async function guardWarnings(p, sw) {
   if (process.env.COORD_GUARD === 'off') return null;
   const actions = guardedActions(p, sw);
@@ -1438,6 +1445,7 @@ async function guardWarnings(p, sw) {
   }
   const mine = new Set(sessionIds(p.session_id, readCache(p.session_id)).map((x) => x.toLowerCase()));
   const lines = [];
+  const refusals = [];
   for (const a of actions) {
     if (a.lease) {
       if (!leases || !Array.isArray(leases.leases)) {
@@ -1447,10 +1455,16 @@ async function guardWarnings(p, sw) {
       const held = leases.leases.some((l) => l && l.resource === a.lease && !l.expired && mine.has(String(l.holder).toLowerCase()));
       if (held) continue;
     }
+    if (REFUSED_RULES.has(a.rule)) {
+      guardLog(a.rule, 'refused', p);
+      refusals.push(`[coord-guard] Refused (TCK-2031): ${GUARD_TEXT[a.rule]}`);
+      continue;
+    }
     guardLog(a.rule, 'would-block', p);
     lines.push(`[coord-guard] Warning (warn-only, nothing is blocked): ${GUARD_TEXT[a.rule]}`);
   }
-  return lines.length ? lines.join('\n') : null;
+  if (!lines.length && !refusals.length) return null;
+  return { text: lines.length ? lines.join('\n') : null, refuse: refusals.length ? refusals.join('\n') : null };
 }
 
 /** Adds context lines to a hook answer, whatever its shape (null, a context, or a decision). */
@@ -2143,7 +2157,15 @@ export async function decide(p) {
     coord ? coordCheck(p.session_id, p.cwd, entry).catch(() => null) : null,
     coord && event === 'PreToolUse' ? guardWarnings(p, sw).catch(() => null) : null,
   ]);
-  return withContext(res, event, [inbox, guard].filter(Boolean).join('\n'));
+  const context = [inbox, guard && guard.text].filter(Boolean).join('\n');
+  if (guard && guard.refuse) {
+    // A ticket-gate deny already stops the call; otherwise the guard's refusal does (TCK-2031).
+    const denied = res && res.hookSpecificOutput && res.hookSpecificOutput.permissionDecision === 'deny'
+      ? res
+      : pre({ permissionDecision: 'deny', permissionDecisionReason: guard.refuse });
+    return withContext(denied, event, context);
+  }
+  return withContext(res, event, context);
 }
 
 async function decideTicket(p, sw) {
