@@ -39,6 +39,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadCwds, loadPorts, scratchRoot, mainCheckout, worktrees, ticketNumberOf, short } from './coord-close.mjs';
+import { commandFolder, isOrphan, isWindows, loadWinProcesses } from './coord-platform.mjs';
 
 export const MIN_CPU = 50;
 export const WINDOW_S = 15 * 60;
@@ -72,7 +73,9 @@ export function parsePsCpu(stdout) {
   }
   return out.size ? out : null;
 }
-export function loadPsCpu(run = spawnSync) {
+export function loadPsCpu(run = spawnSync, platform = process.platform) {
+  // TCK-1907: Windows has no ps: PowerShell's Win32_Process gives the CPU seconds and the start time.
+  if (isWindows(platform)) return loadWinProcesses(run);
   const r = run('ps', ['-axo', 'pid=,ppid=,pgid=,pcpu=,time=,etime=,lstart=,command='], { encoding: 'utf8', timeout: 10_000, maxBuffer: 32 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } });
   return r.status === 0 && !r.error ? parsePsCpu(r.stdout) : null;
 }
@@ -106,12 +109,14 @@ const keyOf = (p) => `${p.pid}@${p.started}`;
  * The hot processes, and the samples to save. `samples`: {key: [{at, cpuS}]}, oldest first. Every orphan in a
  * Claude folder gets this run's sample; samples older than KEEP_S, and those of processes that are gone, are dropped.
  */
-export function hotOrphans({ ps, cwds, ports, folders, samples = {}, now = Date.now(), minCpu = MIN_CPU, windowS = WINDOW_S }) {
+export function hotOrphans({ ps, cwds, ports, folders, samples = {}, now = Date.now(), minCpu = MIN_CPU, windowS = WINDOW_S, platform = process.platform }) {
   const hot = [];
   const next = {};
   for (const p of ps.values()) {
-    if (p.ppid !== 1) continue;
-    const folder = folderClass(cwds.get(p.pid), folders);
+    // TCK-1907: an orphan's parent is PID 1 on POSIX, and gone (or a younger process) on Windows.
+    if (!isOrphan(p, ps, platform)) continue;
+    // On Windows no working folder is readable: the folder the command line names counts.
+    const folder = folderClass(cwds.get(p.pid), folders) || (isWindows(platform) ? commandFolder(p.command, folders) : null);
     if (!folder) continue;
     const key = keyOf(p);
     const old = (samples[key] || []).filter((s) => s && now - s.at <= KEEP_S * 1000 && s.at < now);
@@ -367,6 +372,25 @@ async function selftest() {
   }
 
   fs.rmSync(root, { recursive: true, force: true });
+  {
+    // TCK-1907: Windows orphans (the parent is gone) in a worktree its command line names.
+    const W = Date.parse('2026-12-18T10:00:00Z');
+    const wf = [{ kind: 'worktree', path: 'C:\\t\\bt-bartender-BPLAT-1', ticket: 'TCK-2037' }];
+    const wps = new Map([
+      [7, { pid: 7, ppid: 6, pgid: 7, pcpu: 90, cpuS: 3000, ageS: 3300, started: 'a', startMs: W - 3300_000, command: 'MSBuild.exe C:\\t\\bt-bartender-BPLAT-1\\x.sln' }],
+      [8, { pid: 8, ppid: 7, pgid: 8, pcpu: 90, cpuS: 3000, ageS: 3300, started: 'b', startMs: W - 3300_000, command: 'node C:\\t\\bt-bartender-BPLAT-1\\y.js' }],
+      [9, { pid: 9, ppid: 66, pgid: 9, pcpu: 90, cpuS: 3000, ageS: 3300, started: 'c', startMs: W - 3300_000, command: 'node C:\\elsewhere\\z.js' }],
+    ]);
+    eq('TCK-1907: Windows: an orphan whose command line names a worktree is hot; its live child and an orphan elsewhere are not', hotOrphans({ ps: wps, cwds: new Map(), ports: new Map(), folders: wf, now: W, platform: 'win32' }).hot.map((h) => h.pid), [7]);
+    // On macOS the working folder decides: an orphan elsewhere whose command line names a worktree is not hot.
+    const mps = new Map([[11, { pid: 11, ppid: 1, pgid: 11, pcpu: 90, cpuS: 3000, ageS: 3300, started: 'm', command: 'node /t/wt/x.js' }]]);
+    const mf = [{ kind: 'worktree', path: '/t/wt', ticket: 'TCK-5' }];
+    eq('TCK-1907: macOS: the folder comes from the working folder only, never from the command line', [
+      hotOrphans({ ps: mps, cwds: new Map([[11, '/elsewhere']]), ports: new Map(), folders: mf, now: W, platform: 'darwin' }).hot.map((h) => h.pid),
+      hotOrphans({ ps: mps, cwds: new Map([[11, '/t/wt']]), ports: new Map(), folders: mf, now: W, platform: 'darwin' }).hot.map((h) => h.pid),
+    ], [[], [11]]);
+    eq('TCK-1907: Windows: loadPsCpu reads PowerShell, never ps', (() => { const seen = []; loadPsCpu((c) => (seen.push(c), { status: 0, stdout: '[]' }), 'win32'); return seen; })(), ['powershell.exe']);
+  }
   console.log(failed ? `\n${failed} FAILED` : '\nall ok');
   return failed ? 1 : 0;
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // coord-watch.mjs — the Chief of Staff's watcher (TCK-1890, TCK-2000). It has no model, so it costs no tokens. The
-// Chief starts it as a background task after a pass (`node coord-watch.mjs --wake --chief-pid $PPID`); it exits with
+// Chief starts it as a background task after a pass (`node coord-watch.mjs --wake --chief-pid ${CLAUDE_PID:-$PPID}`); it exits with
 // one line that names the change, and the notification of that exit wakes the Chief. It types nothing into any
 // terminal: the old watcher typed `/noesis-chief watch` into the Chief's terminal tab, once onto the owner's half-typed
 // line (TCK-2000, message 452), and missed every change made while it was restarting (message 453).
@@ -22,7 +22,8 @@
 // file, the first read of each list only sets the baseline, because the Chief has just made its own pass.
 // Every HEARTBEAT_MS it reports the Chief's heartbeat (role chief; paused while the pause stands, otherwise running) with the Chief's session id and folder from
 // `claude agents --json`, so the Chief view does not show a Chief that waits on its watcher as stale. It exits when the
-// Chief's process ends. The Chief is named by the pid of its Claude Code process (`$PPID` in its Bash tool).
+// Chief's process ends. The Chief is named by the pid of its Claude Code process (`${CLAUDE_PID:-$PPID}` in its Bash tool;
+// TCK-1907: in Git Bash on Windows $PPID is 1, and Claude Code sets CLAUDE_PID).
 // TCK-1907: each Chief runs one Jot space. --space names it (the MacBook's Chief runs the default space and may leave it
 // out): the heartbeat reports it, every list the watcher reads (the board, the requests, the sessions, the decisions, the
 // leases) is of that space, and the report names the Chief's session, so it resolves only that space's rows.
@@ -32,6 +33,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { runTool } from './coord-platform.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const ACTIVE_STATUSES = ['planning', 'ready_to_implement', 'implementing', 'iterating', 'ready_to_merge', 'deploying'];
@@ -452,7 +454,8 @@ export function sessionIdIn(agents, pid) {
 
 /** One `claude agents --json` run, or null when it failed, timed out or printed no list. */
 function agentsList() {
-  const run = spawnSync('claude', ['agents', '--json'], { encoding: 'utf8', timeout: 20_000 });
+  // TCK-1907: claude is a .cmd shim on Windows: runTool starts it through the shell, with these fixed arguments.
+  const run = runTool('claude', ['agents', '--json'], { encoding: 'utf8', timeout: 20_000 });
   if (!run || run.status !== 0 || run.error) return null;
   try {
     const v = JSON.parse(run.stdout || '');

@@ -26,7 +26,8 @@
 // GET stamps the ticket's agent activity, and the board would show every shipped ticket as active.
 //
 // `record` stores a session's own answer to "Can I close the session?" in
-// ~/.claude/coord/close/<session-id>.json. A session runs it with --pid $PPID. The answer goes stale
+// ~/.claude/coord/close/<session-id>.json. A session runs it with --pid ${CLAUDE_PID:-$PPID} (TCK-1907: in Git Bash on
+// Windows $PPID is 1, and Claude Code sets CLAUDE_PID). The answer goes stale
 // when a real owner prompt comes after it: hook text, a wakeup's prompt and a task notification do
 // not count.
 //
@@ -72,6 +73,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { SELF_PID_WORD, claudePidFromEnv, isWindows, loadWinPorts, loadWinProcesses, runTool } from './coord-platform.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const CLOSED_STATUSES = ['shipped', 'merged', 'dropped'];
@@ -205,8 +207,8 @@ function tail(file, bytes) {
 
 // ── Facts from the machine (each source can be replaced, for the selftest) ────────────────────
 
-/** The `claude agents --json` list, or null when the command fails (fail closed). */
-export function loadAgents(file, run = spawnSync) {
+/** The `claude agents --json` list, or null when the command fails (fail closed). TCK-1907: through runTool (a shim on Windows). */
+export function loadAgents(file, run = runTool) {
   if (file) return readJson(file);
   const r = run('claude', ['agents', '--json'], { encoding: 'utf8', timeout: 20_000 });
   if (r.status !== 0 || r.error) return null;
@@ -222,7 +224,9 @@ export function parsePs(stdout) {
   }
   return out.size ? out : null;
 }
-export function loadPs(run = spawnSync) {
+export function loadPs(run = spawnSync, platform = process.platform) {
+  // TCK-1907: Windows has no ps: PowerShell's Win32_Process (pgid = pid there).
+  if (isWindows(platform)) return loadWinProcesses(run);
   const r = run('ps', ['-axo', 'pid=,ppid=,pgid=,command='], { encoding: 'utf8', timeout: 10_000, maxBuffer: 32 * 1024 * 1024 });
   return r.status === 0 && !r.error ? parsePs(r.stdout) : null;
 }
@@ -248,17 +252,21 @@ export function parseLsofPorts(stdout) {
   }
   return out;
 }
-export function loadCwds(run = spawnSync) {
+export function loadCwds(run = spawnSync, platform = process.platform) {
+  // TCK-1907: Windows cannot read another process's working folder: no folder is known (an empty map, not a failure).
+  if (isWindows(platform)) return new Map();
   // lsof exits 1 when it could not read some process; the output it has is still right. No output at all is a failure.
   const r = run('lsof', ['-d', 'cwd', '-Fpn'], { encoding: 'utf8', timeout: 15_000, maxBuffer: 32 * 1024 * 1024 });
   return r.error ? null : parseLsofCwd(r.stdout);
 }
-export function loadPorts(run = spawnSync) {
+export function loadPorts(run = spawnSync, platform = process.platform) {
+  // TCK-1907: Windows has no lsof: PowerShell's Get-NetTCPConnection.
+  if (isWindows(platform)) return loadWinPorts(run);
   const r = run('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-Fpn'], { encoding: 'utf8', timeout: 10_000 });
   return r.error || (r.status !== 0 && !r.stdout) ? null : parseLsofPorts(r.stdout);
 }
 
-export function npmLatest(given, run = spawnSync) {
+export function npmLatest(given, run = runTool) {
   if (given) return given;
   // --logs-max=0: npm writes no debug log for this read.
   const r = run('npm', ['view', MCP_PACKAGE, 'version', '--logs-max=0'], { encoding: 'utf8', timeout: 20_000 });
@@ -576,7 +584,7 @@ function repoChecks(dir, mainRef, add) {
 
 /** The verdict for one session. */
 /**
- * One session's verdict. `selfCheck`: the session checks itself (`check --pid $PPID`, run by that session to answer
+ * One session's verdict. `selfCheck`: the session checks itself (`check --pid ${CLAUDE_PID:-$PPID}`, run by that session to answer
  * "Can I close the session?"). Then its own busy state (it is running this check), its own answer reasons (it is
  * answering now) and the check's own process chain are left out; everything else counts, a running loop included.
  */
@@ -827,7 +835,8 @@ const SELF = fileURLToPath(import.meta.url);
 /** A path as one shell word: plain paths stay as they are, any other is single-quoted. */
 export const shq = (x) => (/^[\w@%+=:,./-]+$/.test(x) ? x : `'${String(x).replace(/'/g, "'\\''")}'`);
 
-export const askLine = (repo) => `${ASK_PHRASE} (Chief of Staff: run your close check with \`node ${shq(SELF)} check --pid $PPID${repo ? ` --repo ${shq(repo)}` : ''}\`, fix what is yours, then record your answer with \`node ${shq(SELF)} record --pid $PPID --verdict yes|no --left "<what is left>"\`: yes when the check says yes, or says that the Chief's close fixes every reason left; otherwise no.)`;
+// TCK-1907: the session's own process is ${CLAUDE_PID:-$PPID} (in Git Bash on Windows $PPID is 1).
+export const askLine = (repo) => `${ASK_PHRASE} (Chief of Staff: run your close check with \`node ${shq(SELF)} check --pid ${SELF_PID_WORD}${repo ? ` --repo ${shq(repo)}` : ''}\`, fix what is yours, then record your answer with \`node ${shq(SELF)} record --pid ${SELF_PID_WORD} --verdict yes|no --left "<what is left>"\`: yes when the check says yes, or says that the Chief's close fixes every reason left; otherwise no.)`;
 
 /** Every reason left is one that close fixes itself (its processes, its port slot, its tabs, fixer chief). */
 export const onlyCloseFixes = (s) => Array.isArray(s.reasons) && s.reasons.length > 0 && s.reasons.every((x) => FIXED_BY_CLOSE.includes(x.code) && x.fixer === 'chief');
@@ -1234,6 +1243,10 @@ export function sourceOf(text, name) {
 
 async function selftest() {
   let failed = 0;
+  // TCK-1907: selfSessionPid prefers CLAUDE_PID, which Claude Code sets in every Bash tool. The cases below build their
+  // own process trees, so the real CLAUDE_PID of whoever runs the selftest must not leak in; the CLAUDE_PID cases pass
+  // their own env.
+  delete process.env.CLAUDE_PID;
   const eq = (name, got, want) => {
     const ok = JSON.stringify(got) === JSON.stringify(want);
     if (!ok) failed++;
@@ -1645,7 +1658,8 @@ async function selftest() {
       const noTicket = render({ checkedAt: 'now', sessions: [{ ...base, ticket: null, reasons: [{ code: 'process', fixer: 'chief', text: 'a process runs' }] }] });
       eq("a self-check whose only reasons the Chief's close fixes says the session may answer yes; anything else, a check of another session, its own non-local tab, a chief-fixed fact it could not read, an unknown ticket, an empty maybe or no ticket does not", [yes.test(only), yes.test(more), yes.test(other), yes.test(ownTab), yes.test(factsOnly), yes.test(ticketUnknown), yes.test(maybeEmpty), yes.test(noTicket)], [true, false, false, false, false, false, false, false]);
     }
-    eq('the ask line names the main checkout for the session\'s own check', askLine('/main/repo').includes('check --pid $PPID --repo /main/repo'), true);
+    eq('the ask line names the main checkout for the session\'s own check', askLine('/main/repo').includes('check --pid ${CLAUDE_PID:-$PPID} --repo /main/repo'), true);
+    eq('TCK-1907: the ask line names the own process as ${CLAUDE_PID:-$PPID} in both commands', (askLine('/r').match(/--pid \$\{CLAUDE_PID:-\$PPID\}/g) || []).length, 2);
     eq("the ask line quotes a path with a space or a quote as one shell word", [askLine('/a b/c').includes("--repo '/a b/c'"), shq("/it's"), shq('/plain/path-1.x')], [true, "'/it'\\''s'", '/plain/path-1.x']);
     eq('close itself fixes exactly these three reasons; every other reason blocks', FIXED_BY_CLOSE, ['process', 'port', 'tabs']);
     { acts.length = 0; const r = await closeSession({ configRepo: null, repo, session: sid(1), selfPid: 1 }, actFake({ tabs: async () => ({ tabs: [], nonLocalBySession: { [sid(1)]: 1 } }) })); eq('close: a tabs reason the session must fix (its own non-local tab) blocks it: only fixer chief goes on', [r.closed, /other Chrome tab/.test(r.why || ''), acts.length], [false, true, 0]); }
@@ -1834,7 +1848,21 @@ async function selftest() {
     eq('ps, lsof and claude agents that fail or print nothing give null, never an empty list', [loadPs(fail), loadPs(empty), loadCwds(fail), loadCwds(empty), loadPorts(fail), loadPorts(empty), loadAgents(null, fail), loadAgents(null, () => ({ status: 0, stdout: 'not json' }))], [null, null, null, null, null, null, null, null]);
     const npmArgs = [];
     eq('npm view: a failure gives null; it runs with --logs-max=0', [npmLatest(null, fail), npmLatest(null, (c, a) => { npmArgs.push(...a); return { status: 0, stdout: '2.15.0\n' }; }), npmArgs.includes('--logs-max=0')], [null, '2.15.0', true]);
-    eq('selfSessionPid: the nearest claude process above this one, not the Bash tool\'s shell whose command names ~/.claude', selfSessionPid(new Map([[999, { pid: 999, ppid: 998, command: 'node coord-close.mjs candidates' }], [998, { pid: 998, ppid: 997, command: '/bin/zsh -c source /Users/x/.claude/shell-snapshots/snapshot-zsh-1.sh && eval node coord-close.mjs' }], [997, { pid: 997, ppid: 1, command: 'claude --chrome' }]]), 999), 997);
+    eq('selfSessionPid: the nearest claude process above this one, not the Bash tool\'s shell whose command names ~/.claude', selfSessionPid(new Map([[999, { pid: 999, ppid: 998, command: 'node coord-close.mjs candidates' }], [998, { pid: 998, ppid: 997, command: '/bin/zsh -c source /Users/x/.claude/shell-snapshots/snapshot-zsh-1.sh && eval node coord-close.mjs' }], [997, { pid: 997, ppid: 1, command: 'claude --chrome' }]]), 999, {}), 997);
+    process.env.CLAUDE_PID = '4321';
+    try {
+      eq('TCK-1907: by default selfSessionPid reads CLAUDE_PID from the environment, as every caller runs it', [selfSessionPid(null, 999), chiefPid({}, { ps: () => null })], [4321, 4321]);
+    } finally {
+      delete process.env.CLAUDE_PID;
+    }
+    eq('TCK-1907: selfSessionPid takes CLAUDE_PID first (Windows), and ignores a value that is not a pid', [selfSessionPid(null, 999, { CLAUDE_PID: '4321' }), selfSessionPid(new Map([[999, { pid: 999, ppid: 997, command: 'node x' }], [997, { pid: 997, ppid: 1, command: 'claude' }]]), 999, { CLAUDE_PID: 'x' }), selfSessionPid(null, 999, {})], [4321, 997, null]);
+    {
+      // TCK-1907: on Windows the facts come from PowerShell, and no working folder is readable.
+      const seen = [];
+      const ps1 = (cmd, args) => (seen.push(cmd), { status: 0, stdout: String(args[5]).startsWith('Get-NetTCPConnection') ? JSON.stringify([{ pid: 41, port: 5555 }]) : JSON.stringify([{ pid: 41, ppid: 40, name: 'node.exe', command: 'node server.js', start: '2026-12-18T09:00:00Z', cpuS: 1 }]) });
+      const wps = loadPs(ps1, 'win32');
+      eq('TCK-1907: Windows processes, ports and folders come from PowerShell; no ps or lsof runs', [wps.get(41).command, wps.get(41).pgid, [...loadPorts(ps1, 'win32').entries()], loadCwds(ps1, 'win32').size, [...new Set(seen)]], ['node server.js', 41, [[41, [5555]]], 0, ['powershell.exe']]);
+    }
 
     // The dry run: the real CLI under --prove-read-only, where every side effect throws and is listed.
     // ps and lsof are this machine's own (read-only); the API address is closed, so each GET fails fast.
@@ -2005,8 +2033,13 @@ function parseArgs(argv) {
 
 const USAGE = 'usage: coord-close.mjs ask --session <id> [--by-message] [--closed <file>] [--json] | close --session <id> [--closed <file>] [--json] | gone --session <id> [--agents <file>] [--json] | check [--session <id> | --pid <pid> | --all [--save]] [--closed <file>] [--repo <main checkout>] [--agents <file>] [--json] [--prove-read-only] | record (--pid <pid> | --session <id>) --verdict yes|no [--left <text>]... | candidates [--self-pid <pid>] [--json] [--prove-read-only] | --selftest';
 
-/** The Claude Code process this script runs under (the nearest `claude` among its parents), or null. */
-export function selfSessionPid(ps, from = process.pid) {
+/**
+ * The Claude Code process this script runs under: CLAUDE_PID when Claude Code set it (TCK-1907; on Windows the parent
+ * chain has no `claude` command to find), else the nearest `claude` among its parents, or null.
+ */
+export function selfSessionPid(ps, from = process.pid, env = process.env) {
+  const own = claudePidFromEnv(env);
+  if (own) return own;
   if (!ps) return null;
   let p = ps.get(from);
   for (let i = 0; p && i < 64; i++, p = ps.get(p.ppid)) if (p.pid !== from && /(^|\/)claude(\s|$)/.test(p.command)) return p.pid;

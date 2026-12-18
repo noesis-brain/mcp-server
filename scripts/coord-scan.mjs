@@ -63,6 +63,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { look as hotLook } from './coord-hot.mjs';
+import { isWindows, loadWinPorts, loadWinProcesses, runTool } from './coord-platform.mjs';
 import { DEAD_AFTER_S, transcriptFile } from './coord-close.mjs';
 
 const ACTIVE = ['planning', 'ready_to_implement', 'implementing', 'iterating', 'ready_to_merge', 'deploying'];
@@ -165,7 +166,7 @@ function ticketNumberOf(wt) {
 }
 
 /** The `claude agents --json` list, or null when it cannot be read: a dead session is never inferred from a failed read. */
-export function loadAgents(file, run = spawnSync) {
+export function loadAgents(file, run = runTool) {
   if (file) return JSON.parse(fs.readFileSync(file, 'utf8'));
   const r = run('claude', ['agents', '--json'], { encoding: 'utf8', timeout: 20_000 });
   if (r.status !== 0 || r.error) return null;
@@ -246,7 +247,8 @@ const verCmp = (a, b) => {
 
 function npmLatest(given) {
   if (given) return given;
-  const r = spawnSync('npm', ['view', MCP_PACKAGE, 'version'], { encoding: 'utf8', timeout: 20_000 });
+  // TCK-1907: npm is a .cmd shim on Windows: runTool starts it through the shell, with these fixed arguments.
+  const r = runTool('npm', ['view', MCP_PACKAGE, 'version'], { encoding: 'utf8', timeout: 20_000 });
   return r.status === 0 ? r.stdout.trim() : null;
 }
 
@@ -277,8 +279,20 @@ function mergeConflicts(main, a, b) {
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 }
 
-function listeners() {
-  const r = spawnSync('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-Fpcn'], { encoding: 'utf8', timeout: 10_000 });
+/**
+ * The node, tsx and vite processes that listen on a port, with their folder. TCK-1907: on Windows the ports and
+ * the command lines come from PowerShell, and the folder is unknown (null): another process's folder cannot be read.
+ */
+export function listeners(run = spawnSync, platform = process.platform) {
+  if (isWindows(platform)) {
+    const ports = loadWinPorts(run);
+    const procs = loadWinProcesses(run);
+    if (!ports || !procs) return [];
+    return [...ports.entries()]
+      .map(([pid, list]) => ({ pid, command: (procs.get(pid) || {}).command || '', ports: list, cwd: null }))
+      .filter((l) => /node|tsx|vite/i.test(l.command));
+  }
+  const r = run('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-Fpcn'], { encoding: 'utf8', timeout: 10_000 });
   const out = [];
   let cur = null;
   for (const line of (r.stdout || '').split('\n')) {
@@ -286,7 +300,7 @@ function listeners() {
     else if (cur && line.startsWith('n')) { const m = /:(\d+)$/.exec(line); if (m && !cur.ports.includes(Number(m[1]))) cur.ports.push(Number(m[1])); }
   }
   for (const l of out) {
-    const c = spawnSync('lsof', ['-a', '-p', String(l.pid), '-d', 'cwd', '-Fn'], { encoding: 'utf8', timeout: 5_000 });
+    const c = run('lsof', ['-a', '-p', String(l.pid), '-d', 'cwd', '-Fn'], { encoding: 'utf8', timeout: 5_000 });
     l.cwd = ((c.stdout || '').split('\n').find((x) => x.startsWith('n')) || '').slice(1) || null;
   }
   return out.filter((l) => /node|tsx|vite/i.test(l.command));
@@ -1623,6 +1637,12 @@ function selftest() {
     }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+  {
+    // TCK-1907: on Windows the listeners come from PowerShell, with no folder; only node, tsx and vite are kept.
+    const ps1 = (cmd, args) => ({ status: cmd === 'powershell.exe' ? 0 : 1, stdout: String(args[5] || '').startsWith('Get-NetTCPConnection') ? JSON.stringify([{ pid: 41, port: 5555 }, { pid: 42, port: 445 }]) : JSON.stringify([{ pid: 41, ppid: 40, command: 'node C:\\w\\server.js', start: '2026-12-18T09:00:00Z', cpuS: 1 }, { pid: 42, ppid: 4, command: 'svchost.exe', start: '2026-12-18T09:00:00Z', cpuS: 1 }]) });
+    eq('TCK-1907: Windows listeners from PowerShell: node only, ports, no folder', listeners(ps1, 'win32'), [{ pid: 41, command: 'node C:\\w\\server.js', ports: [5555], cwd: null }]);
+    eq('TCK-1907: a failed PowerShell read lists no listener', listeners(() => ({ status: 1, stdout: '' }), 'win32'), []);
   }
   console.log(failed ? `${failed} FAILED` : 'all passed');
   return failed ? 1 : 0;
