@@ -61,6 +61,7 @@ import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { CLOSED_STATUSES, apiGet, composerText, escA, installReadOnlySpy, loadAgents, loadPs, paneScript, readJson, selfSessionPid, sessionOfPid, shq, sourceOf } from './coord-close.mjs';
+import { isWindows } from './coord-platform.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
 const HERE = path.dirname(SELF);
@@ -327,6 +328,26 @@ export function launchLine(folder, key, claudeArgs, prompt) {
   return ['cd', shq(folder), '&&', 'claude', ...claudeArgs.map(shq), '-n', shq(`tck-${key.slice(4)}`), shq(prompt)].join(' ');
 }
 
+/** An argument cmd.exe passes on as plain text: no quote, & | < > ^ ( ) % ! ; or control character (TCK-1907). */
+const CMD_SAFE_RE = /^[A-Za-z0-9_\-.:/\\@=,+[\] ]+$/;
+
+/**
+ * TCK-1907: the wt.exe arguments that open a Windows Terminal tab named tck-<n> in `folder`, running claude through
+ * cmd.exe (claude is a .cmd shim there). Every argument is its own argv element and no shell reads the wt.exe line.
+ * wt.exe splits its own command line at `;`, so each `;` is escaped as `\;`. cmd.exe reads the words after /k, so
+ * the claude arguments and the prompt must hold only plain text: anything else is refused ({ error }), and the tab is
+ * not opened. A folder never holds a quote or a control character.
+ */
+export function wtArgs(folder, key, claudeArgs, prompt) {
+  const name = `tck-${key.slice(4)}`;
+  if (!folder || /["\u0000-\u001f\u007f]/.test(folder)) return { error: 'the worktree folder holds a quote or a control character, so no Windows Terminal tab was opened' };
+  const words = ['claude', ...claudeArgs, '-n', name, prompt];
+  const bad = words.find((w) => !CMD_SAFE_RE.test(String(w)));
+  if (bad !== undefined) return { error: `the argument ${JSON.stringify(String(bad))} holds a character cmd.exe would act on, so no Windows Terminal tab was opened` };
+  const argv = ['-w', '0', 'new-tab', '--title', name, '-d', folder, 'cmd.exe', '/k', ...words];
+  return { argv: argv.map((a) => String(a).replace(/;/g, '\\;')) };
+}
+
 /**
  * Opens a new tab in the window that holds the Chief's own tab (found by its tty), names it, runs the
  * line, and selects again the tab that was in front of that window. Returns "<unique id>\x1f<tty>" of
@@ -451,6 +472,8 @@ async function startLocked(args, deps, { steps, stop, prompt }) {
   const p = await prepare(args, deps);
   steps.push(...p.steps);
   if (!p.prepared) return stop(p.why);
+  // TCK-1907: on Windows a Windows Terminal tab; its pane is never read and no key is ever pressed in it.
+  if (isWindows(deps.platform ?? process.platform)) return startInWindowsTerminal(args, deps, { steps, stop, prompt, cfg, c, p });
   const chiefPid = args.selfPid || selfSessionPid(deps.ps());
   const tty = chiefPid ? deps.ttyOf(chiefPid) : null;
   if (!tty) return stop('the Chief\'s own terminal was not found, so no tab was opened');
@@ -488,10 +511,41 @@ async function startLocked(args, deps, { steps, stop, prompt }) {
     if (session) break;
   }
   if (!session) { writeRecord(rec); return stop(`no session appeared in ${folder} within ${START_WAIT_MS / 1000} s`, { record: file }); }
+  return found(rec, session, { args, p, folder, file, steps });
+}
+
+/** The session started: it goes into the record, and the start reports it. */
+function found(rec, session, { args, p, folder, file, steps }) {
   Object.assign(rec, { sessionId: session.sessionId, pid: session.pid, found: true, name: session.name || null });
   writeRecord(rec);
   steps.push(`found the session ${session.sessionId.slice(0, 8)} (pid ${session.pid}) in ${folder}`);
   return { started: true, ticket: args.ticket, sessionId: session.sessionId, pid: session.pid, path: folder, branch: p.branch, trust: rec.trust, record: file, steps };
+}
+
+/**
+ * TCK-1907: the start on Windows. The tab opens through wt.exe (wtArgs); no terminal is read and no key is pressed, so a
+ * folder-trust dialog is the owner's to answer in the tab. The session is found by its folder, as on macOS.
+ */
+async function startInWindowsTerminal(args, deps, { steps, stop, prompt, cfg, c, p }) {
+  const folder = real(p.path);
+  const built = wtArgs(folder, args.ticket, cfg.config.claudeArgs, prompt);
+  if (built.error) return stop(built.error);
+  const t0 = deps.now();
+  const rec = { ticket: args.ticket, path: folder, branch: p.branch, head: p.head, prompt, claudeArgs: cfg.config.claudeArgs, by: c.self, startedAt: new Date(t0).toISOString(), terminal: 'wt', iterm: null, trust: 'not read on Windows', sessionId: null, pid: null, found: false };
+  if (!deps.wt.open(built.argv)) return stop('Windows Terminal (wt.exe) did not open the tab');
+  steps.push(`opened the Windows Terminal tab tck-${args.ticket.slice(4)} in ${folder} running: claude ${[...cfg.config.claudeArgs, '-n', `tck-${args.ticket.slice(4)}`].join(' ')} "${prompt}"`);
+  const file = writeRecord(rec);
+  let session = null;
+  while (deps.now() - t0 < START_WAIT_MS) {
+    await deps.sleep(1000);
+    session = sessionIn(folder, t0 - 5000, deps);
+    if (session) break;
+  }
+  if (!session) {
+    writeRecord(rec);
+    return stop(`no session appeared in ${folder} within ${START_WAIT_MS / 1000} s (on Windows the Chief reads no terminal: if the tab shows the folder-trust dialog, answer it there)`, { record: file });
+  }
+  return found(rec, session, { args, p, folder, file, steps });
 }
 
 /** Each started session with its live state, and what needs the owner. */
@@ -519,7 +573,7 @@ export async function list(args, deps) {
 
 const osaRun = (script) => execFileSync('osascript', ['-e', script], { encoding: 'utf8', timeout: 20_000, stdio: ['ignore', 'pipe', 'ignore'] });
 
-export function realDeps(args = {}) {
+export function realDeps(args = {}, spawnFn = spawnSync) {
   return {
     get: apiGet,
     agents: () => loadAgents(args.agents),
@@ -529,6 +583,9 @@ export function realDeps(args = {}) {
     now: () => Date.now(),
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     ttyOf: (pid) => { const r = spawnSync('ps', ['-o', 'tty=', '-p', String(pid)], { encoding: 'utf8', timeout: 5000 }); const t = (r.stdout || '').trim(); return r.status === 0 && t && t !== '??' ? `/dev/${t}` : null; },
+    platform: process.platform,
+    // TCK-1907: wt.exe is an .exe: it starts directly, never through a shell.
+    wt: { open: (argv) => { const r = spawnFn('wt.exe', argv, { encoding: 'utf8', timeout: 20_000, shell: false }); return !!r && r.status === 0 && !r.error; } },
     iterm: {
       open: (tty, title, line) => { try { return osaRun(openTabScript(tty, title, line)).trim(); } catch { return ''; } },
       pane: (uid) => { try { return osaRun(paneScript(uid)); } catch { return ''; } },
@@ -793,6 +850,21 @@ async function selftest() {
     eq('trustDialog on the real pane: this folder, a shorter name, and the folder above', [trustDialog(realDialog, '/private/tmp/claude-501/x/scratchpad/probe-folder'), trustDialog(realDialog, '/private/tmp/claude-501/x/scratchpad/probe-fold'), trustDialog(realDialog, '/private/tmp/claude-501/x/scratchpad')], ['no-chosen', 'other-folder', 'other-folder']);
     eq('composerText (coord-close.mjs) finds the prompt box of a named session (-n draws the name in its top rule)', composerText(promptBox(7)), '');
     eq('promptOk: one line of 1 to 300 characters', ['/cc-loop TCK-1', '', 'a\nb', 'a\u2028b', 'a\u0007', 'x'.repeat(300), 'x'.repeat(301)].map(promptOk), [true, false, false, false, false, true, false]);
+    // TCK-1907: the Windows Terminal arguments. A hostile folder or prompt (from a Jira summary) never changes the command.
+    eq('wtArgs: a named tab in the folder, claude through cmd.exe, each word its own argument', wtArgs('C:\\w\\bt-bartender-BPLAT-1', 'TCK-7', ['--model', 'opus[1m]', '--chrome'], '/cc-loop TCK-7'),
+      { argv: ['-w', '0', 'new-tab', '--title', 'tck-7', '-d', 'C:\\w\\bt-bartender-BPLAT-1', 'cmd.exe', '/k', 'claude', '--model', 'opus[1m]', '--chrome', '-n', 'tck-7', '/cc-loop TCK-7'] });
+    eq('wtArgs: every ; in every argument is escaped for wt.exe, not only the first', [wtArgs('C:\\w\\x;y;calc', 'TCK-7', [], 'p').argv[6], wtArgs('C:\\w\\x;y;calc', 'TCK-7', [], 'p').argv.join(' ').match(/(?<!\\);/g)], ['C:\\w\\x\\;y\\;calc', null]);
+    {
+      // wt.exe is an .exe: it starts directly, never through a shell (AC3.1).
+      const spawned = [];
+      const opened = realDeps({}, (cmd, argv, opts) => (spawned.push([cmd, argv, opts.shell]), { status: 0 })).wt.open(['-w', '0', 'new-tab']);
+      const failed = realDeps({}, () => ({ status: 1 })).wt.open(['x']);
+      eq('realDeps.wt.open: wt.exe with its argv as given and shell false; a failed start is false', [opened, spawned, failed], [true, [['wt.exe', ['-w', '0', 'new-tab'], false]], false]);
+    }
+    eq('wtArgs: a ; in the folder is escaped for wt.exe; a folder with a quote or a control character is refused', [wtArgs('C:\\w\\a;calc', 'TCK-7', [], 'p').argv[6], Boolean(wtArgs('C:\\w\\a"b', 'TCK-7', [], 'p').error), Boolean(wtArgs('C:\\w\\a\nb', 'TCK-7', [], 'p').error), Boolean(wtArgs('', 'TCK-7', [], 'p').error)], ['C:\\w\\a\\;calc', true, true, true]);
+    eq('wtArgs: a prompt or a claude argument holding & | < > ^ ( ) " % ! ; or a line break is refused, and no tab opens',
+      ['/cc-loop TCK-7 & calc', 'x|y', 'a<b', 'a>b', 'a^b', '(x)', 'say "hi"', '%PATH%', 'a!b', 'a;b', 'a\nb'].map((bad) => [Boolean(wtArgs('C:\\w', 'TCK-7', [], bad).error), Boolean(wtArgs('C:\\w', 'TCK-7', [bad], '/cc-loop TCK-7').error)]),
+      Array(11).fill([true, true]));
     eq('launchLine: every word is quoted for the shell', launchLine("/a b/it's", 'TCK-5', ['--model', 'opus[1m]', '--chrome'], '/cc-loop TCK-5'), "cd '/a b/it'\\''s' && claude --model 'opus[1m]' --chrome -n tck-5 '/cc-loop TCK-5'");
     const tabScript = openTabScript('/dev/ttys042', 'tck-5', 'cd \'x\' && claude "a"');
     eq('openTabScript: the Chief\'s window by its tty, a named tab, the line, then the tab that was in front again', [tabScript.includes('if (tty of s) is "/dev/ttys042" then'), tabScript.includes('create tab with default profile'), tabScript.includes('set name to "tck-5"'), tabScript.includes('write text "cd \'x\' && claude \\"a\\""'), tabScript.indexOf('select prevTab') > tabScript.indexOf('write text'), /exec /.test(tabScript)], [true, true, true, true, true, false]);
@@ -896,6 +968,29 @@ async function selftest() {
     s = await start(sargs('TCK-17', { selfPid: undefined }), sd);
     eq('start: without the Chief\'s terminal no tab is opened', [s.started, /terminal was not found/.test(s.why), opened.length], [false, true, openedBefore]);
     eq('start: a bad --prompt is refused before anything', [(await start(sargs('TCK-17', { prompt: 'a\nb' }), sd)).started, opened.length], [false, openedBefore]);
+    {
+      // TCK-1907: on Windows the start opens a Windows Terminal tab, reads no terminal and presses no key.
+      const wtCalls = [];
+      const noTerminal = () => { throw new Error('no terminal is read on Windows'); };
+      const wd = { ...sd, platform: 'win32', ttyOf: noTerminal, iterm: { open: noTerminal, pane: noTerminal, key: noTerminal }, wt: { open: (argv) => (wtCalls.push(argv), true) } };
+      lists = [...lists, { key: 'TCK-18', work_status: 'created', bound_session_id: null }, { key: 'TCK-19', work_status: 'created', bound_session_id: null }];
+      const w18 = path.join(root, 'repo-tck-18');
+      sessionFile(788, 'new-sess-18', w18, clock);
+      live.add(788);
+      const sw = await start(sargs('TCK-18', { selfPid: undefined }), wd);
+      const rec18 = readJson(path.join(cfg, 'coord', 'started', 'TCK-18.json'));
+      eq('start (Windows): one wt.exe tab in the new worktree running claude through cmd.exe; the session is found by its folder', [sw.started, sw.sessionId, wtCalls.length, wtCalls[0]], [true, 'new-sess-18', 1, ['-w', '0', 'new-tab', '--title', 'tck-18', '-d', real(w18), 'cmd.exe', '/k', 'claude', '--dangerously-skip-permissions', '--chrome', '-n', 'tck-18', '/cc-loop TCK-18']]);
+      eq('start (Windows): the record says wt, no iTerm, trust not read', [rec18.terminal, rec18.iterm, rec18.trust, rec18.found], ['wt', null, 'not read on Windows', true]);
+      const hostile = await start(sargs('TCK-19', { selfPid: undefined, prompt: '/cc-loop TCK-19 & calc' }), wd);
+      eq('start (Windows): a prompt that cmd.exe would act on is refused before any tab opens', [hostile.started, /cmd\.exe would act on/.test(hostile.why), wtCalls.length], [false, true, 1]);
+      const sf = await start(sargs('TCK-19', { selfPid: undefined }), { ...wd, wt: { open: (argv) => (wtCalls.push(argv), false) } });
+      eq('start (Windows): when wt.exe fails, it says so and waits for no session', [sf.started, /did not open the tab/.test(sf.why), wtCalls.length], [false, true, 2]);
+      // The slot counts below know nothing of these two: their records and the session go.
+      for (const t of ['TCK-18', 'TCK-19']) fs.rmSync(path.join(cfg, 'coord', 'started', `${t}.json`), { force: true });
+      fs.rmSync(path.join(sessionsDir, '788.json'), { force: true });
+      live.delete(788);
+      lists = lists.filter((x) => x.key !== 'TCK-18' && x.key !== 'TCK-19');
+    }
 
     // Pending starts hold a slot, and the same ticket is never started twice.
     r = await check(sargs('TCK-11'), sd);

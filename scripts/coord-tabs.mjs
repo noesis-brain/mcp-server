@@ -35,6 +35,10 @@ import path from 'node:path';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { CLOSED_STATUSES, READ_ONLY_SCRIPTS, realDeps, gather, statusOf, short, readJson } from './coord-close.mjs';
+import { isWindows } from './coord-platform.mjs';
+
+/** TCK-1907: the tabs are read and closed through AppleScript, which exists only on macOS. */
+export const WINDOWS_TABS_WHY = 'coord-tabs is not supported on Windows: it reads and closes Chrome tabs through AppleScript, which exists only on macOS; no tab was read or closed';
 
 const FS = String.fromCharCode(31); // between fields
 const RS = String.fromCharCode(30); // between tabs
@@ -376,6 +380,21 @@ async function selftest() {
     const kept = await close({ ids: [4] }, deps, runner({}), { ...fakeF, bySid: F2.bySid });
     eq('close: a tab whose ticket a live (background) session works on is kept, even with its server stopped', [kept.closed, kept.refused.map((x) => x.why)], [[], ['not a sure orphan (in use by its loop)']]);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  {
+    // TCK-1907: on Windows list and close answer "not supported" and exit 0; they return before any tab is read.
+    const out = [];
+    const orig = console.log;
+    console.log = (x) => out.push(String(x));
+    let codes;
+    try {
+      // The deps factory throws: on Windows nothing may be read, and a broken branch can never reach the owner's Chrome here.
+      const noDeps = () => { throw new Error('deps were made on Windows'); };
+      codes = [await main(['list', '--json'], 'win32', noDeps), await main(['close', '--orphans', '--json'], 'win32', noDeps), await main(['list'], 'win32', noDeps)];
+    } finally {
+      console.log = orig;
+    }
+    eq('TCK-1907: on Windows list and close say they are not supported, exit 0, and read or close no tab', [codes, JSON.parse(out[0]).supported, JSON.parse(out[1]).closed, JSON.parse(out[1]).tabs, out[2] === WINDOWS_TABS_WHY], [[0, 0, 0], false, [], [], true]);
+  }
   console.log(failed ? `\n${failed} FAILED` : '\nall ok');
   return failed ? 1 : 0;
 }
@@ -405,11 +424,16 @@ const USAGE = 'usage: coord-tabs.mjs list [--json] [--closed <file>] [--repo <ma
 
 // No top-level await: coord-close.mjs imports this file while its own main runs, and a module that
 // is still evaluating would make that import wait forever.
-async function main(argv) {
+export async function main(argv, platform = process.platform, makeDeps = realDeps) {
   if (argv[0] === '--selftest') return selftest();
   let args;
   try { args = parseArgs(argv); } catch (e) { console.error(`${e.message}\n${USAGE}`); return 2; }
-  const deps = realDeps(args);
+  // TCK-1907: on Windows nothing is read or closed; the answer says why, and the Chief's pass goes on.
+  if (isWindows(platform)) {
+    console.log(args.json ? JSON.stringify({ ok: true, supported: false, why: WINDOWS_TABS_WHY, tabs: [], closed: [], refused: [] }, null, 2) : WINDOWS_TABS_WHY);
+    return 0;
+  }
+  const deps = makeDeps(args);
   try {
     if (args.cmd === 'list') {
       const l = await list(args, deps);

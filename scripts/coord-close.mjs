@@ -977,7 +977,10 @@ function readyToType(s, deps, { alone }) {
   return { tty, uid: its[0].uid };
 }
 
-/** Ask one session "Can I close the session?", once. */
+/** TCK-1907: on Windows the Chief reads no terminal and types into none: it asks by message, and the owner closes. */
+export const WINDOWS_CLOSE_WHY = 'on Windows the Chief never types into a tab, stops a process or closes a tab: it asks the session by message, and you close the session yourself';
+
+/** Ask one session "Can I close the session?", once. On Windows always by message (TCK-1907). */
 export async function ask(args, deps) {
   const r = await check({ ...args, all: false }, deps);
   if (r.error) return { asked: false, why: r.error };
@@ -987,7 +990,7 @@ export async function ask(args, deps) {
   if (why) return { asked: false, why, sessionId: s && s.sessionId };
   // --by-message: the Chief sends the line itself with SendMessage, which wakes an idle session
   // (measured 2026-11-15 on a scratch session: the message arrived as a user turn and was answered).
-  if (args.byMessage) {
+  if (args.byMessage || isWindows(deps.platform ?? process.platform)) {
     if (deps.sessionStatus(s.pid) !== 'idle') return { asked: false, why: 'its status is no longer idle', sessionId: s.sessionId };
     writeClose(s.sessionId, { askedAt: new Date(deps.now()).toISOString(), askedBy: 'message' });
     return { asked: true, by: 'message', sessionId: s.sessionId, name: s.name, line: askLine(r.main) };
@@ -1006,6 +1009,8 @@ export async function ask(args, deps) {
 export async function closeSession(args, deps) {
   const steps = [];
   const stop = (why) => ({ closed: false, why, steps });
+  // TCK-1907: nothing is typed, stopped or closed on Windows; the refusal comes before any read.
+  if (isWindows(deps.platform ?? process.platform)) return stop(WINDOWS_CLOSE_WHY);
   const self = chiefPid(args, deps);
   // The owner's pause is in the inbox of this (the Chief's) session: the server reads it per session.
   const paused = await deps.paused(self ? sessionOfPid(self, deps) : null);
@@ -1564,6 +1569,19 @@ async function selftest() {
     eq('ask --by-message: no keystroke, askedAt written, the line and the name returned; never twice', [am.asked, am.by, am.name, am.line.startsWith(ASK_PHRASE) && am.line.includes(' --repo '), typed().length, (readJson(path.join(closeDir(), `${sid(11)}.json`)) || {}).askedBy, am2.asked], [true, 'message', 's11', true, 0, 'message', false]);
     fs.rmSync(path.join(closeDir(), `${sid(11)}.json`));
     { const r = await ask({ configRepo: null, repo, session: sid(11), selfPid: 1, byMessage: true }, actFake({ sessionStatus: () => 'busy' })); eq('ask --by-message refuses a session that turned busy, and writes nothing', [r.asked, fs.existsSync(path.join(closeDir(), `${sid(11)}.json`))], [false, false]); }
+    {
+      // TCK-1907: on Windows the ask goes by message (no tty, no iTerm, no keystroke), and close refuses before any read.
+      const noTerminal = () => { throw new Error('no terminal is read on Windows'); };
+      acts.length = 0;
+      const winAsk = await ask({ configRepo: null, repo, session: sid(11), selfPid: 1 }, actFake({ platform: 'win32', ttyOf: noTerminal, iterm: { sessionsOfTty: noTerminal, pane: noTerminal, type: noTerminal, close: noTerminal } }));
+      eq('TCK-1907: on Windows the ask goes by message, without --by-message: no tty, no iTerm, no keystroke', [winAsk.asked, winAsk.by, winAsk.line && winAsk.line.startsWith(ASK_PHRASE), typed().length], [true, 'message', true, 0]);
+      fs.rmSync(path.join(closeDir(), `${sid(11)}.json`), { force: true });
+      let reads = 0;
+      const counting = new Proxy(actFake({ platform: 'win32' }), { get: (t, k) => { if (k !== 'platform') reads++; return t[k]; } });
+      // No --self-pid, as the Chief runs it: chiefPid would read the process list, so the refusal must come first.
+      const winClose = await closeSession({ configRepo: null, repo, session: sid(11) }, counting);
+      eq('TCK-1907: on Windows close refuses before it reads anything: nothing typed, stopped or closed', [winClose.closed, winClose.why === WINDOWS_CLOSE_WHY, reads, acts.length], [false, true, 0, 0]);
+    }
     const refuseClose0 = async (name, n, re) => { acts.length = 0; const r = await closeSession({ configRepo: null, repo, session: sid(n), selfPid: 1 }, actFake()); eq(`close refuses ${name}, and changes nothing`, [r.closed, re.test(r.why || ''), acts.length], [false, true, 0]); };
     const refuseAsk = async (name, n, fake, re) => { acts.length = 0; const r = await ask({ configRepo: null, repo, session: sid(n), selfPid: 1 }, fake); eq(`ask refuses ${name}, and types nothing`, [r.asked, re.test(r.why || ''), typed().length], [false, true, 0]); };
     fs.rmSync(path.join(closeDir(), `${sid(11)}.json`), { force: true });
