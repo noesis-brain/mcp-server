@@ -49,6 +49,14 @@ describe('coordination client methods: method, path and body', () => {
     await c.coordConflicts(true);
     await c.coordPort('get', { holder: 'h', ticket: 'TCK-1' });
     await c.coordPort('release', { holder: 'h' });
+    // TCK-1907: a list names one space, or the calling session (the server reads that session's space).
+    await c.coordSessions({ space: 'Loftware' });
+    await c.coordSessions({ session: 's' });
+    await c.coordRequests({ space: 'default' });
+    await c.coordLeases({ session: 's' });
+    await c.coordConflicts(true, { space: '3' });
+    await c.coordDecisions({ status: 'pending', session: 's' });
+    await c.coordReport([], { session_id: 's' });
     expect(seen).toEqual([
       { req: 'POST https://example.test/api/mcp/coordination/decisions', body: JSON.stringify({ category: 'rebase', choice: 'x' }) },
       { req: 'GET https://example.test/api/mcp/coordination/decisions/42', body: undefined },
@@ -70,6 +78,13 @@ describe('coordination client methods: method, path and body', () => {
       { req: 'GET https://example.test/api/mcp/coordination/conflicts?all=true', body: undefined },
       { req: 'POST https://example.test/api/mcp/coordination/allocations/port', body: JSON.stringify({ holder: 'h', ticket: 'TCK-1' }) },
       { req: 'POST https://example.test/api/mcp/coordination/allocations/port/release', body: JSON.stringify({ holder: 'h' }) },
+      { req: 'GET https://example.test/api/mcp/coordination/sessions?space=Loftware', body: undefined },
+      { req: 'GET https://example.test/api/mcp/coordination/sessions?session=s', body: undefined },
+      { req: 'GET https://example.test/api/mcp/coordination/requests?space=default', body: undefined },
+      { req: 'GET https://example.test/api/mcp/coordination/leases?session=s', body: undefined },
+      { req: 'GET https://example.test/api/mcp/coordination/conflicts?all=true&space=3', body: undefined },
+      { req: 'GET https://example.test/api/mcp/coordination/decisions?status=pending&session=s', body: undefined },
+      { req: 'POST https://example.test/api/mcp/coordination/report', body: JSON.stringify({ conflicts: [], session_id: 's' }) },
     ]);
   });
 
@@ -226,10 +241,10 @@ describe('coordination tools → client', () => {
     expect(calls).toEqual([
       ['coordAllocateMcpVersion', { npm_latest: '2.12.0', ticket: 'TCK-9', holder: SESSION }],
       ['coordAllocateMcpVersion', { npm_latest: '2.12.0', ticket: 'TCK-9', in_branches: ['2.13.0', '2.15.0'], holder: SESSION }],
-      ['coordDecisions', { status: 'pending' }],
+      ['coordDecisions', { status: 'pending', session: SESSION }],
       ['coordDecisionGet', 7],
       ['coordPolicy'],
-      ['coordLeases'],
+      ['coordLeases', { session: SESSION }],
     ]);
   });
 
@@ -239,7 +254,7 @@ describe('coordination tools → client', () => {
     await run('coord_answer_request', { id: 7, picks: [{ labels: ['UpNext.tsx'] }], reason: 'The list is what the owner reads first.' });
     await run('coord_answer_request', { id: 8, plan: 'to_owner', note: 'It changes the MCP package.', reason: 'An owner step is in it.' });
     expect(calls).toEqual([
-      ['coordRequests'],
+      ['coordRequests', { session: SESSION }],
       ['coordAnswerRequest', 7, { session_id: SESSION, reason: 'The list is what the owner reads first.', picks: [{ labels: ['UpNext.tsx'] }] }],
       ['coordAnswerRequest', 8, { session_id: SESSION, reason: 'An owner step is in it.', plan: 'to_owner', note: 'It changes the MCP package.' }],
     ]);
@@ -367,9 +382,59 @@ describe('coordination tools → client', () => {
       ['coordMessage', { kind: 'continue', from_session: SESSION }],
       ['coordInbox', SESSION, { since: 12, limit: undefined }],
       ['coordInbox', 'other-session', { since: undefined, limit: 5 }],
-      ['coordSessions'],
-      ['coordConflicts', false],
-      ['coordConflicts', true],
+      ['coordSessions', { session: SESSION }],
+      ['coordConflicts', false, { session: SESSION }],
+      ['coordConflicts', true, { session: SESSION }],
+    ]);
+  });
+
+  it('TCK-1907: a list reads one space: the space given (a name, an id or "all") wins, else this session\'s space, else every space', async () => {
+    process.env.CLAUDE_CODE_SESSION_ID = SESSION;
+    await run('coord_sessions', { space: 'Loftware' });
+    await run('coord_requests', { space: 3 });
+    await run('coord_conflicts', { all: true, space: 'all' });
+    await run('coord_leases', { space: 'default' });
+    await run('coord_decisions', { status: 'pending', space: 'Loftware' });
+    delete process.env.CLAUDE_CODE_SESSION_ID;
+    await run('coord_sessions', {});
+    await run('coord_requests', {});
+    await run('coord_conflicts', {});
+    await run('coord_leases', {});
+    await run('coord_decisions', {});
+    expect(calls).toEqual([
+      ['coordSessions', { space: 'Loftware' }],
+      ['coordRequests', { space: '3' }],
+      ['coordConflicts', true, { space: 'all' }],
+      ['coordLeases', { space: 'default' }],
+      ['coordDecisions', { status: 'pending', space: 'Loftware' }],
+      ['coordSessions', {}],
+      ['coordRequests', {}],
+      ['coordConflicts', false, {}],
+      ['coordLeases', {}],
+      ['coordDecisions', {}],
+    ]);
+    for (const tool of ['coord_sessions', 'coord_requests', 'coord_conflicts', 'coord_leases', 'coord_decisions', 'coord_heartbeat']) {
+      const space = schemas.get(tool)!.space;
+      for (const ok of ['Loftware', 'default', 'all', 3]) expect(space.safeParse(ok).success, `${tool} ${ok}`).toBe(true);
+      for (const bad of ['', 'x'.repeat(61), 0, -1, 1.5, ['a'], { id: 1 }]) expect(space.safeParse(bad).success, `${tool} ${JSON.stringify(bad)}`).toBe(false);
+    }
+  });
+
+  it('TCK-1907: coord_heartbeat sends a space only when given (a client of the default space leaves it out); coord_report names this session', async () => {
+    process.env.CLAUDE_CODE_SESSION_ID = SESSION;
+    await run('coord_heartbeat', { state: 'running', role: 'chief', space: 'Loftware' });
+    await run('coord_heartbeat', { state: 'running', space: 3 });
+    await run('coord_heartbeat', { state: 'idle' });
+    await run('coord_report', { conflicts: [] });
+    delete process.env.CLAUDE_CODE_SESSION_ID;
+    await run('coord_report', { conflicts: [] });
+    const beat = (extra: Record<string, unknown>) => ['coordSessionHeartbeat', { session_id: SESSION, machine: os.hostname(), cwd: '/work/proj', ...extra }];
+    expect(calls.map((c) => (c[0] === 'coordSessionHeartbeat' ? [c[0], { ...(c[1] as object) }] : c))).toEqual([
+      beat({ state: 'running', role: 'chief', space: 'Loftware' }),
+      beat({ state: 'running', space: 3 }),
+      beat({ state: 'idle' }),
+      ['coordReport', [], { session_id: SESSION }],
+      ['coordReport', [], {}],
     ]);
   });
 
@@ -414,6 +479,7 @@ describe('coordination tools → client', () => {
   });
 
   it('coord_report posts only the conflicts of a coord-scan --json file, or the conflicts given', async () => {
+    process.env.CLAUDE_CODE_SESSION_ID = SESSION;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coord-report-'));
     try {
       const conflicts = [{ kind: 'C5', severity: 'high', a: 'TCK-1', b: 'TCK-2', detail: 'both alter t', evidence: { table: 't' } }];
@@ -422,7 +488,8 @@ describe('coordination tools → client', () => {
       await run('coord_report', { scan_file: scan });
       await run('coord_report', { conflicts });
       await run('coord_report', { conflicts: [] });
-      expect(calls).toEqual([['coordReport', conflicts], ['coordReport', conflicts], ['coordReport', []]]);
+      const mine = { session_id: SESSION };
+      expect(calls).toEqual([['coordReport', conflicts, mine], ['coordReport', conflicts, mine], ['coordReport', [], mine]]);
       calls.length = 0;
       const notScan = path.join(dir, 'board.json');
       fs.writeFileSync(notScan, JSON.stringify({ issues: [] }));
@@ -443,7 +510,7 @@ describe('coordination tools → client', () => {
       fs.writeFileSync(atCap, `${head.slice(0, -2)}${'x'.repeat(5_000_000 - head.length)}"}`);
       expect(fs.statSync(atCap).size).toBe(5_000_000);
       await run('coord_report', { scan_file: atCap });
-      expect(calls).toEqual([['coordReport', []]]);
+      expect(calls).toEqual([['coordReport', [], mine]]);
       calls.length = 0;
       expect((await run('coord_report', { scan_file: dir })).content[0].text).toMatch(/is not a regular file/);
       for (const args of [{}, { scan_file: scan, conflicts }, { scan_file: notScan }, { scan_file: broken }, { scan_file: path.join(dir, 'missing.json') }]) {

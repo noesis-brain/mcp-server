@@ -33,6 +33,12 @@ const STATUS_ENUM = z.enum(['auto', 'review', 'pending', 'answered', 'reverted']
 const RESOURCE_ENUM = z.enum(['ship', 'test-db', 'mcp-publish', 'prod-schema']);
 const SESSION_STATE_ENUM = z.enum(['running', 'idle', 'waiting', 'paused', 'gone']);
 const SESSION_ID = z.string().regex(/^[A-Za-z0-9._:-]{1,100}$/);
+/**
+ * TCK-1907: a Jot space, by its name, its id or "default" ("all" in a list: every space). Each Chief runs one space,
+ * so a list reads that space; with none given, the server reads this session's space.
+ */
+const SPACE = z.union([z.string().min(1).max(60), z.number().int().positive()]);
+const SPACE_DESC = 'A Jot space: its name, its id, "default", or "all" for every space. Left out, the space this session reported (coord_heartbeat), which is the default space for a session that never reported; with no session at all, every space';
 
 /** The scanner ships in this package: dist/tools/coord.js and src/tools/coord.ts both sit two levels below the root. */
 export const COORD_SCANNER = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'coord-scan.mjs');
@@ -70,6 +76,13 @@ function errText(e: unknown): { content: Array<{ type: 'text'; text: string }>; 
 /** This session's id, when there is one: decisions and leases name the session that made or holds them. */
 function sessionId(): string | null {
   return currentSessionRef()?.ref.id ?? null;
+}
+
+/** TCK-1907: a list's scope: the space given wins; else this session, whose reported space the server reads. */
+function listScope(space: string | number | undefined): { space?: string; session?: string } {
+  if (space !== undefined) return { space: String(space) };
+  const sid = sessionId();
+  return sid ? { session: sid } : {};
 }
 
 const NO_SESSION = 'No session: run inside a Claude Code session (CLAUDE_CODE_SESSION_ID).';
@@ -148,10 +161,12 @@ export function registerCoordTools(server: McpServer, client: NoesisClient): voi
       category: CATEGORY_ENUM.optional(),
       ticket: z.string().optional(),
       limit: z.number().int().min(1).max(200).optional(),
+      space: SPACE.optional().describe(SPACE_DESC),
     },
     async (args) => {
       try {
-        return jsonText(await client.coordDecisions(args));
+        const { space, ...filter } = args;
+        return jsonText(await client.coordDecisions({ ...filter, ...listScope(space) }));
       } catch (e) {
         return errText(e);
       }
@@ -202,11 +217,11 @@ export function registerCoordTools(server: McpServer, client: NoesisClient): voi
 
   server.tool(
     'coord_leases',
-    'List every shared resource\'s holder and queue (expired entries are marked expired).',
-    {},
-    async () => {
+    'List every shared resource\'s holder and queue (expired entries are marked expired). The ship lease is one per space (TCK-1907).',
+    { space: SPACE.optional().describe(SPACE_DESC) },
+    async (args) => {
       try {
-        return jsonText(await client.coordLeases());
+        return jsonText(await client.coordLeases(listScope(args.space)));
       } catch (e) {
         return errText(e);
       }
@@ -245,6 +260,7 @@ export function registerCoordTools(server: McpServer, client: NoesisClient): voi
       ticket: z.string().optional().describe('The ticket this session works on, like TCK-7'),
       note: z.string().max(200).optional().describe('One line: what it is doing or waiting for'),
       role: z.enum(['chief']).optional().describe('chief when the Chief of Staff reports in: only a session with this role may answer the questions and plans that wait (coord_answer_request). Left out, the last role stays'),
+      space: SPACE.optional().describe('TCK-1907: the Jot space this session works in when it has no ticket (a ticket\'s own space always wins); a Chief names the space it runs. Left out, the space stays as it was (a new session: the default space). One live Chief per space: a second Chief of a space on another machine is refused (CHIEF_TAKEN)'),
     },
     async (args) => {
       try {
@@ -256,6 +272,7 @@ export function registerCoordTools(server: McpServer, client: NoesisClient): voi
         if (args.ticket !== undefined) body.ticket = args.ticket;
         if (args.note !== undefined) body.note = args.note;
         if (args.role !== undefined) body.role = args.role;
+        if (args.space !== undefined) body.space = args.space;
         return jsonText(await client.coordSessionHeartbeat(body));
       } catch (e) {
         return errText(e);
@@ -267,11 +284,11 @@ export function registerCoordTools(server: McpServer, client: NoesisClient): voi
     'coord_requests',
     'List the questions and plan approvals that ticket sessions hold for the Chief of Staff or the owner, the oldest first. Each has its session, ticket, kind (question or plan), ' +
       'route (chief: the Chief may answer it, and the owner may answer first; owner: the owner alone), the questions with their options or the plan text, and the end of the session\'s conversation (tail). ' +
-      '`chief_running` says whether a Chief reported in during the last 10 minutes.',
-    {},
-    async () => {
+      '`chief_running` says whether a Chief of that space reported in during the last 10 minutes.',
+    { space: SPACE.optional().describe(SPACE_DESC) },
+    async (args) => {
       try {
-        return jsonText(await client.coordRequests());
+        return jsonText(await client.coordRequests(listScope(args.space)));
       } catch (e) {
         return errText(e);
       }
@@ -311,11 +328,11 @@ export function registerCoordTools(server: McpServer, client: NoesisClient): voi
 
   server.tool(
     'coord_sessions',
-    'List the sessions that reported in during the last week, the newest first, with their state, ticket, folder, machine, the seconds since they were seen and whether they are stale (not seen for 10 minutes).',
-    {},
-    async () => {
+    'List the sessions that reported in during the last week, the newest first, with their state, ticket, space, folder, machine, the seconds since they were seen and whether they are stale (not seen for 10 minutes).',
+    { space: SPACE.optional().describe(SPACE_DESC) },
+    async (args) => {
       try {
-        return jsonText(await client.coordSessions());
+        return jsonText(await client.coordSessions(listScope(args.space)));
       } catch (e) {
         return errText(e);
       }
@@ -373,6 +390,7 @@ export function registerCoordTools(server: McpServer, client: NoesisClient): voi
   server.tool(
     'coord_report',
     'Post the scanner\'s findings as the whole picture of the conflicts now: each reported pair is opened or refreshed, each open pair it no longer reports is resolved. ' +
+      'The picture is of this session\'s space (TCK-1907): rows of other spaces are never resolved by it. ' +
       `Run the scanner first, read-only: node ${COORD_SCANNER} --board <board.json> --json > <scan.json>, then pass scan_file. Or pass conflicts directly (at most 200). ` +
       'The answer counts open, new, still and resolved pairs. Errors: VALIDATION (a malformed conflict: kind C1-C21, severity low|medium|high, the evidence an object).',
     {
@@ -383,7 +401,9 @@ export function registerCoordTools(server: McpServer, client: NoesisClient): voi
       try {
         if ((args.scan_file === undefined) === (args.conflicts === undefined)) return errText(new Error('Pass exactly one of scan_file and conflicts.'));
         const conflicts = args.scan_file !== undefined ? readScanConflicts(args.scan_file) : args.conflicts!;
-        return jsonText(await client.coordReport(conflicts));
+        // TCK-1907: the report belongs to this session's space (the Chief's); with no session, the default space.
+        const sid = sessionId();
+        return jsonText(await client.coordReport(conflicts, sid ? { session_id: sid } : {}));
       } catch (e) {
         return errText(e);
       }
@@ -416,10 +436,10 @@ export function registerCoordTools(server: McpServer, client: NoesisClient): voi
   server.tool(
     'coord_conflicts',
     'List the open conflicts the scanner reported, the most severe first, with the pair, the kind (C1-C21), the detail, the evidence and when it was first and last seen. all=true adds those resolved in the last week.',
-    { all: z.boolean().optional() },
+    { all: z.boolean().optional(), space: SPACE.optional().describe(SPACE_DESC) },
     async (args) => {
       try {
-        return jsonText(await client.coordConflicts(args.all === true));
+        return jsonText(await client.coordConflicts(args.all === true, listScope(args.space)));
       } catch (e) {
         return errText(e);
       }

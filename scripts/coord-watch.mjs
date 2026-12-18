@@ -5,7 +5,7 @@
 // terminal: the old watcher typed `/noesis-chief watch` into the Chief's terminal tab, once onto the owner's half-typed
 // line (TCK-2000, message 452), and missed every change made while it was restarting (message 453).
 //
-//   node coord-watch.mjs --wake --chief-pid <pid> [--repo <main checkout>] [--interval 300] [--once] [--dry-run]
+//   node coord-watch.mjs --wake --chief-pid <pid> [--space <name|id|default>] [--repo <main checkout>] [--interval 300] [--once] [--dry-run]
 //   node coord-watch.mjs --selftest
 //
 // What it watches, once a tick (10 s):
@@ -23,6 +23,9 @@
 // Every HEARTBEAT_MS it reports the Chief's heartbeat (role chief; paused while the pause stands, otherwise running) with the Chief's session id and folder from
 // `claude agents --json`, so the Chief view does not show a Chief that waits on its watcher as stale. It exits when the
 // Chief's process ends. The Chief is named by the pid of its Claude Code process (`$PPID` in its Bash tool).
+// TCK-1907: each Chief runs one Jot space. --space names it (the MacBook's Chief runs the default space and may leave it
+// out): the heartbeat reports it, every list the watcher reads (the board, the requests, the sessions, the decisions, the
+// leases) is of that space, and the report names the Chief's session, so it resolves only that space's rows.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -122,6 +125,14 @@ export async function checkRequests(deps, state) {
 /** The open requests as the server lists them; anything but a list (a reply without `requests`) changes nothing. */
 export const REQUESTS_PATH = '/api/mcp/coordination/requests';
 export const SESSIONS_PATH = '/api/mcp/coordination/sessions';
+
+/** TCK-1907: the list reads that name a space; every other path (the inbox, a keyed read, a write) is sent as it is. */
+const SPACE_SCOPED = [REQUESTS_PATH, SESSIONS_PATH, '/api/mcp/coordination/decisions', '/api/mcp/coordination/leases', '/api/mcp/coordination/conflicts', '/api/mcp/backlog/issues'];
+/** A GET path of one of those lists, with `space=` added for the Chief's space. */
+export function scopePath(p, space) {
+  if (!SPACE_SCOPED.includes(String(p).split('?')[0])) return p;
+  return `${p}${p.includes('?') ? '&' : '?'}space=${encodeURIComponent(space)}`;
+}
 
 /**
  * What the scan reads as --requests (TCK-2000): the open requests and the sessions, so a publish that the ticket's
@@ -408,7 +419,7 @@ const SESSION_ID_RE = /^[A-Za-z0-9._:-]{1,100}$/;
  * this machine, and state `paused` while the pause stands (TCK-2000), otherwise `running`. No note: the server keeps the
  * one the Chief wrote. Null when the Chief is not listed.
  */
-export function heartbeatBody(agents, pid, host, paused = false) {
+export function heartbeatBody(agents, pid, host, paused = false, space = undefined) {
   const row = (Array.isArray(agents) ? agents : []).find((a) => a && a.pid === pid);
   if (!row || typeof row.sessionId !== 'string' || !SESSION_ID_RE.test(row.sessionId)) return null;
   return {
@@ -418,6 +429,8 @@ export function heartbeatBody(agents, pid, host, paused = false) {
     role: 'chief',
     machine: String(host).slice(0, 100),
     ...(typeof row.cwd === 'string' && row.cwd ? { cwd: row.cwd.slice(0, 500) } : {}),
+    // TCK-1907: the Chief's space, only when --space named one (a client of the default space leaves it out).
+    ...(space !== undefined ? { space } : {}),
   };
 }
 
@@ -454,9 +467,12 @@ async function apiConfig() {
   return loadConfig(process.cwd());
 }
 
-async function realDeps(args, cfg) {
-  const call = async (method, p, body) => {
-    const res = await fetch(cfg.baseUrl + p, {
+async function realDeps(args, cfg, io = { fetch: (...a) => fetch(...a), agents: () => agentsList() }) {
+  // TCK-1907: every list the watcher reads is of the Chief's space ("default" for a Chief that names none). `io` lets
+  // the self-test record the real calls.
+  const call = async (method, p0, body) => {
+    const p = method === 'GET' ? scopePath(p0, args.space ?? 'default') : p0;
+    const res = await io.fetch(cfg.baseUrl + p, {
       method,
       headers: { Authorization: `Bearer ${cfg.token}`, 'Content-Type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
@@ -468,6 +484,7 @@ async function realDeps(args, cfg) {
   const dir = path.join(os.homedir(), '.claude', 'coord');
   fs.mkdirSync(dir, { recursive: true });
   const boardFile = path.join(dir, `watch-board-${args.chiefPid}.json`); // one file per Chief
+  const chiefSession = chiefSessionOf(args.chiefPid, io.agents);
   const requestsFile = path.join(dir, `watch-requests-${args.chiefPid}.json`);
   return {
     listIssues: async (status) => (await call('GET', `/api/mcp/backlog/issues?status=${status}`)).issues || [],
@@ -478,19 +495,25 @@ async function realDeps(args, cfg) {
       if (r.status !== 0) throw new Error(`coord-scan exit ${r.status}: ${(r.stderr || '').slice(0, 200)}`);
       return JSON.parse(r.stdout);
     },
-    postReport: async (conflicts) => (args.dryRun ? console.error(`[dry-run] would post ${conflicts.length} conflict(s)`) : call('POST', '/api/mcp/coordination/report', { conflicts })),
+    // TCK-1907: the report names the Chief's session, so the server resolves only the rows of the Chief's space. A Chief
+    // of another space whose session is not listed yet posts nothing (reportFor throws): the tick counts it as a post that
+    // failed, and the Chief's own pass posts it with its session.
+    postReport: async (conflicts) => {
+      const body = reportFor(conflicts, chiefSession(), args.space);
+      return args.dryRun ? console.error(`[dry-run] would post ${conflicts.length} conflict(s)`) : call('POST', '/api/mcp/coordination/report', body);
+    },
     // TCK-1926: the open questions and plans; the watcher keeps only those on the Chief's route.
     openRequests: requestsReader(call),
     // TCK-1983: the answered cards; a new one wakes the Chief, whose pass wakes the stopped loop it concerns.
     answeredDecisions: decisionsReader(call),
     // TCK-2000 (AC16): the pause the Chief's inbox reports, the sessions, origin/main, and a fetch before each scan.
-    pause: pauseReader(call, chiefSessionOf(args.chiefPid)),
+    pause: pauseReader(call, chiefSession),
     sessions: sessionsReader(call),
     remoteHead: async () => remoteMain(args.repo),
     fetch: async () => fetchOrigin(args.repo, () => call('GET', '/api/mcp/coordination/leases')),
     // TCK-2000: the Chief's heartbeat, so a Chief that waits on its watcher is not shown as stale.
     heartbeat: async (paused) => {
-      const body = heartbeatBody(agentsList(), args.chiefPid, os.hostname(), paused);
+      const body = heartbeatBody(io.agents(), args.chiefPid, os.hostname(), paused, args.space);
       if (!body) return null;
       if (args.dryRun) return console.error(`[dry-run] would report the Chief ${body.session_id} ${body.state}`);
       return call('POST', '/api/mcp/coordination/sessions/heartbeat', body);
@@ -498,8 +521,31 @@ async function realDeps(args, cfg) {
   };
 }
 
+/** TCK-1907: the report body: the conflicts, and the Chief's session when it is a real session id (not the pid fallback). */
+export function reportBody(conflicts, sessionId) {
+  return typeof sessionId === 'string' && SESSION_ID_RE.test(sessionId) && !sessionId.startsWith('chief-pid-') ? { conflicts, session_id: sessionId } : { conflicts };
+}
+
+/** Whether a --space value is the default space ("default" in any case, or none). */
+export const isDefaultSpace = (space) => space === undefined || String(space).trim().toLowerCase() === 'default';
+
+/**
+ * TCK-1907: the report to post. A Chief of a space other than the default one must name its session: a report with no
+ * session counts as the default space, and would resolve the default space's rows. So without one it throws.
+ */
+export function reportFor(conflicts, sessionId, space) {
+  const body = reportBody(conflicts, sessionId);
+  if (!body.session_id && !isDefaultSpace(space)) {
+    throw new Error(`the Chief's session is not listed yet: a report of space ${space} is not posted, because without a session it would count as the default space`);
+  }
+  return body;
+}
+
+/** A --space value: a space's name, its id or "default"; at most 60 characters, no control or invisible characters. */
+const SPACE_ARG_RE = /^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]{1,60}$/u;
+
 export function parseArgs(argv) {
-  const out = { repo: path.join(os.homedir(), 'temp_cGit', 'md-manager'), interval: 300, once: false, dryRun: false, chiefPid: 0, wake: false };
+  const out = { repo: path.join(os.homedir(), 'temp_cGit', 'md-manager'), interval: 300, once: false, dryRun: false, chiefPid: 0, wake: false, space: undefined };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--wake') out.wake = true;
@@ -508,7 +554,13 @@ export function parseArgs(argv) {
     else if (a === '--repo') out.repo = path.resolve(argv[++i] || '');
     else if (a === '--interval') out.interval = Math.max(60, Number(argv[++i]) || 300);
     else if (a === '--chief-pid') out.chiefPid = Number(argv[++i]) || 0;
-    else throw new Error(`unknown argument ${a}`);
+    else if (a === '--space') {
+      const v = String(argv[++i] ?? '').trim();
+      if (!SPACE_ARG_RE.test(v)) throw new Error('--space needs a space name, id or "default" (at most 60 characters)');
+      // A Chief runs one space: "all" would read every space and report them as one.
+      if (v.toLowerCase() === 'all') throw new Error('--space all is refused: a Chief runs one space');
+      out.space = v;
+    } else throw new Error(`unknown argument ${a}`);
   }
   return out;
 }
@@ -731,12 +783,47 @@ async function selftest() {
   eq('heartbeat: the Chief\'s session, running, role chief, this machine and its folder; no note', heartbeatBody(agents, 42, 'mac'), { session_id: 'chief-sid-1', state: 'running', role: 'chief', machine: 'mac', cwd: '/Users/me/temp_cGit/md-manager' });
   eq('heartbeat: a Chief that is not listed, an odd id or no list gives none', [heartbeatBody(agents, 9, 'mac'), heartbeatBody([{ pid: 42, sessionId: 'has space' }], 42, 'mac'), heartbeatBody(null, 42, 'mac'), heartbeatBody([{ pid: 42 }], 42, 'mac')], [null, null, null, null]);
   eq('heartbeat: the real watcher reports the Chief found by its pid in claude agents, to the heartbeat route', [
-    code.includes('const body = heartbeatBody(agentsList(), args.chiefPid, os.hostname(), paused);'),
+    code.includes('const body = heartbeatBody(io.agents(), args.chiefPid, os.hostname(), paused, args.space);'),
     code.includes("return call('POST', '/api/mcp/coordination/sessions/heartbeat', body);"),
   ], [true, true]);
   eq('heartbeat: while the pause stands it says paused; only true counts', [heartbeatBody(agents, 42, 'mac', true).state, heartbeatBody(agents, 42, 'mac', 'yes').state, heartbeatBody(agents, 42, 'mac').state], ['paused', 'running', 'running']);
   eq('heartbeat: the real watcher passes the stored pause', [code.includes('heartbeat: async (paused) => {'), code.includes('await deps.heartbeat(state.paused === true);')], [true, true]);
   eq('heartbeat: a long machine name is cut to 100 characters, and no folder is sent when there is none', heartbeatBody([{ pid: 42, sessionId: 's1' }], 42, 'm'.repeat(140)), { session_id: 's1', state: 'running', role: 'chief', machine: 'm'.repeat(100) });
+  // TCK-1907: one space per Chief.
+  eq('space: the heartbeat names the Chief\'s space only when --space gave one', [heartbeatBody(agents, 42, 'win', false, 'Loftware').space, 'space' in heartbeatBody(agents, 42, 'mac')], ['Loftware', false]);
+  eq('space: a list read gets the space; a keyed read, the inbox and a write do not', [
+    scopePath('/api/mcp/coordination/requests', 'Loftware'),
+    scopePath('/api/mcp/coordination/sessions', 'default'),
+    scopePath('/api/mcp/coordination/decisions?status=answered&limit=50', 'Loftware'),
+    scopePath('/api/mcp/coordination/leases', '3'),
+    scopePath('/api/mcp/backlog/issues?status=planning', 'Lof ware&x=1'),
+    scopePath('/api/mcp/backlog/issues/TCK-1', 'Loftware'),
+    scopePath('/api/mcp/coordination/inbox?session=s&limit=1', 'Loftware'),
+  ], [
+    '/api/mcp/coordination/requests?space=Loftware',
+    '/api/mcp/coordination/sessions?space=default',
+    '/api/mcp/coordination/decisions?status=answered&limit=50&space=Loftware',
+    '/api/mcp/coordination/leases?space=3',
+    '/api/mcp/backlog/issues?status=planning&space=Lof%20ware%26x%3D1',
+    '/api/mcp/backlog/issues/TCK-1',
+    '/api/mcp/coordination/inbox?session=s&limit=1',
+  ]);
+  eq('space: the real watcher scopes every GET with the Chief\'s space, "default" when none was named', [
+    code.includes("const p = method === 'GET' ? scopePath(p0, args.space ?? 'default') : p0;"),
+    code.includes("const body = reportFor(conflicts, chiefSession(), args.space);"),
+  ], [true, true]);
+  eq('space: a Chief of another space with no listed session posts no report; the default space\'s Chief still does', (() => {
+    const out = [];
+    for (const [sid, space] of [['chief-sid-1', 'Loftware'], ['chief-pid-42', 'Loftware'], ['chief-pid-42', undefined], ['chief-pid-42', 'DEFAULT'], [null, '3']]) {
+      try {
+        out.push(JSON.stringify(reportFor([], sid, space)));
+      } catch {
+        out.push('refused');
+      }
+    }
+    return out;
+  })(), ['{"conflicts":[],"session_id":"chief-sid-1"}', 'refused', '{"conflicts":[]}', '{"conflicts":[]}', 'refused']);
+  eq('space: the report names the Chief\'s session, never the pid fallback or an odd id', [reportBody([], 'chief-sid-1'), reportBody([], 'chief-pid-42'), reportBody([], 'has space'), reportBody([], null)], [{ conflicts: [], session_id: 'chief-sid-1' }, { conflicts: [] }, { conflicts: [] }, { conflicts: [] }]);
 
   // TCK-2000: --wake watches until a change, prints one line and exits; a heartbeat every HEARTBEAT_MS.
   const run = async ({ ticks = [], alive: aliveSeq = [], beats = [] } = {}) => {
@@ -877,7 +964,54 @@ async function selftest() {
     eq("readers: then by the Chief's session id, looked up once and kept", [calls.splice(0).map((c) => c[1]), listed], [['/api/mcp/coordination/inbox?session=chief-sid-1&limit=1', '/api/mcp/coordination/inbox?session=chief-sid-1&limit=1'], 2]);
     eq('readers: a reply with no pause is no pause', [await pauseReader(async () => ({ messages: [] }), () => 's')(), await pauseReader(async () => ({ pause: 'x' }), () => 's')()], [null, null]);
     eq('readers: the sessions list', [await sessionsReader(fakeCall)(), calls.splice(0)], [[{ session_id: 's1' }], [['GET', SESSIONS_PATH]]]);
-    eq('readers: the real watcher uses these readers', [code.includes('pause: pauseReader(call, chiefSessionOf(args.chiefPid)),'), code.includes('sessions: sessionsReader(call),')], [true, true]);
+    eq('readers: the real watcher uses these readers', [code.includes('const chiefSession = chiefSessionOf(args.chiefPid, io.agents);') && code.includes('pause: pauseReader(call, chiefSession),'), code.includes('sessions: sessionsReader(call),')], [true, true]);
+  }
+  // TCK-1907 (INC-5 round 2): the real calls, with fetch and the agents list injected. Every list GET names the Chief's
+  // space ("default" when none was named), the inbox and the writes do not, and the report names the Chief's session.
+  {
+    const seen = [];
+    const fakeFetch = async (url, init) => {
+      seen.push(`${init.method} ${url}${init.body ? ` ${init.body}` : ''}`);
+      return { ok: true, json: async () => ({ issues: [], requests: [], sessions: [], decisions: [], leases: [], pause: null }) };
+    };
+    const cfg = { baseUrl: 'https://x.test', token: 't' };
+    const listed = () => [{ pid: 42, sessionId: 'chief-sid-1', cwd: '/w' }];
+    const drive = async (argv, agents) => {
+      seen.length = 0;
+      const d = await realDeps(parseArgs(['--chief-pid', '42', ...argv]), cfg, { fetch: fakeFetch, agents });
+      await d.listIssues('planning');
+      await d.openRequests();
+      await d.sessions();
+      await d.answeredDecisions();
+      await d.pause();
+      let refused = false;
+      try {
+        await d.postReport([{ kind: 'C5' }]);
+      } catch {
+        refused = true;
+      }
+      await d.heartbeat(false);
+      const beats = seen.filter((x) => x.includes('/sessions/heartbeat'));
+      return { calls: seen.filter((x) => !x.includes('/sessions/heartbeat')), refused, beats: beats.map((b) => JSON.parse(b.slice(b.indexOf('{'))).space ?? null) };
+    };
+    const lists = (space) => [
+      `GET https://x.test/api/mcp/backlog/issues?status=planning&space=${space}`,
+      `GET https://x.test/api/mcp/coordination/requests?space=${space}`,
+      `GET https://x.test/api/mcp/coordination/sessions?space=${space}`,
+      `GET https://x.test/api/mcp/coordination/decisions?status=answered&limit=50&space=${space}`,
+    ];
+    eq('real calls: --space Loftware scopes every list, reads its own inbox, reports with its session, beats with its space',
+      await drive(['--space', 'Loftware'], listed),
+      { calls: [...lists('Loftware'), 'GET https://x.test/api/mcp/coordination/inbox?session=chief-sid-1&limit=1', 'POST https://x.test/api/mcp/coordination/report {"conflicts":[{"kind":"C5"}],"session_id":"chief-sid-1"}'], refused: false, beats: ['Loftware'] });
+    eq('real calls: without --space the lists read the default space, and the heartbeat names no space',
+      await drive([], listed),
+      { calls: [...lists('default'), 'GET https://x.test/api/mcp/coordination/inbox?session=chief-sid-1&limit=1', 'POST https://x.test/api/mcp/coordination/report {"conflicts":[{"kind":"C5"}],"session_id":"chief-sid-1"}'], refused: false, beats: [null] });
+    eq('real calls: a Loftware Chief not yet listed posts no report and no heartbeat',
+      await drive(['--space', 'Loftware'], () => []),
+      { calls: [...lists('Loftware'), 'GET https://x.test/api/mcp/coordination/inbox?session=chief-pid-42&limit=1'], refused: true, beats: [] });
+    eq('real calls: the default space\'s Chief not yet listed still posts its report (no session: the default space)',
+      (await drive([], () => [])).calls.filter((x) => x.startsWith('POST')),
+      ['POST https://x.test/api/mcp/coordination/report {"conflicts":[{"kind":"C5"}]}']);
   }
   eq('lease: a ship lease stops the fetch; an expired one or another resource does not; an unreadable list counts as held',
     [shipLeaseHeld({ leases: [{ resource: 'ship', expired: false }] }), shipLeaseHeld({ leases: [{ resource: 'ship', expired: true }] }), shipLeaseHeld({ leases: [{ resource: 'test-db', expired: false }] }), shipLeaseHeld({ leases: [] }), shipLeaseHeld(null), shipLeaseHeld({})],
@@ -933,6 +1067,16 @@ async function selftest() {
   eq('alive: this process yes, an ended one no, pid 1 (another user: EPERM) yes', [alive(process.pid), alive(spawnSync(process.execPath, ['-e', '0']).pid), alive(1)], [true, false, true]);
   eq('session id: the row with this pid, else null', [sessionIdIn([{ pid: 7, sessionId: 'a' }, { pid: 42, sessionId: 'b' }], 42), sessionIdIn([{ pid: 42 }], 42), sessionIdIn(null, 42)], ['b', null, null]);
   eq('args: defaults, the interval floor of 60 s, the Chief pid, --wake', [parseArgs([]).interval, parseArgs(['--interval', '5']).interval, parseArgs(['--interval', '600']).interval, parseArgs(['--chief-pid', '42']).chiefPid, parseArgs([]).wake, parseArgs(['--wake']).wake], [300, 60, 600, 42, false, true]);
+  eq('args: --space (TCK-1907) takes a name, an id or default; none by default', [parseArgs([]).space, parseArgs(['--space', 'Loftware']).space, parseArgs(['--space', ' 3 ']).space, parseArgs(['--space', 'default']).space], [undefined, 'Loftware', '3', 'default']);
+  for (const badSpace of [[], [''], ['x'.repeat(61)], ['a\u0000b'], ['a\u200bb'], ['a\u2028b'], ['a\u2029b'], ['all'], ['ALL'], [' All ']]) {
+    let threw = false;
+    try {
+      parseArgs(['--space', ...badSpace]);
+    } catch {
+      threw = true;
+    }
+    eq(`args: --space ${JSON.stringify(badSpace)} is refused`, threw, true);
+  }
   for (const old of [['--chief-tty', '/dev/ttys1'], ['--start'], ['--config-file', '/c.json']]) {
     let threw = false;
     try {

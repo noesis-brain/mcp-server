@@ -1800,7 +1800,7 @@ export class NoesisClient {
     return this.requestWithCode('GET', `/api/mcp/coordination/decisions/${encodeURIComponent(String(id))}`);
   }
 
-  async coordDecisions(filter: { status?: string; category?: string; ticket?: string; limit?: number } = {}): Promise<any> {
+  async coordDecisions(filter: { status?: string; category?: string; ticket?: string; limit?: number } & CoordScope = {}): Promise<any> {
     const q = new URLSearchParams();
     for (const [k, v] of Object.entries(filter)) if (v !== undefined && v !== null) q.set(k, String(v));
     const qs = q.toString();
@@ -1816,8 +1816,8 @@ export class NoesisClient {
     return this.requestWithCode('POST', `/api/mcp/coordination/leases/${encodeURIComponent(resource)}/${action}`, body);
   }
 
-  async coordLeases(): Promise<any> {
-    return this.requestWithCode('GET', '/api/mcp/coordination/leases');
+  async coordLeases(scope: CoordScope = {}): Promise<any> {
+    return this.requestWithCode('GET', `/api/mcp/coordination/leases${scopeQuery(scope)}`);
   }
 
   async coordAllocateMcpVersion(body: Record<string, unknown>): Promise<any> {
@@ -1829,13 +1829,13 @@ export class NoesisClient {
     return this.requestWithCode('POST', '/api/mcp/coordination/sessions/heartbeat', body);
   }
 
-  async coordSessions(): Promise<any> {
-    return this.requestWithCode('GET', '/api/mcp/coordination/sessions');
+  async coordSessions(scope: CoordScope = {}): Promise<any> {
+    return this.requestWithCode('GET', `/api/mcp/coordination/sessions${scopeQuery(scope)}`);
   }
 
-  /** TCK-1926: the questions and plan approvals that ticket sessions hold, the oldest first. */
-  async coordRequests(): Promise<any> {
-    return this.requestWithCode('GET', '/api/mcp/coordination/requests');
+  /** TCK-1926: the questions and plan approvals that ticket sessions hold, the oldest first; TCK-1907: of one space. */
+  async coordRequests(scope: CoordScope = {}): Promise<any> {
+    return this.requestWithCode('GET', `/api/mcp/coordination/requests${scopeQuery(scope)}`);
   }
 
   /** TCK-1926: the Chief answers one (the server checks the role, the route and the ticket). */
@@ -1856,13 +1856,17 @@ export class NoesisClient {
     return this.requestWithCode('GET', `/api/mcp/coordination/inbox?${q.toString()}`);
   }
 
-  /** One scanner report: the whole picture of the conflicts now. */
-  async coordReport(conflicts: unknown[]): Promise<any> {
-    return this.requestWithCode('POST', '/api/mcp/coordination/report', { conflicts });
+  /** One scanner report: the whole picture of the conflicts now; TCK-1907: of the reporting session's space. */
+  async coordReport(conflicts: unknown[], extra: { session_id?: string } = {}): Promise<any> {
+    return this.requestWithCode('POST', '/api/mcp/coordination/report', { conflicts, ...extra });
   }
 
-  async coordConflicts(all = false): Promise<any> {
-    return this.requestWithCode('GET', `/api/mcp/coordination/conflicts${all ? '?all=true' : ''}`);
+  async coordConflicts(all = false, scope: CoordScope = {}): Promise<any> {
+    const q = new URLSearchParams();
+    if (all) q.set('all', 'true');
+    for (const [k, v] of Object.entries(scope)) if (v !== undefined) q.set(k, v);
+    const qs = q.toString();
+    return this.requestWithCode('GET', `/api/mcp/coordination/conflicts${qs ? `?${qs}` : ''}`);
   }
 
   /** This loop's dev-port slot (a backend port, a frontend port and a .localhost host), or give it back. */
@@ -1870,6 +1874,20 @@ export class NoesisClient {
     return this.requestWithCode('POST', `/api/mcp/coordination/allocations/port${action === 'release' ? '/release' : ''}`, body);
   }
 
+}
+
+/** TCK-1907: a coordination list's scope: one space (a name, an id, "default" or "all"), or the calling session's space. */
+export interface CoordScope {
+  space?: string;
+  session?: string;
+}
+
+/** `?space=…` or `?session=…` (or nothing) for a coordination list. */
+function scopeQuery(scope: CoordScope): string {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(scope)) if (v !== undefined) q.set(k, v);
+  const qs = q.toString();
+  return qs ? `?${qs}` : '';
 }
 
 // ── Smart links (TCK-1883) — the server's shapes, as these tools use them ──────────────────
