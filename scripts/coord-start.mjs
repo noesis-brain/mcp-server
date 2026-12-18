@@ -3,7 +3,7 @@
 // The Chief's rules are in skill-templates/noesis-chief.md, "Starting ticket sessions".
 //
 //   node coord-start.mjs check   --ticket TCK-<n> [--repo <main checkout>] [--max <n>] [--self-pid <pid> | --session <chief id>]
-//                                [--agents <agents.json>] [--json] [--prove-read-only]
+//                                [--space <name>] [--fix-version <v>] [--base <branch>] [--agents <agents.json>] [--json] [--prove-read-only]
 //   node coord-start.mjs prepare --ticket TCK-<n> [--repo <main checkout>] [same options as check] [--json]
 //   node coord-start.mjs start   --ticket TCK-<n> [same options as check] [--prompt <one line>] [--json]
 //   node coord-start.mjs list    [--repo <main checkout>] [--json]
@@ -53,6 +53,14 @@
 // The limit and the launch flags are in ~/.claude/coord/start.json:
 //   {"maxSessions": 4, "claudeArgs": ["--dangerously-skip-permissions", "--chrome"]}
 // Both fields are optional; those values are the defaults. --max wins over maxSessions.
+//
+// TCK-1907: --space names the Jot space this Chief runs. check then refuses a ticket of another space and counts only
+// its own space's sessions. The space's profile in ~/.claude/coord-profiles.json (coord-profile.mjs) gives its repository
+// (when --repo is not given), its session limit (between --max and start.json), and its kind. For a bt-bartender space
+// the worktree is <repo>-<primary Jira key> on study/<key>-<slug>, made from the base branch the ticket's Jira Fix
+// version names in the table, without the MCP submodule or the linked packages. A Fix version not in the table is a
+// reason (fix-version) the Chief turns into a card; the owner's answer comes back as --base <branch>, and
+// --fix-version <v> names a version the ticket's links do not hold.
 
 import fs from 'node:fs';
 import http from 'node:http';
@@ -62,6 +70,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { CLOSED_STATUSES, apiGet, composerText, escA, installReadOnlySpy, loadAgents, loadPs, paneScript, readJson, selfSessionPid, sessionOfPid, shq, sourceOf } from './coord-close.mjs';
 import { isWindows } from './coord-platform.mjs';
+import { inSpace, loadProfiles, profileFor, resolveSpace, worktreePlan } from './coord-profile.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
 const HERE = path.dirname(SELF);
@@ -157,7 +166,9 @@ export async function loadBoard(deps) {
     if (!r || !Array.isArray(r.issues)) return null;
     if (r.issues.length >= LIST_LIMIT) truncated = true;
     for (const i of r.issues) {
-      if (i && TICKET_KEY_RE.test(i.key || '')) rows.push({ key: i.key, status: i.work_status || s, bound: typeof i.bound_session_id === 'string' && i.bound_session_id ? i.bound_session_id : null });
+      // TCK-1907: the space, the title and the Jira links too: a Chief starts only its own space's tickets, and a
+      // bt-bartender worktree is named from the ticket's Jira key, its title and its Fix version.
+      if (i && TICKET_KEY_RE.test(i.key || '')) rows.push({ key: i.key, status: i.work_status || s, bound: typeof i.bound_session_id === 'string' && i.bound_session_id ? i.bound_session_id : null, space_id: i.space_id ?? null, title: i.title ?? null, refs: i.refs ?? null });
     }
   }
   return { rows, truncated };
@@ -232,26 +243,47 @@ export async function check(args, deps) {
     add('bad-key', 'the ticket must be TCK- and a number, like TCK-1974');
     return { ok: false, ticket: { key: null }, reasons };
   }
-  const main = mainCheckout(args.repo || DEFAULT_REPO);
+  // TCK-1907: --space names one Jot space, resolved as the server resolves it (a name, "default" or an id). Rows are
+  // matched by space_id, which never changes (the list also names each row's space, but a name can be renamed, and the
+  // default space's rows hold NULL), and the profile by the space's name. The profile gives the repository, the limit
+  // and the kind. The profiles file is read only with --space: without it, nothing changes.
+  let space = null;
+  let profile = profileFor({ hosts: {}, spaces: {} }, undefined);
+  if (args.space !== undefined && args.space !== null) {
+    const listed = await deps.get('/api/mcp/backlog/spaces');
+    space = resolveSpace(listed && listed.spaces, args.space);
+    if (space.error) {
+      add('space', `--space ${args.space}: ${space.error}`);
+      return { ok: false, ticket: { key }, reasons, space: null };
+    }
+    const loaded = loadProfiles(args.profiles);
+    if (loaded.error) add('profiles', loaded.error);
+    profile = profileFor(loaded.profiles || { hosts: {}, spaces: {} }, space.name);
+  }
+  const repo = args.repo || profile.repo || DEFAULT_REPO;
+  const main = mainCheckout(repo);
   if (!main) {
-    add('no-repo', `${args.repo || DEFAULT_REPO} is not a git checkout`);
+    add('no-repo', `${repo} is not a git checkout`);
     return { ok: false, ticket: { key }, reasons };
   }
   const cfg = loadStartConfig();
   if (cfg.error) add('config', cfg.error);
-  const max = Number.isInteger(args.max) ? args.max : cfg.config ? cfg.config.maxSessions : DEFAULTS.maxSessions;
+  const max = Number.isInteger(args.max) ? args.max : profile.maxSessions || (cfg.config ? cfg.config.maxSessions : DEFAULTS.maxSessions);
 
   const board = await loadBoard(deps);
   const ticket = { key, status: null, bound: null };
+  let row = null;
   if (!board) add('board-unknown', 'the ticket lists could not be read');
   else {
-    const row = board.rows.find((t) => t.key === key);
+    row = board.rows.find((t) => t.key === key) || null;
     if (!row) add(board.truncated ? 'board-truncated' : 'not-found', board.truncated ? `${key} is not in the lists, and a list was full` : `${key} is not on the board`);
     else {
       Object.assign(ticket, { status: row.status, bound: row.bound });
       if (CLOSED_STATUSES.includes(row.status)) add('closed', `${key} is ${row.status}: a closed ticket never starts`);
       else if (!STARTABLE.includes(row.status)) add('started', `${key} is at ${row.status}, past Planning: its work has started`);
       if (row.bound && !CLOSED_STATUSES.includes(row.status)) add('bound', `${key} is bound to session ${row.bound.slice(0, 8)}`);
+      // TCK-1907: a Chief never starts another space's ticket.
+      if (!inSpace(row, space)) add('other-space', `${key} is in another Jot space (space_id ${row.space_id ?? 'NULL, the default'}), not ${space.name}: a Chief starts only its own space's tickets`);
     }
   }
 
@@ -270,15 +302,30 @@ export async function check(args, deps) {
   let inUse = null;
   if (!Array.isArray(agents)) add('agents-unknown', '`claude agents --json` could not be read');
   else if (board) {
-    const bound = sessionsInUse(agents, board.rows, selfSid, deps.alive);
-    inUse = [...bound, ...pendingStarts(readStarted(), bound, board.rows, deps.alive, deps.now())];
+    // TCK-1907: only this space's tickets hold this space's slots.
+    const mine = board.rows.filter((t) => inSpace(t, space));
+    // A record whose ticket is not on the board still holds a slot, as before TCK-1907.
+    const records = readStarted().filter((r) => { const t = board.rows.find((x) => x.key === r.ticket); return !t || inSpace(t, space); });
+    const bound = sessionsInUse(agents, mine, selfSid, deps.alive);
+    inUse = [...bound, ...pendingStarts(records, bound, mine, deps.alive, deps.now())];
     if (inUse.length >= max) add('limit', `${inUse.length} ticket sessions run, and the limit is ${max}`);
   }
 
-  const wt = worktreeState(worktreeFor(main, key));
-  if (wt.reason) add(wt.reason.code, wt.reason.text);
-  const { reason, ...worktree } = wt;
-  return { ok: reasons.length === 0, ticket, worktree, slots: { used: inUse ? inUse.length : null, max, sessions: inUse || [] }, paused, self: selfSid || null, reasons };
+  // TCK-1907: the worktree, its branch and its base by profile; a bt-bartender plan needs the ticket's row.
+  let worktree = null;
+  // A ticket of another space gets no plan: it is refused already, and another space's profile would only add noise.
+  const foreign = row && !inSpace(row, space);
+  const plan = foreign ? null : profile.kind === 'bt-bartender'
+    ? (row ? worktreePlan(profile, main, row, { base: args.base || null, fixVersion: args.fixVersion || null }) : { error: `${key} could not be read, so its study worktree cannot be named`, code: 'no-plan' })
+    : { ...worktreeFor(main, key), base: 'main' };
+  if (!plan) { /* another space: no worktree */ } else if (plan.error) add(plan.code === 'fix-version' ? 'fix-version' : 'no-jira-key', plan.error);
+  else {
+    const wt = worktreeState({ main, path: plan.path, branch: plan.branch });
+    if (wt.reason) add(wt.reason.code, wt.reason.text);
+    const { reason, ...rest } = wt;
+    worktree = { ...rest, base: plan.base, kind: profile.kind };
+  }
+  return { ok: reasons.length === 0, ticket, worktree, slots: { used: inUse ? inUse.length : null, max, sessions: inUse || [] }, paused, self: selfSid || null, reasons, space: space ? space.name : null, kind: profile.kind };
 }
 
 /** Creates the ticket's worktree (see the header). Any failed step stops it, with what was done so far. */
@@ -289,14 +336,18 @@ export async function prepare(args, deps) {
   if (blocking.length) return { prepared: false, why: blocking.map((r) => r.text).join('; '), check: c, steps };
   const wt = c.worktree;
   const stop = (why) => ({ prepared: false, why, check: c, steps });
+  // TCK-1907: the base branch comes from the profile (main for md-manager, the Fix version's branch for bt-bartender).
+  const baseBranch = wt.base || 'main';
   if (!wt.exists) {
-    const f = git(wt.main, ['fetch', '-q', 'origin', 'main'], deps.gitEnv);
-    if (!f.ok) return stop(`git fetch origin main failed: ${f.err.slice(0, 200)}`);
-    const base = git(wt.main, ['rev-parse', 'origin/main']).out;
-    const add = wt.branchExists ? git(wt.main, ['worktree', 'add', '-q', wt.path, wt.branch], deps.gitEnv) : git(wt.main, ['worktree', 'add', '-q', '--no-track', '-b', wt.branch, wt.path, 'origin/main'], deps.gitEnv);
+    const f = git(wt.main, ['fetch', '-q', 'origin', baseBranch], deps.gitEnv);
+    if (!f.ok) return stop(`git fetch origin ${baseBranch} failed: ${f.err.slice(0, 200)}`);
+    const base = git(wt.main, ['rev-parse', `origin/${baseBranch}`]).out;
+    const add = wt.branchExists ? git(wt.main, ['worktree', 'add', '-q', wt.path, wt.branch], deps.gitEnv) : git(wt.main, ['worktree', 'add', '-q', '--no-track', '-b', wt.branch, wt.path, `origin/${baseBranch}`], deps.gitEnv);
     if (!add.ok) return stop(`git worktree add failed: ${add.err.slice(0, 200)}`);
-    steps.push(wt.branchExists ? `created ${wt.path} on the existing ${wt.branch}` : `created ${wt.path} on ${wt.branch} from origin/main ${base.slice(0, 8)}`);
+    steps.push(wt.branchExists ? `created ${wt.path} on the existing ${wt.branch}` : `created ${wt.path} on ${wt.branch} from origin/${baseBranch} ${base.slice(0, 8)}`);
   }
+  // A bt-bartender worktree has no MCP submodule and no linked packages: it is ready once it exists.
+  if (wt.kind === 'bt-bartender') return { prepared: true, created: !wt.exists, path: wt.path, branch: wt.branch, head: git(wt.path, ['rev-parse', 'HEAD']).out, steps };
   const sub = path.join(wt.path, MCP_DIR);
   const named = git(wt.path, ['config', '--file', '.gitmodules', '--get', `submodule.${MCP_DIR}.path`]);
   if (named.ok && named.out === MCP_DIR && !lexists(path.join(sub, '.git'))) {
@@ -631,6 +682,8 @@ async function selftest() {
   const cfg = path.join(root, 'claude');
   const savedCfg = process.env.CLAUDE_CONFIG_DIR;
   process.env.CLAUDE_CONFIG_DIR = cfg;
+  // TCK-1907: never the real ~/.claude/coord-profiles.json (CLAUDE_CONFIG_DIR above already moves the default path).
+  delete process.env.COORD_PROFILES;
   // The selftest's submodule is a local folder: git refuses file:// submodules unless told.
   const gitEnv = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'protocol.file.allow', GIT_CONFIG_VALUE_0: 'always' };
   const sh = (cwd, ...a) => { const r = git(cwd, a, gitEnv); if (!r.ok) throw new Error(`git ${a.join(' ')}: ${r.err}`); return r.out; };
@@ -678,8 +731,11 @@ async function selftest() {
       const m = /status=([a-z_]+)$/.exec(p);
       if (m) return failList === m[1] ? null : { issues: lists.filter((i) => i.work_status === m[1]) };
       if (p.startsWith('/api/mcp/coordination/inbox?session=')) return pause;
+      if (p === '/api/mcp/backlog/spaces') return spacesList ? { spaces: spacesList } : null;
       return null;
     };
+    // The owner's Jot spaces, as GET /api/mcp/backlog/spaces lists them (TCK-1907); null = the list cannot be read.
+    let spacesList = [{ id: 1, name: 'Noesis', is_default: true }, { id: 3, name: 'Loftware', is_default: false }];
     const live = new Set([101, 102, 106, 107, 108, 109, 110, 200]);
     let agents = [{ pid: 101, sessionId: 'sA-000000', kind: 'interactive', name: 'a' }];
     const deps = { get, agents: () => agents, alive: (pid) => live.has(pid), ps: () => null, configDir: () => cfg, gitEnv, now: () => Date.now() };
@@ -991,6 +1047,67 @@ async function selftest() {
       live.delete(788);
       lists = lists.filter((x) => x.key !== 'TCK-18' && x.key !== 'TCK-19');
     }
+    {
+      // TCK-1907: a Chief runs one space. The Loftware profile uses this same repository as a bt-bartender repository.
+      const profFile = path.join(root, 'coord-profiles.json');
+      // A base branch of its own on the remote, so the worktree's commit proves which branch it came from.
+      sh(other, 'checkout', '-q', '-b', 'dev/14.x.x');
+      write(path.join(other, 'src', 'dev14.ts'), 'export const d = 14;\n');
+      sh(other, 'add', '-A'); sh(other, 'commit', '-q', '-m', 'dev 14'); sh(other, 'push', '-q', 'origin', 'dev/14.x.x');
+      const dev14 = sh(other, 'rev-parse', 'HEAD');
+      sh(other, 'checkout', '-q', 'main');
+      write(profFile, JSON.stringify({ version: 1, hosts: {}, spaces: { Noesis: { kind: 'md-manager', repo, maxSessions: 9 }, Loftware: { kind: 'bt-bartender', repo, maxSessions: 3, fixVersions: [{ names: ['BTO v14.1', 'BTO 12.4'], base: 'dev/14.x.x' }] } } }));
+      const saved = lists;
+      lists = [
+        ...lists,
+        // Rows without a space name: the check matches by space_id alone.
+        { key: 'TCK-30', work_status: 'created', bound_session_id: null, space_id: 3, title: 'BPLAT-555 / PHOENIX-9: Hostile $(calc) & "title"; del *', refs: { jira: [{ key: 'BPLAT-555', fix_versions: ['BTO 12.4'] }, { key: 'PHOENIX-9', fix_versions: [] }] } },
+        { key: 'TCK-31', work_status: 'created', bound_session_id: null, space_id: null, title: 'a Noesis ticket' },
+        { key: 'TCK-32', work_status: 'created', bound_session_id: null, space_id: 3, title: 'BPLAT-556: unknown version', refs: { jira: [{ key: 'BPLAT-556', fix_versions: ['BTO v99'] }] } },
+        { key: 'TCK-33', work_status: 'implementing', bound_session_id: 'sL1-00000', space_id: 3, title: 'BPLAT-557: busy' },
+      ];
+      const savedAgents = agents;
+      agents = [...agents, { pid: 200, sessionId: 'sL1-00000', kind: 'interactive', name: 'loft' }];
+      try {
+        const lf = (ticket, extra = {}) => check({ session: 'chief-0000', ticket, space: 'Loftware', profiles: profFile, ...extra }, deps);
+        const r30 = await lf('TCK-30');
+        eq('space: a Loftware ticket starts in a study worktree named by its first Jira link, from the Fix version\'s base', [r30.ok, r30.kind, r30.worktree.path, r30.worktree.branch, r30.worktree.base], [true, 'bt-bartender', path.join(root, 'repo-BPLAT-555'), 'study/BPLAT-555-hostile-calc-title-del', 'dev/14.x.x']);
+        eq('space: only this space\'s sessions hold its slots (sA of a Noesis ticket does not); the profile\'s limit counts', [r30.slots.used, r30.slots.sessions.map((x) => x.ticket), r30.slots.max], [1, ['TCK-33'], 3]);
+        const r31 = await lf('TCK-31');
+        eq('space: a ticket of another space is refused and gets no worktree plan; without --space nothing changes', [codes(r31), r31.worktree, codes(await check({ ...base, ticket: 'TCK-31', max: 20 }, deps))], [['other-space'], null, []]);
+        eq('space: "default" names the default space: a Loftware ticket is another space then', codes(await check({ ...base, ticket: 'TCK-30', space: 'default' }, deps)).includes('other-space'), true);
+        const byId = await lf('TCK-30', { space: '3' });
+        const byCase = await lf('TCK-30', { space: ' LOFTWARE ' });
+        eq('space: an id or any case names the same space, and its profile comes from the resolved name', [byId.ok, byId.kind, byId.worktree.branch, byId.space, byCase.kind, byCase.slots.max], [true, 'bt-bartender', 'study/BPLAT-555-hostile-calc-title-del', 'Loftware', 'bt-bartender', 3]);
+        const rd = await lf('TCK-31', { space: 'default' });
+        eq('space: "default" resolves to the default space by name, so its own profile counts', [codes(rd).includes('other-space'), rd.kind, rd.slots.max, rd.space, rd.worktree.branch], [false, 'md-manager', 9, 'Noesis', 'loop/tck-31']);
+        const nowhere = await lf('TCK-30', { space: 'Nowhere' });
+        spacesList = null;
+        const unread = await lf('TCK-30');
+        spacesList = [{ id: 1, name: 'Noesis', is_default: true }, { id: 3, name: 'Loftware', is_default: false }];
+        eq('space: a space the owner does not have, or a spaces list that cannot be read, stops the check', [nowhere.ok, codes(nowhere), unread.ok, codes(unread)], [false, ['space'], false, ['space']]);
+        writeRecord({ ticket: 'TCK-97', sessionId: null, pid: 109, startedAt: new Date().toISOString() });
+        try {
+          eq('space: a start record whose ticket is not on the board still holds a slot, as before', (await lf('TCK-30')).slots.sessions.map((x) => x.ticket).sort(), ['TCK-33', 'TCK-97']);
+        } finally {
+          fs.rmSync(path.join(startedDir(), 'TCK-97.json'), { force: true });
+        }
+        const r32 = await lf('TCK-32');
+        eq('space: a Fix version not in the table is a reason (the Chief\'s card); --base answers it; --fix-version names one', [codes(r32), (await lf('TCK-32', { base: 'main' })).worktree.base, (await lf('TCK-32', { fixVersion: 'BTO v14.1' })).worktree.base], [['fix-version'], 'main', 'dev/14.x.x']);
+        eq('space: --max still wins over the profile', (await lf('TCK-30', { max: 1 })).reasons.map((x) => x.code), ['limit']);
+        const p30 = await prepare({ session: 'chief-0000', ticket: 'TCK-30', space: 'Loftware', profiles: profFile }, deps);
+        const w30 = path.join(root, 'repo-BPLAT-555');
+        eq('space: prepare makes the study worktree from origin/<base>, without the MCP submodule or the linked packages', [p30.prepared, p30.branch, sh(w30, 'branch', '--show-current'), sh(w30, 'rev-parse', 'HEAD') === dev14, fs.existsSync(path.join(w30, MCP_DIR, '.git')), lexists(path.join(w30, 'node_modules')), lexists(path.join(w30, '.env'))], [true, 'study/BPLAT-555-hostile-calc-title-del', 'study/BPLAT-555-hostile-calc-title-del', true, false, false, false]);
+        const missingProfiles = await lf('TCK-30', { profiles: path.join(root, 'missing-dir', 'x.json') });
+        eq('space: a missing profiles file is no reason: the space is md-manager, as before', [codes(missingProfiles).includes('profiles'), missingProfiles.kind], [false, 'md-manager']);
+        write(path.join(root, 'broken-profiles.json'), '{');
+        eq('space: with --space, a profiles file that does not parse is a reason; without --space it is not read', [codes(await lf('TCK-30', { profiles: path.join(root, 'broken-profiles.json') })).includes('profiles'), codes(await check({ ...base, ticket: 'TCK-1', profiles: path.join(root, 'broken-profiles.json') }, deps)).includes('profiles')], [true, false]);
+        eq('args: --space, --fix-version, --base and their refusals', [parseArgs(['check', '--space', 'Loftware', '--fix-version', 'BTO 12.4', '--base', 'dev/14.x.x']).base, ...[['--space', ''], ['--base', '../x'], ['--base', '-x'], ['--fix-version', ' ']].map((a) => { try { parseArgs(['check', ...a]); return 'ok'; } catch { return 'refused'; } })], ['dev/14.x.x', 'refused', 'refused', 'refused', 'refused']);
+      } finally {
+        lists = saved;
+        agents = savedAgents;
+      }
+    }
 
     // Pending starts hold a slot, and the same ticket is never started twice.
     r = await check(sargs('TCK-11'), sd);
@@ -1146,12 +1263,17 @@ function parseArgs(argv) {
     else if (a === '--prompt') { args.prompt = val(); if (!promptOk(args.prompt)) throw new Error('--prompt needs one line of 1 to 300 characters'); }
     else if (a === '--self-pid') { args.selfPid = Number(val()); if (!Number.isInteger(args.selfPid) || args.selfPid <= 0) throw new Error('--self-pid needs a process id'); }
     else if (a === '--max') { args.max = Number(val()); if (!Number.isInteger(args.max) || args.max < 1 || args.max > 20) throw new Error('--max needs a whole number from 1 to 20'); }
+    // TCK-1907: the Chief's space, a Fix version the ticket's links do not hold, the owner's base branch, the profiles file.
+    else if (a === '--space') { args.space = val().trim(); if (!args.space || args.space.length > 60 || /[\u0000-\u001f\u007f]/.test(args.space)) throw new Error('--space needs a space name, id or "default"'); }
+    else if (a === '--fix-version') { args.fixVersion = val().trim(); if (!args.fixVersion || args.fixVersion.length > 100) throw new Error('--fix-version needs a version name'); }
+    else if (a === '--base') { args.base = val().trim(); if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/.test(args.base) || args.base.includes('..')) throw new Error('--base needs a branch name'); }
+    else if (a === '--profiles') args.profiles = val();
     else throw new Error(`unknown argument ${a}`);
   }
   return args;
 }
 
-const USAGE = 'usage: coord-start.mjs check --ticket TCK-<n> [--repo <main checkout>] [--max <n>] [--self-pid <pid> | --session <id>] [--agents <file>] [--json] [--prove-read-only] | prepare --ticket TCK-<n> [same options] [--json] | start --ticket TCK-<n> [same options] [--prompt <one line>] [--json] | list [--json] [--prove-read-only] | --selftest';
+const USAGE = 'usage: coord-start.mjs check --ticket TCK-<n> [--repo <main checkout>] [--max <n>] [--self-pid <pid> | --session <id>] [--space <name>] [--fix-version <v>] [--base <branch>] [--agents <file>] [--json] [--prove-read-only] | prepare --ticket TCK-<n> [same options] [--json] | start --ticket TCK-<n> [same options] [--prompt <one line>] [--json] | list [--json] [--prove-read-only] | --selftest';
 const COMMANDS = { check, prepare, start, list };
 const READ_ONLY = ['check', 'list'];
 
