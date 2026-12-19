@@ -55,6 +55,33 @@ describe('computeMachineLabel', () => {
   });
 });
 
+describe('TCK-1907: the refs client methods: method, path and body', () => {
+  const realFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  it('add posts to /refs and remove posts to /refs/remove, with the key encoded', async () => {
+    const seen: Array<[string, unknown]> = [];
+    globalThis.fetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      seen.push([`${init?.method} ${String(url)}`, typeof init?.body === 'string' ? JSON.parse(init.body) : undefined]);
+      return new Response('{"refs":{"jira":[],"notes":[]}}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+    const { NoesisClient } = await import('../src/api/NoesisClient.js');
+    const c = new NoesisClient('https://example.test', 'noe_x');
+    expect(await c.backlogAddRefs('TCK-5', { jira: [{ key: 'BPLAT-1' }], notes: [7] })).toEqual({ refs: { jira: [], notes: [] } });
+    await c.backlogRemoveRefs('TCK-5', { jira: ['BPLAT-1'], notes: [] });
+    await c.backlogAddRefs('TCK-5/../x?y#z', { jira: [{ key: 'BPLAT-1' }] });
+    await c.backlogRemoveRefs('TCK-5/../x?y#z', { jira: [], notes: [7] });
+    expect(seen).toEqual([
+      ['POST https://example.test/api/mcp/backlog/issues/TCK-5/refs', { jira: [{ key: 'BPLAT-1' }], notes: [7] }],
+      ['POST https://example.test/api/mcp/backlog/issues/TCK-5/refs/remove', { jira: ['BPLAT-1'], notes: [] }],
+      ['POST https://example.test/api/mcp/backlog/issues/TCK-5%2F..%2Fx%3Fy%23z/refs', { jira: [{ key: 'BPLAT-1' }] }],
+      ['POST https://example.test/api/mcp/backlog/issues/TCK-5%2F..%2Fx%3Fy%23z/refs/remove', { jira: [], notes: [7] }],
+    ]);
+  });
+});
+
 type Handler = (args: Record<string, unknown>) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
 
 describe('ticket tools → client', () => {
@@ -249,6 +276,73 @@ describe('ticket tools → client', () => {
     expect(comps.safeParse({ key: 'TCK-5', components: Array.from({ length: 9 }, (_, i) => `P${i}`) }).success).toBe(false);
     expect(comps.safeParse({ key: 'TCK-5', components: ['x'.repeat(41)] }).success).toBe(false);
     expect(comps.safeParse({ key: 'TCK-5', components: ['x'.repeat(40)] }).success).toBe(true);
+  });
+
+  it('TCK-1907: backlog_refs adds and removes Jira and note links, needs no session, and sends what the server needs', async () => {
+    delete process.env.CLAUDE_CODE_SESSION_ID;
+    reply = { refs: { jira: [{ key: 'BPLAT-1', title: 'A', url: null, status: null, fix_versions: [] }], notes: [] } };
+    const added = await run('backlog_refs', {
+      key: 'TCK-5',
+      action: 'add',
+      jira: ['BPLAT-1', { key: 'IDEA-22', title: 'Idea', url: 'https://corp.atlassian.net/browse/IDEA-22', status: 'Open', fix_versions: ['BTO v14.1', 'BTO 12.4'] }],
+      notes: [4950],
+    });
+    await run('backlog_refs', { key: 'TCK-5', action: 'add', jira: ['BPLAT-1'] });
+    await run('backlog_refs', { key: 'TCK-5', action: 'remove', jira: ['BPLAT-1', { key: 'IDEA-22' }] });
+    await run('backlog_refs', { key: 'TCK-5', action: 'remove', notes: [4950] });
+    // Notes only: the contract's body always carries jira, here empty.
+    await run('backlog_refs', { key: 'TCK-5', action: 'add', notes: [4950] });
+    expect(calls).toEqual([
+      ['backlogAddRefs', 'TCK-5', { jira: [{ key: 'BPLAT-1' }, { key: 'IDEA-22', title: 'Idea', url: 'https://corp.atlassian.net/browse/IDEA-22', status: 'Open', fix_versions: ['BTO v14.1', 'BTO 12.4'] }], notes: [4950] }],
+      ['backlogAddRefs', 'TCK-5', { jira: [{ key: 'BPLAT-1' }] }],
+      ['backlogRemoveRefs', 'TCK-5', { jira: ['BPLAT-1', 'IDEA-22'], notes: [] }],
+      ['backlogRemoveRefs', 'TCK-5', { jira: [], notes: [4950] }],
+      ['backlogAddRefs', 'TCK-5', { jira: [], notes: [4950] }],
+    ]);
+    // The server's answer comes back as it is.
+    expect(JSON.parse(added.content[0].text)).toEqual(reply);
+    // Nothing to add or remove: an error, and no request.
+    calls.length = 0;
+    for (const args of [{ key: 'TCK-5', action: 'add' }, { key: 'TCK-5', action: 'remove', jira: [], notes: [] }]) {
+      const res = await run('backlog_refs', args);
+      expect([res.isError, res.content[0].text]).toEqual([true, 'Backlog tool failed: Give jira, notes or both']);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it('TCK-1907: backlog_refs refuses a malformed Jira key, a url that is not https:, a bad note id and more than 20 of a kind', () => {
+    const refs = z.object(schemas.get('backlog_refs')!);
+    const ok = (extra: Record<string, unknown>) => refs.safeParse({ key: 'TCK-5', action: 'add', ...extra }).success;
+    // Keys: a capital letter, then 1 to 15 capitals or digits, a hyphen, 1 to 9 digits.
+    for (const k of ['BPLAT-1', 'A1-1', 'IDEA-123456789', `A${'B'.repeat(15)}-1`]) expect([k, ok({ jira: [k] })]).toEqual([k, true]);
+    for (const k of ['bplat-1', 'B-1', '1A-1', 'BPLAT-', 'BPLAT-1234567890', `A${'B'.repeat(16)}-1`, 'BPLAT_1', ' BPLAT-1', 'BPLAT-1 ', 'BPLAT-1\u0000', 'ＢＰ-1', 'BPLAT-1\n', 'X\nBPLAT-1', 'BPLAT-1\nrm', 'BPLAT1', 'BPLAT--1', 'BPLAT-1-2']) expect([k, ok({ jira: [k] })]).toEqual([k, false]);
+    expect(ok({ jira: [{ key: 'bplat-1' }] })).toBe(false);
+    // A Jira link object needs its key.
+    expect(ok({ jira: [{ title: 'x' }] })).toBe(false);
+    expect(ok({ jira: [{ key: 'BPLAT-1', title: 'x' }] })).toBe(true);
+    // url: https: only.
+    expect(ok({ jira: [{ key: 'BPLAT-1', url: 'https://corp.atlassian.net/browse/BPLAT-1' }] })).toBe(true);
+    for (const url of ['http://corp.atlassian.net/browse/BPLAT-1', 'javascript:alert(1)', 'data:text/html,x', 'not a url', '//corp.atlassian.net/x', 'https://', 'https:']) expect([url, ok({ jira: [{ key: 'BPLAT-1', url }] })]).toEqual([url, false]);
+    // A Jira link object has only the known fields.
+    expect(ok({ jira: [{ key: 'BPLAT-1', owner: 'x' }] })).toBe(false);
+    // Note ids: whole numbers from 1 to 2^31 - 1.
+    expect(ok({ notes: [1, 2147483647] })).toBe(true);
+    for (const n of [0, -1, 2147483648, 1.5, '7']) expect([n, ok({ notes: [n] })]).toEqual([n, false]);
+    // At most 20 of each kind.
+    const keys = (n: number) => Array.from({ length: n }, (_, i) => `BPLAT-${i + 1}`);
+    const ids = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
+    expect([ok({ jira: keys(20), notes: ids(20) }), ok({ jira: keys(21) }), ok({ notes: ids(21) })]).toEqual([true, false, false]);
+    expect(refs.safeParse({ key: 'TCK-5', action: 'replace', jira: ['BPLAT-1'] }).success).toBe(false);
+  });
+
+  it('TCK-1907: backlog_get returns the refs the server sends, keyed and listed', async () => {
+    const issue = { key: 'TCK-5', title: 'x', pictures: [], refs: { jira: [{ key: 'BPLAT-1', title: 'A', url: 'https://corp.atlassian.net/browse/BPLAT-1', status: 'Open', fix_versions: ['BTO v14.1'] }], notes: [{ id: 4950, title: 'BPLAT-1 study' }] } };
+    reply = issue;
+    const keyed = await run('backlog_get', { key: 'TCK-5', images: false });
+    expect(JSON.parse(keyed.content[0].text).refs).toEqual(issue.refs);
+    reply = { issues: [issue], counts: {} };
+    const listed = await run('backlog_get', {});
+    expect(JSON.parse(listed.content[0].text).issues[0].refs).toEqual(issue.refs);
   });
 
   it('TCK-1845: backlog_set_gut sends the caller, the text, the kind and the difficulty', async () => {

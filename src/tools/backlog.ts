@@ -46,6 +46,32 @@ const CLAUDE_STATUS_ENUM = z.enum([
   'planning', 'ready_to_implement', 'implementing', 'iterating', 'ready_to_merge', 'deploying', 'shipped',
 ]);
 
+/** A Jira issue key, as AC5.1 of TCK-1907 states it: BPLAT-123, IDEA-7. */
+export const JIRA_KEY_RE = /^[A-Z][A-Z0-9]{1,15}-[0-9]{1,9}$/;
+/** The most links of one kind a ticket holds (TCK-1907). */
+export const MAX_REFS = 20;
+const JIRA_KEY = z.string().regex(JIRA_KEY_RE, 'a Jira key looks like BPLAT-123: capital letters and digits, a hyphen, a number');
+const HTTPS_URL = z
+  .string()
+  .max(2000)
+  .refine((u) => {
+    try {
+      return new URL(u).protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }, 'url must be an https: address');
+const JIRA_REF = z
+  .object({
+    key: JIRA_KEY,
+    title: z.string().max(300).optional(),
+    url: HTTPS_URL.optional(),
+    status: z.string().max(60).optional(),
+    fix_versions: z.array(z.string().max(60)).max(MAX_REFS).optional(),
+  })
+  .strict();
+const NOTE_ID = z.number().int().min(1).max(2147483647);
+
 /** A Jot space as a tool names it (2.22.0): its id, its name (case does not matter) or "default". */
 const SPACE_REF = z
   .union([z.string().min(1).max(60), z.number().int().positive()])
@@ -135,7 +161,7 @@ function errText(e: unknown): { content: Array<{ type: 'text'; text: string }>; 
 export function registerBacklogTools(server: McpServer, client: NoesisClient): void {
   server.tool(
     'backlog_get',
-    'Read the Backlog: without a key, list issues (+ per-stage counts and open_question_count, optionally filtered by stage, status, Jot space or a text query; each issue carries space_id and space, the name of its Jot space; with no space filter every space is listed); with a key (TCK-<n>), the full issue including its components, the tickets linked to it (links: key, title, headline, work_status), increments, open owner questions, and the bounded message thread (questions + answers linked via answered_by_message_id — what RESOLVE reads). A ticket\'s pictures (screenshots the owner pasted or attached) follow the JSON as images, each after a line saying where it appears; look at them, they are part of the request.',
+    'Read the Backlog: without a key, list issues (+ per-stage counts and open_question_count, optionally filtered by stage, status, Jot space or a text query; each issue carries space_id and space, the name of its Jot space, and refs, its Jira and note links: refs.jira [{ key, title, url, status, fix_versions }] with the primary Jira key first, refs.notes [{ id, title }]; with no space filter every space is listed); with a key (TCK-<n>), the full issue including its refs, its components, the tickets linked to it (links: key, title, headline, work_status), increments, open owner questions, and the bounded message thread (questions + answers linked via answered_by_message_id — what RESOLVE reads). A ticket\'s pictures (screenshots the owner pasted or attached) follow the JSON as images, each after a line saying where it appears; look at them, they are part of the request.',
     {
       key: z.string().optional().describe('Issue key like TCK-7 (omit to list)'),
       stage: STAGE_ENUM.optional().describe('List filter: only this stage'),
@@ -584,6 +610,37 @@ export function registerBacklogTools(server: McpServer, client: NoesisClient): v
     async (args) => {
       try {
         return jsonText(args.unlink ? await client.backlogUnlink(args.key, args.other) : await client.backlogLink(args.key, args.other, args.first));
+      } catch (e) {
+        return errText(e);
+      }
+    }
+  );
+
+  // TCK-1907: a ticket's Jira and note links (its refs). Bookkeeping like backlog_link: any stage, no binding.
+  server.tool(
+    'backlog_refs',
+    `Link Jira issues and Noesis notes to a Jot ticket (action add), or remove such links (action remove). A Jira key looks like BPLAT-123; with add, a Jira link may also carry its title, url (https: only), status and fix_versions, and adding a key again refreshes those. A note is given by its id and must be the user's. A ticket holds at most ${MAX_REFS} Jira links and ${MAX_REFS} note links; its first Jira link is its primary Jira key. Works in every stage, a shipped ticket too, and needs no binding. Answers { refs: { jira: [{ key, title, url, status, fix_versions }], notes: [{ id, title }] } }, the ticket's links after the change; backlog_get shows the same refs on the ticket. Errors: VALIDATION (a malformed key, a url that is not https:, more than ${MAX_REFS}), NOT_FOUND (the ticket or a note is not the user's).`,
+    {
+      key: z.string().describe('Ticket key like TCK-7'),
+      action: z.enum(['add', 'remove']),
+      jira: z
+        .array(z.union([JIRA_KEY, JIRA_REF]))
+        .max(MAX_REFS)
+        .optional()
+        .describe('Jira keys like "BPLAT-123", or with add objects { key, title?, url?, status?, fix_versions? }'),
+      notes: z.array(NOTE_ID).max(MAX_REFS).optional().describe('Note ids'),
+    },
+    async (args) => {
+      try {
+        const jira = args.jira ?? [];
+        const notes = args.notes ?? [];
+        if (!jira.length && !notes.length) return errText(new Error('Give jira, notes or both'));
+        if (args.action === 'add') {
+          const body: Record<string, unknown> = { jira: jira.map((j) => (typeof j === 'string' ? { key: j } : j)) };
+          if (notes.length) body.notes = notes;
+          return jsonText(await client.backlogAddRefs(args.key, body));
+        }
+        return jsonText(await client.backlogRemoveRefs(args.key, { jira: jira.map((j) => (typeof j === 'string' ? j : j.key)), notes }));
       } catch (e) {
         return errText(e);
       }

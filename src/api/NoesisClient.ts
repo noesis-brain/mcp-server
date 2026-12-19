@@ -1789,6 +1789,16 @@ export class NoesisClient {
     return this.requestWithCode('DELETE', `/api/mcp/backlog/issues/${encodeURIComponent(key)}/links/${encodeURIComponent(other)}`);
   }
 
+  /** TCK-1907: adds or refreshes a ticket's Jira and note links; removes none. Answers the ticket's refs. */
+  async backlogAddRefs(key: string, body: Record<string, unknown>): Promise<any> {
+    return this.requestWithCode('POST', `/api/mcp/backlog/issues/${encodeURIComponent(key)}/refs`, body);
+  }
+
+  /** TCK-1907: removes the given Jira keys and note ids from a ticket's links. Answers the ticket's refs. */
+  async backlogRemoveRefs(key: string, body: { jira: string[]; notes: number[] }): Promise<any> {
+    return this.requestWithCode('POST', `/api/mcp/backlog/issues/${encodeURIComponent(key)}/refs/remove`, body);
+  }
+
   // ── Chief of Staff (TCK-1890): /api/mcp/coordination. Owner gates have no method here. ──
 
   /** Record a judgment call or an owner-gate decision; the server computes the level and the outcome. */
