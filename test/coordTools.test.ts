@@ -1036,7 +1036,7 @@ describe('the /noesis-chief skill ships in this package (TCK-1890)', () => {
     const lines = template.split('\n');
     for (const line of [
       "description: Run the Chief of Staff (TCK-1890) — the coordinator for parallel Claude Code sessions that build Noesis Jot tickets. It reads the Jot board and the running sessions, scans every ticket worktree for conflicts, applies the mechanical rules itself (messages, MCP versions), records its judgment calls for the owner's review, and sends the decisions that need the owner to the Chief view on the Jot page as Decision Cards checked by cold readers. Use when the user says '/noesis-chief', 'chief of staff', 'run the chief', 'coordinate my sessions', 'check my sessions for conflicts', 'which ticket should ship first', 'what is waiting for me', 'what blocks my sessions', 'what should I start next', or 'chief watch'. It also starts and watches a Claude Code session for each ticket the owner hands it (TCK-1974). Use it when the user says '/noesis-chief start TCK-1968 TCK-1969', 'start these tickets' or 'start sessions for TCK-…'. Use it too when the user names tickets in words, such as 'fix the recently found bugs'.",
-      "argument-hint: \"[watch | close | start <ticket keys or words>] [--repo <main checkout>]\"",
+      "argument-hint: \"[watch | close | start <ticket keys or words>] [--space <Jot space>] [--repo <main checkout>]\"",
       "The Chief view's Up next shows this order. A pick is a suggestion: you start only the tickets the owner hands you (step 5b).",
       "- Start no session (step 5b needs the server's `start` category): list the start queue in the report instead. In this mode the queue does not count as in flight (Watch mode), because nothing starts from it.",
       "After every pass, while a ticket is active or anything is in flight, start the watcher as a background task (the Bash tool's",
@@ -1092,7 +1092,9 @@ describe('the scan watcher ships in this package (TCK-1890)', () => {
     expect('WAKE_LINE' in mod).toBe(false);
     expect(mod.parseArgs(['--wake', '--chief-pid', '42', '--repo', '/r'])).toMatchObject({ wake: true, chiefPid: 42, repo: '/r' });
     expect(template).toContain('`ScheduleWakeup` with 1800 seconds and the prompt `/noesis-chief watch`');
-    expect(template).toContain('S=<repo>/md-manager-mcp-server/scripts\nnode $S/coord-watch.mjs --wake --chief-pid $PPID --repo <repo>');
+    // TCK-1907: ${CLAUDE_PID:-$PPID}, because in Git Bash on Windows $PPID is 1 and coord-watch refuses --chief-pid 1.
+    expect(template).toContain('S=<repo>/md-manager-mcp-server/scripts   # a bt-bartender space: S as in Spaces and PCs\nnode $S/coord-watch.mjs --wake --chief-pid ${CLAUDE_PID:-$PPID} --repo <repo>');
+    expect(template).not.toMatch(/--(chief|self)-pid \$PPID/);
     expect(template).toContain("(the Bash tool's\n`run_in_background`)");
     expect(template).not.toContain('coord-watch.mjs --start');
     expect(template).toContain('There is no scan watcher in this mode: use only the `ScheduleWakeup` wake of Watch mode.');
@@ -1106,7 +1108,9 @@ describe('the scan watcher ships in this package (TCK-1890)', () => {
       "- The report's Ship order part comes from the scan's C1 lines, because `coord_leases` needs the server.",
       "`components`. A Planning ticket with no session bound also waits to start, so step 5 ranks it\nwith these fields.",
       "(the list gives only `link_count`: read the ticket's `links[].first` with `mcp__noesis__backlog_get` and its key).",
-      "`$PPID` in the Bash tool is this session's Claude Code process. The watcher types nothing into any terminal (TCK-2000).",
+      "`${CLAUDE_PID:-$PPID}` is this session's Claude Code process: Claude Code sets `CLAUDE_PID`, and on macOS `$PPID` of",
+      "the Bash tool is the same process. In Git Bash on Windows `$PPID` is 1, so never pass `$PPID` alone there (TCK-1907).",
+      "The watcher types nothing into any terminal (TCK-2000).",
       "It saves what it saw in `~/.claude/coord/watch-state.json`, so the watcher you start after each pass wakes you at\nonce for a change made while none ran.",
       "`priority`, `size`, `created_at`, `refined_text`, `refined_at`, `open_question_count`,",
     ]) expect(template).toContain(sentence);
@@ -1140,7 +1144,8 @@ describe('the scan watcher ships in this package (TCK-1890)', () => {
     expect(step0).toContain('`coord_decide` with\n   `category: "other"`');
     expect(step0).toContain('Then call `coord_message` with `kind: "continue"`, `as_chief: true`');
     expect(step0).toContain('When `coord_decide` answers `CARD_REQUIRED`, send no continue: name the restarted\n   sessions under Needs you in the report, and the owner presses Continue all.');
-    expect(step0).toContain('Send no continue for any other reason,\n   and send a pause only when the owner asks for one.');
+    // TCK-1907: the owner may also ask for a pause or a continue in the Chiefs channel, for this space only.
+    expect(step0).toContain("Send no continue for any other reason\n   than this one or the owner's own post in the Chiefs channel, and send a pause only when the owner asks for one (on\n   the Chief view, or in a Chiefs channel post). Both are for your own space only (TCK-1907).");
     expect(step0).toContain('"Chief of Staff: the pause has ended (Continue all). Go on with your\nnext step."');
     // The judgment comes before the continue.
     expect(step0.indexOf('`coord_decide` with')).toBeLessThan(step0.indexOf('`kind: "continue"`'));
