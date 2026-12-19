@@ -3156,3 +3156,204 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
     expect(fs.existsSync(planPath(home))).toBe(true);
   });
 });
+
+describe('TCK-1907: a ticket of a bt-bartender space', () => {
+  const SPACES = { spaces: [{ id: 1, name: 'Noesis', is_default: true }, { id: 3, name: 'Loftware', is_default: false }] };
+  let profiles = '';
+  let spacesStatus = 200;
+  beforeAll(() => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'tck-profiles-'));
+    homes.push(d);
+    profiles = path.join(d, 'coord-profiles.json');
+    fs.writeFileSync(profiles, JSON.stringify({ version: 1, hosts: {}, spaces: { Noesis: { kind: 'md-manager' }, Loftware: { kind: 'bt-bartender', repo: '/w/bt', maxSessions: 4, fixVersions: [] }, Plain: {} } }));
+  });
+  beforeEach(() => {
+    spacesStatus = 200;
+    requests.length = 0;
+    respond = (_m, url) => {
+      if (url === '/api/mcp/backlog/spaces') return spacesStatus === 200 ? { status: 200, body: SPACES } : { status: spacesStatus, body: {} };
+      if (url === '/api/mcp/coordination/sessions/heartbeat') return { status: 200, body: { session: {} } };
+      return { status: 200, body: { issue: {} } };
+    };
+  });
+  const issue = (over: Record<string, unknown> = {}) => ({ key: 'TCK-30', work_status: 'implementing', bound_session_id: BOUND_SID, bound_machine: 'win', space_id: 3, ...over });
+  const toolPayload = (it: Record<string, unknown>, tool = 'mcp__noesis__backlog_bind') => ({ hook_event_name: 'PostToolUse', tool_name: tool, tool_response: [{ type: 'text', text: JSON.stringify({ issue: it }) }], cwd: '/tmp' });
+  const env = (extra: Record<string, string | undefined> = {}) => ({ COORD_PROFILES: profiles, ...extra });
+  const bash = (command: string, cwd = '/tmp') => ({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd });
+  const denied = (r: Run) => r.json?.hookSpecificOutput?.permissionDecision === 'deny';
+  const spacesCalls = () => requests.filter((r) => r.url === '/api/mcp/backlog/spaces').length;
+  const BT = { key: 'TCK-30', status: 'implementing', bound_session_id: BOUND_SID, space_id: 3, kind: 'bt-bartender' };
+
+  it("a binding stores the ticket's space and its profile kind, and asks the server once per ticket and space", async () => {
+    const home = sandbox();
+    await run(home, toolPayload(issue()), env());
+    expect(readCacheFile(home)).toMatchObject({ key: 'TCK-30', space_id: 3, kind: 'bt-bartender' });
+    expect(spacesCalls()).toBe(1);
+    requests.length = 0;
+    await run(home, toolPayload(issue({ work_status: 'iterating' }), 'mcp__noesis__backlog_set_status'), env());
+    expect([spacesCalls(), readCacheFile(home).kind, readCacheFile(home).status]).toEqual([0, 'bt-bartender', 'iterating']);
+    // Moved to another space: read again.
+    await run(home, toolPayload(issue({ space_id: null })), env());
+    expect([spacesCalls(), readCacheFile(home).kind]).toEqual([1, 'md-manager']);
+    // A space the file lists without a kind is md-manager; one it does not list too.
+    const other = sandbox();
+    respond = (_m, url) => (url === '/api/mcp/backlog/spaces' ? { status: 200, body: { spaces: [{ id: 1, name: 'Noesis', is_default: true }, { id: 9, name: 'Plain', is_default: false }] } } : { status: 200, body: { issue: {} } });
+    await run(other, toolPayload(issue({ space_id: 9 })), env());
+    expect(readCacheFile(other).kind).toBe('md-manager');
+  });
+
+  it('without a bt-bartender space in the profiles file the server is never asked, and the kind is md-manager', async () => {
+    const home = sandbox();
+    await run(home, toolPayload(issue()), env({ COORD_PROFILES: path.join(home, 'none.json') }));
+    expect([readCacheFile(home).kind, spacesCalls()]).toEqual(['md-manager', 0]);
+  });
+
+  it('a push, a merge into a branch that is not a study branch and any gh pr are refused; other git work is not', async () => {
+    const home = sandbox();
+    seed(home, BT);
+    const study = gitRepo('git@github.com:corp/bt.git', 'study/BPLAT-555-x');
+    const base = gitRepo('git@github.com:corp/bt.git', 'dev/14.x.x');
+    for (const cmd of ['git push origin HEAD', `git -C ${study} push`, 'NOESIS_TICKET=none git push', 'gh pr create --fill', 'gh pr view 12', 'gh -R corp/bt pr merge 3', `cd ${base} && git merge study/BPLAT-555-x`, `git commit -m x && git push`]) {
+      const r = await run(home, bash(cmd, study), env());
+      expect(denied(r), cmd).toBe(true);
+      expect(r.json.hookSpecificOutput.permissionDecisionReason, cmd).toContain('Refused (TCK-1907)');
+    }
+    for (const cmd of ['git commit -m fix', 'git merge dev/14.x.x', 'git push --dry-run origin HEAD', 'gh issue view 3', 'git status', 'echo gh pr is refused here']) {
+      expect(denied(await run(home, bash(cmd, study), env())), cmd).toBe(false);
+    }
+    // gh run with the company account's token, through env or command, or with --repo before pr.
+    for (const cmd of ['GH_TOKEN=$T gh pr create --fill', 'env GH_TOKEN=x gh pr create', 'command gh pr view 3', 'gh --repo corp/bt pr create', 'gh --hostname github.com pr list']) {
+      const r = await run(home, bash(cmd, study), env());
+      expect(denied(r), cmd).toBe(true);
+    }
+    // The Windows PC's PowerShell tool is refused the same way.
+    for (const cmd of ['git push origin HEAD', 'gh pr create --fill']) {
+      const r = await run(home, { hook_event_name: 'PreToolUse', tool_name: 'PowerShell', tool_input: { command: cmd }, cwd: study }, env());
+      expect(denied(r), `PowerShell: ${cmd}`).toBe(true);
+    }
+  });
+
+  it('in a listed repository, the commit note says there is no "Ticket:" line and no push', async () => {
+    const remote = 'git@github.com:corp/listed.git';
+    const dir = gitRepo(remote, 'study/BPLAT-9-x');
+    const home = sandbox({ enabled: true, repos: [{ remote }] });
+    seed(home, BT);
+    const r = await run(home, bash('git commit -m fix', dir), env());
+    expect(denied(r)).toBe(false);
+    expect(r.ctx).toContain('it carries no "Ticket:" line, and it is never pushed');
+    expect(r.ctx).not.toContain('it will carry the trailer');
+  });
+
+  it("an md-manager ticket's push is not refused by this rule, and nothing is refused with the hook off", async () => {
+    const home = sandbox();
+    seed(home, { ...BT, key: 'TCK-31', space_id: null, kind: 'md-manager' });
+    expect(denied(await run(home, bash('git push origin HEAD'), env()))).toBe(false);
+    const bt = sandbox();
+    seed(bt, BT);
+    expect(denied(await run(bt, bash('git push origin HEAD'), env({ TCK_SESSION_HOOK: 'off' })))).toBe(false);
+  });
+
+  it('a binding whose space could not be read asks again at the next Bash call', async () => {
+    const home = sandbox();
+    spacesStatus = 500;
+    await run(home, toolPayload(issue()), env());
+    expect(readCacheFile(home).kind).toBeUndefined();
+    spacesStatus = 200;
+    expect(denied(await run(home, bash('git push origin HEAD'), env()))).toBe(true);
+    expect(readCacheFile(home).kind).toBe('bt-bartender');
+    // A reply with no spaces list counts as unread too: no kind is stored, and the next Bash call asks again.
+    const again = sandbox();
+    respond = (_m, url) => (url === '/api/mcp/backlog/spaces' ? { status: 200, body: {} } : { status: 200, body: { issue: {} } });
+    await run(again, toolPayload(issue()), env());
+    expect(readCacheFile(again).kind).toBeUndefined();
+    respond = (_m, url) => (url === '/api/mcp/backlog/spaces' ? { status: 200, body: SPACES } : { status: 200, body: { issue: {} } });
+    expect(denied(await run(again, bash('git push origin HEAD'), env()))).toBe(true);
+    // A prompt asks again too, so the ship text fits the ticket.
+    const viaPrompt = sandbox();
+    seed(viaPrompt, { ...BT, kind: undefined });
+    const p = await run(viaPrompt, { hook_event_name: 'UserPromptSubmit', prompt: 'ship it', cwd: '/tmp' }, env());
+    expect(p.ctx).toContain('never merge and never push');
+    expect(readCacheFile(viaPrompt).kind).toBe('bt-bartender');
+  });
+
+  it('a ticket moved to another space on the Jot page has its kind read again', async () => {
+    const home = sandbox();
+    seed(home, { ...BT, checkedAt: 0 }); // stale: the next prompt re-reads the ticket
+    respond = (_m, url) => {
+      if (url === '/api/mcp/backlog/spaces') return { status: 200, body: SPACES };
+      if (url.startsWith('/api/mcp/backlog/issues/TCK-30')) return { status: 200, body: { issue: { key: 'TCK-30', work_status: 'implementing', bound_session_id: BOUND_SID, bound_machine: 'win', space_id: null } } };
+      return { status: 200, body: { issue: {} } };
+    };
+    await run(home, { hook_event_name: 'UserPromptSubmit', prompt: 'continue', cwd: '/tmp' }, env());
+    expect(readCacheFile(home)).toMatchObject({ space_id: null, kind: 'md-manager' });
+    expect(denied(await run(home, bash('git push origin HEAD'), env()))).toBe(false);
+    // The re-read after an approved plan's failed status step takes the new space too (and forgets the old kind).
+    const plan = sandbox();
+    seed(plan, { ...BT, status: 'planning' });
+    respond = (m, url) => {
+      if (m === 'POST' && url.endsWith('/status')) return { status: 500, body: {} };
+      if (url.startsWith('/api/mcp/backlog/issues/TCK-30')) return { status: 200, body: { issue: { key: 'TCK-30', work_status: 'planning', bound_session_id: BOUND_SID, bound_machine: 'win', space_id: null } } };
+      return { status: 200, body: { issue: {} } };
+    };
+    await run(plan, { hook_event_name: 'PostToolUse', tool_name: 'ExitPlanMode', cwd: '/tmp' }, env());
+    const after = readCacheFile(plan);
+    expect([after.space_id, 'kind' in after]).toEqual([null, false]);
+  });
+
+  it('the ship texts say: never merge and never push', async () => {
+    const home = sandbox();
+    seed(home, BT);
+    const r = await run(home, { hook_event_name: 'UserPromptSubmit', prompt: 'ship it', cwd: '/tmp' }, env());
+    expect(r.ctx).toContain('never merge and never push');
+    expect(r.ctx).not.toContain('merge and push, verify the live deployment');
+    const md = sandbox();
+    seed(md, { ...BT, kind: 'md-manager', space_id: null });
+    expect((await run(md, { hook_event_name: 'UserPromptSubmit', prompt: 'ship it', cwd: '/tmp' }, env())).ctx).toContain('merge and push, verify the live deployment');
+    const hand = sandbox();
+    const h = await run(hand, toolPayload(issue({ work_status: 'ready_to_merge' }), 'mcp__noesis__backlog_set_status'), env());
+    expect(h.ctx).toContain('no merge and no push');
+    expect(h.ctx).toContain('its ship never merges and never pushes');
+    // The owner's "Ship it now" answer to the Ship question gives the same steps.
+    const q = 'Ship TCK-30 now?';
+    const ans = await run(home, { hook_event_name: 'PostToolUse', tool_name: 'AskUserQuestion', tool_input: { questions: [{ question: q, header: 'Ship' }] }, tool_response: { questions: [{ question: q, header: 'Ship' }], answers: { [q]: 'Ship it now' } }, cwd: '/tmp' }, env());
+    expect(ans.ctx).toContain('never merge and never push');
+    // The reminder's status ladder has no deploying step for this ticket.
+    expect(r.ctx).toContain('never merge, never push');
+    expect(r.ctx).not.toContain('deploying (merge, push, verify)');
+  });
+
+  it('a session with no ticket reports the space its switch file names; a bound session does not', async () => {
+    const remote = 'git@github.com:corp/md.git';
+    const dir = gitRepo(remote);
+    const home = sandbox({ enabled: true, repos: [{ remote }], space: 'Loftware' });
+    await run(home, { hook_event_name: 'Stop', cwd: dir }, env({ COORD_INBOX: 'on' }));
+    const beats = requests.filter((r) => r.url === '/api/mcp/coordination/sessions/heartbeat');
+    expect(beats.map((b) => b.body.space)).toEqual(['Loftware']);
+    requests.length = 0;
+    const bound = sandbox({ enabled: true, repos: [{ remote }], space: 'Loftware' });
+    seed(bound, BT);
+    await run(bound, { hook_event_name: 'Stop', cwd: dir }, env({ COORD_INBOX: 'on' }));
+    const b2 = requests.filter((r) => r.url === '/api/mcp/coordination/sessions/heartbeat');
+    expect(b2.map((b) => [b.body.ticket, 'space' in b.body])).toEqual([['TCK-30', false]]);
+    // A switch file with no space, or a bad one (a control character, or longer than the server's 60), sends none.
+    for (const bad of ['x\u0007y', 'L'.repeat(61)]) {
+      requests.length = 0;
+      const none = sandbox({ enabled: true, repos: [{ remote }], space: bad });
+      await run(none, { hook_event_name: 'Stop', cwd: dir }, env({ COORD_INBOX: 'on' }));
+      expect(requests.filter((r) => r.url === '/api/mcp/coordination/sessions/heartbeat').map((b) => 'space' in b.body), JSON.stringify(bad)).toEqual([false]);
+    }
+    requests.length = 0;
+    const longest = sandbox({ enabled: true, repos: [{ remote }], space: 'L'.repeat(60) });
+    await run(longest, { hook_event_name: 'Stop', cwd: dir }, env({ COORD_INBOX: 'on' }));
+    expect(requests.filter((r) => r.url === '/api/mcp/coordination/sessions/heartbeat').map((b) => b.body.space)).toEqual(['L'.repeat(60)]);
+  });
+
+  it('the hook and coord-profile.mjs give each space the same kind', async () => {
+    const { profileKinds } = await import(HOOK);
+    const { loadProfiles, profileFor } = await import('../scripts/coord-profile.mjs');
+    const loaded = loadProfiles(profiles);
+    const kinds = profileKinds(profiles);
+    for (const name of Object.keys(loaded.profiles.spaces)) expect(kinds[name.toLowerCase()], name).toBe(profileFor(loaded.profiles, name).kind);
+    expect(profileKinds(path.join(os.tmpdir(), 'no-such-profiles.json'))).toEqual({});
+  });
+});

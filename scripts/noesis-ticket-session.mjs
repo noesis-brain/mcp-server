@@ -105,6 +105,9 @@ const CLOSED = ['shipped', 'merged', 'dropped'];
 const PAST_PLANNING = ['implementing', 'iterating', 'ready_to_merge', 'deploying'];
 const LADDER =
   'planning -> ready_to_implement (plan presented) -> implementing (plan approved) -> iterating (first version delivered, owner giving feedback) -> ready_to_merge (you judge the work complete) -> deploying (merge, push, verify) -> shipped (live)';
+// TCK-1907: a ticket of a bt-bartender space never merges or pushes, so it never deploys.
+const BT_LADDER =
+  'planning -> ready_to_implement (plan presented) -> implementing (plan approved) -> iterating (first version delivered, owner giving feedback) -> ready_to_merge (you judge the private fix complete) -> shipped (only when the owner says so, after the owner\'s review of the team member\'s pull request; never merge, never push)';
 
 // "TCK-12: ..." is the Jot page's Copy format; "read/plan/run/do/work on TCK-12" or "let's do
 // the ticket 12" is how the owner hands a ticket over in words. A number needs "TCK-" or the
@@ -163,8 +166,41 @@ export function loadSwitch() {
   const since = Date.parse(c.gateSince);
   const home = os.homedir();
   const loopDir = typeof c.loopMarkerDir === 'string' ? c.loopMarkerDir.replace(/^~(?=[/\\]|$)/, home) : path.join(home, '.claude', 'loop-supervisor');
-  return { repos, gateSince: Number.isFinite(since) ? since : 0, loopMarkerDir: loopDir };
+  // TCK-1907: this computer's Jot space (a name, an id or "default"); a session with no ticket reports it.
+  const space = typeof c.space === 'string' && c.space.trim() && c.space.trim().length <= 60 && !/[\u0000-\u001f\u007f]/.test(c.space) ? c.space.trim() : null;
+  return { repos, gateSince: Number.isFinite(since) ? since : 0, loopMarkerDir: loopDir, space };
 }
+
+// ── The space's profile (TCK-1907) ─────────────────────────────────────────────────────────────
+// `noesis-mcp setup` installs this one file into ~/.claude/hooks, so it reads ~/.claude/coord-profiles.json itself:
+// scripts/coord-profile.mjs is the full reader, and the hook test checks that the two give each space the same kind.
+// A session bound to a ticket of a bt-bartender space (a study worktree of a company repository) gets no "Ticket:"
+// line, never pushes, never merges into a base branch and never runs `gh pr`, and its ship never merges or pushes.
+
+const PROFILE_KINDS = ['md-manager', 'bt-bartender'];
+
+export function profilesPath() {
+  return process.env.COORD_PROFILES || path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'coord-profiles.json');
+}
+
+/** Each listed space's profile kind, by its name in lower case ({ loftware: 'bt-bartender' }). No file: no space. */
+export function profileKinds(file = profilesPath()) {
+  let j;
+  try {
+    j = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return {};
+  }
+  const spaces = j && typeof j === 'object' && j.spaces && typeof j.spaces === 'object' && !Array.isArray(j.spaces) ? j.spaces : {};
+  const kinds = {};
+  for (const [name, p] of Object.entries(spaces)) {
+    const kind = p && typeof p === 'object' && p.kind !== undefined ? p.kind : 'md-manager';
+    if (PROFILE_KINDS.includes(kind)) kinds[name.toLowerCase()] = kind;
+  }
+  return kinds;
+}
+
+const isBt = (entry) => !!entry && entry.kind === 'bt-bartender';
 
 function git(dir, args) {
   try {
@@ -355,7 +391,8 @@ export function trailerKey(env = process.env, dir = process.cwd()) {
   const sid = String(env.CLAUDE_CODE_SESSION_ID || '').trim();
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(sid)) return null;
   const own = readCache(sid);
-  if (openEntry(own)) return own.key;
+  // TCK-1907: a ticket of a bt-bartender space gets no "Ticket:" line.
+  if (openEntry(own)) return isBt(own) ? null : own.key;
   const want = sid.toLowerCase();
   try {
     for (const name of fs.readdirSync(cacheDir())) {
@@ -366,7 +403,7 @@ export function trailerKey(env = process.env, dir = process.cwd()) {
       } catch {
         continue;
       }
-      if (openEntry(e) && String(e.bound_session_id || '').toLowerCase() === want) return e.key;
+      if (openEntry(e) && String(e.bound_session_id || '').toLowerCase() === want) return isBt(e) ? null : e.key;
     }
   } catch {
     /* no cache dir */
@@ -720,7 +757,9 @@ const loopNote = (hit) =>
   `[tck-session] No Jot ticket is bound to this /cc-loop session (${MOMENT[hit.kind]} in ${hit.repo.remote}). Go on without one: never bind a ticket that the owner or the Chief of Staff did not choose, and add a NEEDS-ATTENTION line to the loop state: "no Jot ticket was bound to this loop".`;
 
 const commitNote = (entry) =>
-  `[tck-session] This commit belongs to ${entry.key} (status: ${entry.status}); it will carry the trailer "Ticket: ${entry.key}". If it is other work, tell the owner; with their OK, commit it with NOESIS_TICKET=none in front of the command (no trailer).`;
+  isBt(entry)
+    ? `[tck-session] This commit belongs to ${entry.key} (status: ${entry.status}), a ticket of a bt-bartender space: it carries no "Ticket:" line, and it is never pushed.`
+    : `[tck-session] This commit belongs to ${entry.key} (status: ${entry.status}); it will carry the trailer "Ticket: ${entry.key}". If it is other work, tell the owner; with their OK, commit it with NOESIS_TICKET=none in front of the command (no trailer).`;
 
 /** Each question of an AskUserQuestion call with the owner's answer: [{ header, question, answer }]. */
 function askAnswers(p) {
@@ -773,8 +812,8 @@ function shipNowNote(key, entry) {
 }
 
 /** A ticket just set to ready_to_merge: the owner is asked now, with a question, not in a sentence. */
-const handOffNote = (key) =>
-  `[tck-session] ${key} is now ready_to_merge: only the owner's "ship it" is left. End this turn with AskUserQuestion, header "${SHIP_HEADER}", question "Ship ${key} now?", options "${SHIP_NOW}" (description "merge to main, push and verify the deploy") and "Not yet" (description "keep it at Ready to merge"); never write the word "ticket" or another ticket key into it, so the Chief of Staff may answer it under the ship rule (TCK-2000) — a sentence at the end of a reply is easy to miss, and nothing asks again until the waiting list a day later. If the owner must still do something first (create a store, set a key, answer a question), it is not ready_to_merge: set it to iterating and post that step on the ticket (mcp__noesis__backlog_post_message, kind "question").`;
+const handOffNote = (key, bt = false) =>
+  `[tck-session] ${key} is now ready_to_merge: only the owner's "ship it" is left. End this turn with AskUserQuestion, header "${SHIP_HEADER}", question "Ship ${key} now?", options "${SHIP_NOW}" (description "${bt ? 'set it to shipped after your review of the team member\'s pull request: no merge and no push' : 'merge to main, push and verify the deploy'}") and "Not yet" (description "keep it at Ready to merge");${bt ? ' it is a ticket of a bt-bartender space, so its ship never merges and never pushes;' : ''} never write the word "ticket" or another ticket key into it, so the Chief of Staff may answer it under the ship rule (TCK-2000) — a sentence at the end of a reply is easy to miss, and nothing asks again until the waiting list a day later. If the owner must still do something first (create a store, set a key, answer a question), it is not ready_to_merge: set it to iterating and post that step on the ticket (mcp__noesis__backlog_post_message, kind "question").`;
 
 function answerNote(sessionId, answer) {
   const lower = answer.toLowerCase();
@@ -822,7 +861,9 @@ const newInputNote = (entry, plan = false) =>
   'The Chief of Staff and Live-Chat read the ticket, not this session. A plain question, a "ship it" or an answer to your own question is not new input.';
 
 const shipNote = (entry) =>
-  `The owner asked to ship. The ship steps for ${entry.key}: set it to deploying (mcp__noesis__backlog_set_status), merge and push, verify the live deployment, then set it to shipped — shipped only after the live check.`;
+  isBt(entry)
+    ? `The owner asked to ship ${entry.key}, a ticket of a bt-bartender space (TCK-1907): never merge and never push. Its fix stays in its study worktree, and the owner reviews the team member's pull request (/cc-seagull-github-review). Set ${entry.key} to shipped only when the owner says so after that review.`
+    : `The owner asked to ship. The ship steps for ${entry.key}: set it to deploying (mcp__noesis__backlog_set_status), merge and push, verify the live deployment, then set it to shipped — shipped only after the live check.`;
 
 const unboundShipNote = () =>
   `[tck-session] The owner asked to ship, and no Jot ticket is bound to this session. Before you merge or push, ask the owner which ticket this ships: AskUserQuestion with the header "${ASK_HEADER}" (likely tickets, "${NEW_TICKET}", "${NO_TICKET}").`;
@@ -982,12 +1023,19 @@ async function reread(sessionId, entry, cwd) {
       dropCache(sessionId);
       return null;
     }
-    const fresh = { ...entry, status: issue.work_status, machine: issue.bound_machine ?? entry.machine };
+    const fresh = movedSpace({ ...entry, status: issue.work_status, machine: issue.bound_machine ?? entry.machine }, issue);
     writeCache(sessionId, fresh);
     return fresh;
   } catch {
     return null;
   }
+}
+
+/** TCK-1907: a ticket moved to another space on the Jot page: its new space, and its kind is read again at the next use. */
+function movedSpace(entry, issue) {
+  if (!issue || !('space_id' in issue) || (issue.space_id ?? null) === (entry.space_id ?? null)) return entry;
+  const { kind, ...rest } = entry;
+  return { ...rest, space_id: issue.space_id ?? null };
 }
 
 /** Re-check a stale cache against the server; returns the entry, or a note when it is gone. */
@@ -1012,7 +1060,7 @@ async function recheck(sessionId, entry, cwd) {
         note: `[tck-session] ${entry.key} is no longer bound to this session${where} — the owner reset it on the Jot page or another session took it over. Do not bind it again unless the owner asks.`,
       };
     }
-    const fresh = { ...entry, status: issue.work_status, machine: issue.bound_machine ?? entry.machine };
+    const fresh = movedSpace({ ...entry, status: issue.work_status, machine: issue.bound_machine ?? entry.machine }, issue);
     writeCache(sessionId, fresh);
     return { entry: fresh };
   } catch {
@@ -1026,7 +1074,7 @@ export function reminder(entry, plan = false) {
     return `[tck-session] This session is still bound to ${entry.key}, which is ${closedLabel(entry.status)}. A closed ticket never moves: before any new plan, release it (mcp__noesis__backlog_unbind) or create a new ticket and bind it with switch: true.`;
   }
   const lines = [
-    `[tck-session] This session is bound to ${entry.key} (status: ${entry.status}${on}). Keep it current with mcp__noesis__backlog_set_status: ${LADDER}. created and dropped are the owner's.`,
+    `[tck-session] This session is bound to ${entry.key} (status: ${entry.status}${on}). Keep it current with mcp__noesis__backlog_set_status: ${isBt(entry) ? BT_LADDER : LADDER}. created and dropped are the owner's.`,
     `Refine the ticket text once when the plan is ready (mcp__noesis__backlog_refine: 70%-120% of the draft's words, the draft's language, no sections or increments). After /clear, run /noesis-ticket link ${entry.key}.`,
   ];
   if (plan && PAST_PLANNING.includes(entry.status)) {
@@ -1143,12 +1191,15 @@ function messageLine(m) {
  */
 const heartbeatBody = (ids, cwd, entry, st, state) => {
   const host = oneLine(os.hostname(), 100);
+  const sw = loadSwitch();
   return {
     session_id: ids[0],
     state,
     ...(fits(host, 100) ? { machine: host } : {}),
     ...(fits(cwd, 500) ? { cwd } : {}),
     ...(openEntry(entry) ? { ticket: entry.key } : {}),
+    // TCK-1907: with no ticket, the space this computer's switch file names (a ticket's space wins on the server).
+    ...(!openEntry(entry) && sw && sw.space ? { space: sw.space } : {}),
     ...(fits(st.name, 100) ? { name: st.name } : {}),
   };
 };
@@ -2152,6 +2203,10 @@ export async function decide(p) {
   // The mode a held plan returns to (AC20). A /cc-loop binds its ticket in plan mode, so the mode is kept before the
   // binding too: in a listed repo, and on the prompt that hands a ticket over. Unbound sessions elsewhere keep no file.
   if (process.env.COORD_REQUESTS !== 'off' && (coord || (event === 'UserPromptSubmit' && handedOver(p.prompt)))) noteMode(p);
+  // TCK-1907: a ticket of a bt-bartender space never pushes, never merges into a base branch and never runs `gh pr`.
+  // The Windows PC's PowerShell tool runs git and gh too.
+  const btRefuse = event === 'PreToolUse' && (p.tool_name === 'Bash' || p.tool_name === 'PowerShell') && openEntry(entry) ? await btRefusal(p, entry).catch(() => null) : null;
+  if (btRefuse) return pre({ permissionDecision: 'deny', permissionDecisionReason: btRefuse });
   const [res, inbox, guard] = await Promise.all([
     decideTicket(p, sw),
     coord ? coordCheck(p.session_id, p.cwd, entry).catch(() => null) : null,
@@ -2166,6 +2221,75 @@ export async function decide(p) {
     return withContext(denied, event, context);
   }
   return withContext(res, event, context);
+}
+
+/**
+ * The profile kind of a ticket's Jot space (TCK-1907): 'bt-bartender' or 'md-manager', or null when it could not be
+ * told. The server names the space (GET /api/mcp/backlog/spaces); it is asked only when the profiles file lists a
+ * bt-bartender space. A space the file does not list is md-manager, as before TCK-1907.
+ */
+async function ticketKind(spaceId, cwd) {
+  const kinds = profileKinds();
+  if (!Object.values(kinds).includes('bt-bartender')) return 'md-manager';
+  const cfg = loadConfig(cwd);
+  if (!cfg) return null;
+  try {
+    const res = await api(cfg, 'GET', '/api/mcp/backlog/spaces');
+    const spaces = res && Array.isArray(res.spaces) ? res.spaces : null;
+    if (!spaces) return null;
+    const sp = spaces.find((s) => s && (spaceId === null ? s.is_default === true : s.id === spaceId));
+    return (sp && typeof sp.name === 'string' && kinds[sp.name.toLowerCase()]) || 'md-manager';
+  } catch {
+    return null;
+  }
+}
+
+/** The `gh pr` calls in a command (any subcommand), as their subcommand words. */
+export function ghPrCalls(command) {
+  const found = [];
+  if (!/\bgh\b/.test(String(command || ''))) return found;
+  for (const words of simpleCommands(command)) {
+    let i = 0;
+    while (i < words.length && ASSIGN.test(words[i])) i++;
+    if (words[i] === 'env') {
+      i++;
+      while (i < words.length && (ASSIGN.test(words[i]) || words[i].startsWith('-'))) i++;
+    }
+    while (SKIP_WORDS.has(words[i])) i++;
+    if (words[i] !== 'gh') continue;
+    let j = i + 1;
+    while (j < words.length && words[j].startsWith('-')) j += ['-R', '--repo', '--hostname'].includes(words[j]) ? 2 : 1;
+    if (words[j] === 'pr') found.push(words[j + 1] || '');
+  }
+  return found;
+}
+
+/** What a Bash call of a session bound to a bt-bartender ticket may not do: ['push' | 'merge' | 'gh-pr']. */
+export function btForbidden(command, cwd) {
+  const found = new Set();
+  for (const hit of gitCheckpoints(command, cwd)) {
+    if (hit.kind === 'push') found.add('push');
+    else if (hit.kind === 'merge' && !/^study\//.test(git(hit.dir, ['rev-parse', '--abbrev-ref', 'HEAD']) || '')) found.add('merge');
+  }
+  if (ghPrCalls(command).length) found.add('gh-pr');
+  return [...found];
+}
+
+/**
+ * The refusal of a Bash call (TCK-1907) when this session's ticket is of a bt-bartender space, else null. A cache with no
+ * kind yet (the server could not be read at the binding) asks again now.
+ */
+async function btRefusal(p, entry) {
+  let kind = entry.kind || null;
+  if (!kind) {
+    kind = await ticketKind(entry.space_id ?? null, p.cwd);
+    if (kind) writeCache(p.session_id, { ...entry, kind });
+  }
+  if (kind !== 'bt-bartender') return null;
+  const forbidden = btForbidden(String((p.tool_input && p.tool_input.command) || ''), p.cwd);
+  if (!forbidden.length) return null;
+  const what = { push: 'a push', merge: 'a merge into a branch that is not a study/ branch', 'gh-pr': 'a `gh pr` command' };
+  return `[tck-session] Refused (TCK-1907): ${forbidden.map((f) => what[f]).join(', ')}. ${entry.key} is a ticket of a bt-bartender space: its fix stays in the study worktree, is never pushed, never merged into a base branch, and never opened or changed as a pull request (the owner reviews the team member's pull request).`;
 }
 
 async function decideTicket(p, sw) {
@@ -2198,6 +2322,14 @@ async function decideTicket(p, sw) {
     const checked = await recheck(sid, entry, cwd);
     if (!checked.entry) return out(event, checked.note);
     entry = checked.entry;
+    // TCK-1907: a binding whose space could not be read is asked again, so the texts below fit the ticket's profile.
+    if (!entry.kind) {
+      const kind = await ticketKind(entry.space_id ?? null, cwd);
+      if (kind) {
+        entry = { ...entry, kind };
+        writeCache(sid, entry);
+      }
+    }
     if (plan && entry.status === 'ready_to_implement') {
       const now = await setStatus(sid, entry, 'planning', cwd);
       if (now) entry = { ...entry, status: now };
@@ -2290,15 +2422,21 @@ async function decideTicket(p, sw) {
         // Keep the recorded branch (the server's, else the one this cache already holds for the
         // same ticket), so a status change never makes the next commit send the branch again.
         const branch = issue.branch || (entry && entry.key === issue.key ? entry.branch : undefined);
+        // TCK-1907: the ticket's space and its profile kind, read once per ticket and space.
+        const spaceId = issue.space_id ?? null;
+        const known = entry && entry.key === issue.key && (entry.space_id ?? null) === spaceId && entry.kind ? entry.kind : null;
+        const kind = known || (await ticketKind(spaceId, cwd));
         writeCache(sid, {
           key: issue.key,
           status: issue.work_status,
           bound_session_id: issue.bound_session_id,
           machine: issue.bound_machine ?? null,
+          space_id: spaceId,
+          ...(kind ? { kind } : {}),
           ...(branch ? { branch } : {}),
         });
         const handOff = issue.work_status === 'ready_to_merge' && /_(bind|set_status)$/.test(p.tool_name) && process.env.CLAUDE_CODE_SESSION_ATTENDED !== '0';
-        if (handOff) return out(event, handOffNote(issue.key));
+        if (handOff) return out(event, handOffNote(issue.key, kind === 'bt-bartender'));
       } else if (entry && entry.key === issue.key) {
         dropCache(sid);
       }

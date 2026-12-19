@@ -295,3 +295,26 @@ describe('prepare-commit-msg: the Ticket trailer (TCK-1838)', () => {
     expect(Date.now() - started).toBeLessThan(3000);
   }, 10_000);
 });
+
+describe('TCK-1907: a ticket of a bt-bartender space gets no trailer', () => {
+  it('no "Ticket:" line for a bt-bartender ticket, even in a listed repository; an md-manager ticket keeps it', () => {
+    const btHome = home({ cache: { [SID]: { ...BOUND, space_id: 3, kind: 'bt-bartender' } } });
+    const mdHome = home({ cache: { [SID]: { ...BOUND, space_id: null, kind: 'md-manager' } } });
+    const d = repo();
+    const last = () => execFileSync('git', ['-C', d, 'log', '-1', '--format=%B'], { encoding: 'utf8', env: cleanEnv({}) });
+    fs.writeFileSync(path.join(d, 'b.txt'), 'b\n');
+    plain(d, 'add', 'b.txt');
+    expect(asSession(d, btHome, ['commit', '-q', '-m', 'fix the loop']).status).toBe(0);
+    expect(last()).not.toContain('Ticket:');
+    fs.writeFileSync(path.join(d, 'c.txt'), 'c\n');
+    plain(d, 'add', 'c.txt');
+    expect(asSession(d, mdHome, ['commit', '-q', '-m', 'feat: x']).status).toBe(0);
+    expect(last()).toContain('Ticket: TCK-42');
+    // After /clear the cache file has another name, and the binding is found by its bound session id: still none.
+    const cleared = home({ cache: { 'payload-after-clear-01': { ...BOUND, space_id: 3, kind: 'bt-bartender' } } });
+    fs.writeFileSync(path.join(d, 'e.txt'), 'e\n');
+    plain(d, 'add', 'e.txt');
+    expect(asSession(d, cleared, ['commit', '-q', '-m', 'fix after clear']).status).toBe(0);
+    expect(last()).not.toContain('Ticket:');
+  });
+});
