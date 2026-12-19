@@ -125,6 +125,46 @@ export function primaryJiraKey(row) {
   return m ? m[1] : null;
 }
 
+/** Every Jira key a ticket row names, each once: its valid Jira links in order, then the keys its title starts with. */
+export function jiraKeysOf(row) {
+  const links = row && row.refs && Array.isArray(row.refs.jira) ? row.refs.jira : [];
+  const fromLinks = links.map((l) => String((l && l.key) || '')).filter((k) => JIRA_KEY_RE.test(k));
+  const head = /^(?:\s*[A-Z][A-Z0-9]{1,15}-[0-9]{1,9}\b\s*[/,&]?)+/.exec(String((row && row.title) || ''));
+  const fromTitle = head ? head[0].match(/[A-Z][A-Z0-9]{1,15}-[0-9]{1,9}/g) : [];
+  return [...new Set([...fromLinks, ...fromTitle])];
+}
+
+/**
+ * The Jira key a bt-bartender worktree names (TCK-1907): its branch study/<KEY>-<slug>, else its folder
+ * <main folder>-<KEY> beside the main checkout. null for any other worktree.
+ */
+export function worktreeJiraKey(wt, main) {
+  const b = /^study\/([A-Z][A-Z0-9]{1,15}-[0-9]{1,9})(?:-|$)/.exec(String((wt && wt.branch) || ''));
+  if (b) return b[1];
+  const name = path.basename(String((wt && wt.path) || ''));
+  const prefix = `${path.basename(main)}-`;
+  if (!name.startsWith(prefix)) return null;
+  const k = name.slice(prefix.length);
+  return JIRA_KEY_RE.test(k) ? k : null;
+}
+
+/** The ticket a bt-bartender worktree belongs to: the row whose first Jira key is the worktree's key, else one that names it. */
+export function ticketOfJiraWorktree(rows, wt, main) {
+  const k = worktreeJiraKey(wt, main);
+  if (!k) return null;
+  return rows.find((r) => primaryJiraKey(r) === k) || rows.find((r) => jiraKeysOf(r).includes(k)) || null;
+}
+
+/** The spaces a board's rows name (the list route gives each row its space_id and its space's name), for resolveSpace. */
+export function spacesOfBoard(rows) {
+  const seen = new Map();
+  for (const r of rows || []) {
+    const id = r && r.space_id != null ? r.space_id : null;
+    if (r && typeof r.space === 'string' && r.space && !seen.has(id)) seen.set(id, { id, name: r.space, is_default: id === null });
+  }
+  return [...seen.values()];
+}
+
 /** The Fix versions of a ticket's Jira links, each once. */
 export function fixVersionsOf(row) {
   const links = row && row.refs && Array.isArray(row.refs.jira) ? row.refs.jira : [];
@@ -250,6 +290,12 @@ async function selftest() {
   const loftS = resolveSpace(spaces, 'Loftware');
   const defS = resolveSpace(spaces, 'default');
   eq('in space: rows carry only space_id; the default space holds NULL and its own id; no space: every row', [inSpace({ space_id: 3 }, loftS), inSpace({ space_id: null }, loftS), inSpace({ space_id: null }, defS), inSpace({}, defS), inSpace({ space_id: 1 }, defS), inSpace({ space_id: 3 }, defS), inSpace({ space_id: 7 }, null)], [true, false, true, true, true, false, true]);
+  eq('jira keys: the links first, then the keys the title starts with, each once; a bad link and a key in the middle of a title are not keys', [jiraKeysOf({ title: 'PHOENIX-9 / BPLAT-1: fixes BPLAT-77', refs: { jira: [{ key: 'BPLAT-1' }, { key: 'nope' }, { key: 'IDEA-4' }] } }), jiraKeysOf({ title: 'no key here BPLAT-2' }), jiraKeysOf({})], [['BPLAT-1', 'IDEA-4', 'PHOENIX-9'], [], []]);
+  const bm = path.join(path.sep, 'w', 'bt-bartender');
+  eq('worktree key: a study branch, else a folder <main folder>-<KEY> beside the main checkout; nothing else', [worktreeJiraKey({ branch: 'study/BPLAT-555-x', path: '/w/elsewhere' }, bm), worktreeJiraKey({ branch: 'study/BPLAT-9', path: '/w/x' }, bm), worktreeJiraKey({ branch: 'wip', path: path.join(path.sep, 'w', 'bt-bartender-PHOENIX-9') }, bm), worktreeJiraKey({ branch: 'loop/tck-5', path: path.join(path.sep, 'w', 'bt-bartender-tck-5') }, bm), worktreeJiraKey({ branch: 'study/notakey', path: path.join(path.sep, 'w', 'other-BPLAT-1') }, bm), worktreeJiraKey({ branch: 'studyX/BPLAT-1-x', path: '/w/y' }, bm), worktreeJiraKey({ branch: 'old-study/BPLAT-1-x', path: '/w/y' }, bm), worktreeJiraKey({ branch: 'x', path: path.join(path.sep, 'w', 'xy-BPLAT-1') }, path.join(path.sep, 'w', 'bt'))], ['BPLAT-555', 'BPLAT-9', 'PHOENIX-9', null, null, null, null, null]);
+  const jrows = [{ key: 'TCK-1', title: 'PHOENIX-9 / BPLAT-5: x', refs: null }, { key: 'TCK-2', title: 'BPLAT-5: y', refs: { jira: [{ key: 'BPLAT-5' }] } }, { key: 'TCK-3', title: 'Fix the BPLAT-77 crash', refs: null }];
+  eq('worktree ticket: the row whose first Jira key it is wins over a row that only names it; none for an unknown key', [ticketOfJiraWorktree(jrows, { branch: 'study/BPLAT-5-y', path: '/w/a' }, bm).key, ticketOfJiraWorktree(jrows, { branch: 'study/PHOENIX-9-x', path: '/w/a' }, bm).key, ticketOfJiraWorktree(jrows, { branch: 'study/BPLAT-6-z', path: '/w/a' }, bm), ticketOfJiraWorktree(jrows, { branch: 'main', path: '/w/a' }, bm), ticketOfJiraWorktree(jrows, { branch: 'study/BPLAT-77-crash', path: '/w/a' }, bm).key], ['TCK-2', 'TCK-1', null, null, 'TCK-3']);
+  eq('board spaces: each named space once, the NULL space as the default; rows without a name add none', spacesOfBoard([{ space: 'Noesis', space_id: null }, { space: 'Loftware', space_id: 3 }, { space: 'Loftware', space_id: 3 }, { space_id: 7 }, null]), [{ id: null, name: 'Noesis', is_default: true }, { id: 3, name: 'Loftware', is_default: false }]);
   eq('md-manager-only rules: shared files, phases, schema, npm, MCP dist, test-db, ports, package-lock', MD_MANAGER_ONLY_KINDS, ['C3', 'C4', 'C5', 'C6', 'C7', 'C8', 'C9', 'C11', 'C12']);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coord-profile-'));
   try {

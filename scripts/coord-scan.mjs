@@ -58,6 +58,7 @@
 
 import fs from 'node:fs';
 import os from 'node:os';
+import { MD_MANAGER_ONLY_KINDS, baseFor, fixVersionsOf, inSpace, jiraKeysOf, loadProfiles, parseProfiles, primaryJiraKey, profileFor, resolveSpace, spacesOfBoard, worktreeJiraKey } from './coord-profile.mjs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -189,14 +190,18 @@ function worktreeOf(dir, wts) {
 // worktree naming (branch tck-<n>, folder -tck-<n>), then the ticket's own worktree field. A session
 // started in the main checkout says nothing about where the work is, so the main checkout is used
 // only when nothing else matches.
-function mapTicket(t, wts, main, agentsBySid) {
+function mapTicket(t, wts, main, agentsBySid, kind = 'md-manager') {
   const n = Number(String(t.key).replace(/^TCK-/i, ''));
   const tries = [];
   const sid = t.bound_session_id;
   const agent = sid ? agentsBySid.get(sid) : null;
   if (agent) tries.push(['session', worktreeOf(agent.cwd, wts)]);
   if (sid) { const sc = sidecar(sid); if (sc) tries.push(['loop-registry', worktreeOf(sc.cwd, wts)]); }
-  tries.push(['name', wts.find((w) => ticketNumberOf(w) === n) || null]);
+  if (kind === 'bt-bartender') {
+    // TCK-1907: a study worktree is named for the ticket's Jira key (branch study/<KEY>-<slug>, folder <main>-<KEY>).
+    const named = (k) => (k ? wts.find((w) => worktreeJiraKey(w, main) === k) || null : null);
+    tries.push(['jira', named(primaryJiraKey(t)) || jiraKeysOf(t).map(named).find(Boolean) || null]);
+  } else tries.push(['name', wts.find((w) => ticketNumberOf(w) === n) || null]);
   if (t.worktree) tries.push(['ticket-field', worktreeOf(t.worktree, wts)]);
   const isMain = (w) => w && path.resolve(w.path) === path.resolve(main);
   const hit = tries.find(([, w]) => w && !isMain(w)) || tries.find(([, w]) => w);
@@ -586,7 +591,7 @@ export function closeRows(saved, now = Date.now()) {
   return rows;
 }
 
-export function scan({ repo, board, agents, npm, plans = {}, withProcesses = true, listen = listeners, hot = (main) => hotLook({ repo: main }), closeCheck = null, decisions = null, inboxRead = inboxReadAt, now = Date.now(), base: baseGiven = null, requests = null, absent = {}, host = os.hostname(), hasTranscript }) {
+export function scan({ repo, board, agents, npm, plans = {}, withProcesses = true, listen = listeners, hot = (main) => hotLook({ repo: main }), closeCheck = null, decisions = null, inboxRead = inboxReadAt, now = Date.now(), base: baseGiven = null, requests = null, absent = {}, host = os.hostname(), hasTranscript, space = null, profiles = null }) {
   const main = mainCheckout(repo);
   if (!main) throw new Error(`not a git repository: ${repo}`);
   const baseInfo = baseRef(main, baseGiven);
@@ -594,7 +599,24 @@ export function scan({ repo, board, agents, npm, plans = {}, withProcesses = tru
   const mainSha = baseInfo.sha || 'HEAD';
   const wts = worktrees(main);
   const agentsBySid = new Map((Array.isArray(agents) ? agents : []).filter((a) => a.sessionId).map((a) => [a.sessionId, a]));
-  const issues = (Array.isArray(board) ? board : board.issues || []).filter((t) => ACTIVE.includes(t.work_status));
+  const allRows = Array.isArray(board) ? board : board.issues || [];
+  // TCK-1907: --space scans one space's tickets, resolved against the spaces the board's rows name (the list route
+  // gives each row its space_id and its space's name), in the server's order: a name, then "default", then an id. A
+  // space no row names has no tickets here. The space's profile decides how tickets map and what they are measured
+  // against; without --space, everything is as before.
+  const spaceInfo = space === null || space === undefined ? null : resolveSpace(spacesOfBoard(allRows), space);
+  const profile = profileFor(profiles || { hosts: {}, spaces: {} }, spaceInfo && !spaceInfo.error ? spaceInfo.name : space ?? undefined);
+  const kind = spaceInfo ? profile.kind : 'md-manager';
+  const issues = allRows.filter((t) => ACTIVE.includes(t.work_status)).filter((t) => !spaceInfo || (!spaceInfo.error && inSpace(t, spaceInfo)));
+  // A bt-bartender ticket is measured against the base branch its Jira Fix version names (origin/<base>); one whose
+  // base is unknown or not fetched is measured against the main ref, and its row says so.
+  const baseOf = (t) => {
+    if (kind !== 'bt-bartender') return { ref: mainRef, sha: mainSha, note: null };
+    const b = baseFor(profile, fixVersionsOf(t));
+    if (b.error) return { ref: mainRef, sha: mainSha, note: `${b.error} (measured against ${mainRef})` };
+    const s = git(main, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${b.base}^{commit}`]);
+    return s.ok && s.out ? { ref: `origin/${b.base}`, sha: s.out, note: null } : { ref: mainRef, sha: mainSha, note: `origin/${b.base} is not fetched (measured against ${mainRef})` };
+  };
   // The phase files main holds: the base commit's, which the main checkout's disk may lag behind, and the disk's own.
   const basePhases = baseInfo.sha ? git(main, ['ls-tree', '--name-only', baseInfo.sha, 'scripts/']) : null;
   // A phase file that is only on the main checkout's disk (untracked, or not pushed yet) still takes its number.
@@ -605,22 +627,23 @@ export function scan({ repo, board, agents, npm, plans = {}, withProcesses = tru
   const dist = fs.existsSync(distFile) ? { builtAt: fs.statSync(distFile).mtimeMs, newestSource: newestMtime(path.join(main, MCP_DIR, 'src')) } : null;
 
   const tickets = issues.map((t) => {
-    const m = mapTicket(t, wts, main, agentsBySid);
+    const m = mapTicket(t, wts, main, agentsBySid, kind);
+    const tb = baseOf(t);
     const atMain = Boolean(m.worktree) && path.resolve(m.worktree.path) === path.resolve(main);
     const own = m.worktree && !atMain ? m.worktree : null;
-    const row = { key: t.key, status: t.work_status, sessionId: m.sessionId, sessionState: m.session ? (m.session.status || m.session.state || null) : (m.sessionId ? 'not running' : null), waitingFor: m.session ? m.session.waitingFor || null : null, worktree: own ? own.path : null, branch: own ? own.branch : null, mapBy: own ? m.mapBy : null, note: atMain ? 'its session runs in the main checkout; no worktree of its own was found' : own ? null : 'no worktree found' };
+    const row = { key: t.key, status: t.work_status, sessionId: m.sessionId, sessionState: m.session ? (m.session.status || m.session.state || null) : (m.sessionId ? 'not running' : null), waitingFor: m.session ? m.session.waitingFor || null : null, worktree: own ? own.path : null, branch: own ? own.branch : null, mapBy: own ? m.mapBy : null, note: atMain ? 'its session runs in the main checkout; no worktree of its own was found' : own ? null : 'no worktree found', baseRef: tb.ref, baseSha: tb.sha, baseNote: tb.note };
     if (!own) return { ...row, files: [], committed: [], uncommitted: [], phases: [], tables: [], mcp: null, mcpCheckout: null, behind: null, mainMovedOn: [], mainConflicts: [] };
     m.worktree = own;
-    const base = git(m.worktree.path, ['merge-base', 'HEAD', mainSha]).out || null;
+    const base = git(m.worktree.path, ['merge-base', 'HEAD', tb.sha]).out || null;
     const f = changedFiles(m.worktree, base);
     const files = [...new Set([...f.committed, ...f.uncommitted])];
     const phases = files.filter((x) => PHASE_RE.test(x) && !mainPhases.includes(x));
     const tables = [...new Set(phases.flatMap((p) => tablesIn(path.join(m.worktree.path, p))))];
     const mcpTouched = files.some((x) => x === MCP_DIR || x.startsWith(`${MCP_DIR}/`)) || f.statusLines.some((l) => l.slice(3) === MCP_DIR);
-    const behind = Number(git(m.worktree.path, ['rev-list', '--count', `HEAD..${mainSha}`]).out) || 0;
-    const mainMovedOn = base ? lines(git(main, ['diff', '--name-only', base, mainSha]).out).filter((x) => files.includes(x)) : [];
+    const behind = Number(git(m.worktree.path, ['rev-list', '--count', `HEAD..${tb.sha}`]).out) || 0;
+    const mainMovedOn = base ? lines(git(main, ['diff', '--name-only', base, tb.sha]).out).filter((x) => files.includes(x)) : [];
     // The merge this ticket faces when it ships: its committed branch into main as it is now.
-    const mainConflicts = behind && m.worktree.branch ? (mergeConflicts(main, mainSha, m.worktree.branch) || []) : [];
+    const mainConflicts = behind && m.worktree.branch ? (mergeConflicts(main, tb.sha, m.worktree.branch) || []) : [];
     const checkout = mcpVersion(m.worktree.path);
     return { ...row, base, files, committed: f.committed, uncommitted: f.uncommitted, phases, tables, mcp: mcpTouched ? { version: checkout } : null, mcpCheckout: checkout, behind, mainMovedOn, mainConflicts, lockfile: files.includes('package-lock.json') };
   });
@@ -633,7 +656,7 @@ export function scan({ repo, board, agents, npm, plans = {}, withProcesses = tru
   const same = (x, y) => x.worktree && y.worktree && path.resolve(x.worktree) === path.resolve(y.worktree);
   // When tickets share a worktree, one ticket stands for it in the pairwise checks: the one whose
   // live session works there, else the first on the board. C13 reports the sharing itself.
-  const RANK = { session: 0, 'loop-registry': 1, name: 2, 'ticket-field': 3 };
+  const RANK = { session: 0, 'loop-registry': 1, name: 2, jira: 2, 'ticket-field': 3 };
   const primary = new Set();
   for (const t of [...tickets].sort((x, y) => (RANK[x.mapBy] ?? 9) - (RANK[y.mapBy] ?? 9))) {
     if (t.worktree && !tickets.some((o) => primary.has(o.key) && same(o, t))) primary.add(t.key);
@@ -719,7 +742,7 @@ export function scan({ repo, board, agents, npm, plans = {}, withProcesses = tru
     if (!t.behind) continue;
     const hard = t.mainConflicts.filter((x) => !lowRisk(x));
     const sev = hard.length ? 'high' : t.mainMovedOn.length ? 'medium' : 'low';
-    add('C16', sev, t.key, 'main', `${t.behind} commit(s) behind ${mainRef}${t.mainMovedOn.length ? `; main changed ${t.mainMovedOn.length} file(s) this ticket also changes` : ''}${t.mainConflicts.length ? `; merging it into main now conflicts in ${t.mainConflicts.length} file(s)` : ''}`, { behind: t.behind, files: t.mainMovedOn.slice(0, 20), mainConflicts: t.mainConflicts });
+    add('C16', sev, t.key, 'main', `${t.behind} commit(s) behind ${t.baseRef || mainRef}${t.mainMovedOn.length ? `; main changed ${t.mainMovedOn.length} file(s) this ticket also changes` : ''}${t.mainConflicts.length ? `; merging it into main now conflicts in ${t.mainConflicts.length} file(s)` : ''}`, { behind: t.behind, files: t.mainMovedOn.slice(0, 20), mainConflicts: t.mainConflicts });
   }
   // C15: a ticket still being planned, whose plan names a file main changed after the plan was written
   // (the incident: "pull first, TCK-1881 is shipping and may affect you"). Its diff says nothing yet.
@@ -732,7 +755,7 @@ export function scan({ repo, board, agents, npm, plans = {}, withProcesses = tru
     const since = new Date(fs.statSync(plan).mtimeMs).toISOString();
     // Ships arrive as merges: walk main's first-parent line and diff each merge against main as it
     // was, so a merged branch counts by the date it reached main, not by its own commit dates.
-    const shipped = [...new Set(lines(git(main, ['log', '--first-parent', '--diff-merges=first-parent', `--since=${since}`, '--name-only', '--format=', mainSha]).out))];
+    const shipped = [...new Set(lines(git(main, ['log', '--first-parent', '--diff-merges=first-parent', `--since=${since}`, '--name-only', '--format=', t.baseSha || mainSha]).out))];
     const hit = shipped.filter((f) => namedBy(planned, f));
     if (hit.length) add('C15', 'medium', t.key, 'main', `main changed ${hit.length} file(s) its plan names since the plan was written; re-read them before building`, { plan: path.basename(plan), since, files: hit.slice(0, 20) });
   }
@@ -818,7 +841,10 @@ export function scan({ repo, board, agents, npm, plans = {}, withProcesses = tru
   conflicts.sort((x, y) => SEVERITY[x.severity] - SEVERITY[y.severity] || x.kind.localeCompare(y.kind));
   const close = closeCheck ? { checkedAt: closeCheck.checkedAt || null, rows: c20.length } : null;
   const hotSummary = hotLookResult ? { checkedAt: hotLookResult.checkedAt || null, repo: hotLookResult.repo || null, error: hotLookResult.error || null, rows: (hotLookResult.hot || []).length } : null;
-  return { generatedAt: new Date().toISOString(), close, hot: hotSummary, dead: dead.rows, absent: dead.absent, main: { path: main, ref: mainRef, base: baseInfo.sha, baseNote: baseInfo.fallback, phases: mainPhases.length, nextPhase: mainMax + 1, mcpVersion: mainVersion, npmLatest: npm, distStale: Boolean(dist && dist.newestSource > dist.builtAt) }, tickets, conflicts, processes };
+  // TCK-1907: a bt-bartender space has none of md-manager's shared files, phases, schema, npm, MCP build, test database,
+  // ports or lockfile, so those rules are off there.
+  const kept = kind === 'bt-bartender' ? conflicts.filter((c) => !MD_MANAGER_ONLY_KINDS.includes(c.kind)) : conflicts;
+  return { generatedAt: new Date().toISOString(), space: spaceInfo && !spaceInfo.error ? spaceInfo.name : null, spaceNote: spaceInfo && spaceInfo.error ? `--space ${space}: no ticket of the board is in that space (${spaceInfo.error})` : null, kind, close, hot: hotSummary, dead: dead.rows, absent: dead.absent, main: { path: main, ref: mainRef, base: baseInfo.sha, baseNote: baseInfo.fallback, phases: mainPhases.length, nextPhase: mainMax + 1, mcpVersion: mainVersion, npmLatest: npm, distStale: Boolean(dist && dist.newestSource > dist.builtAt) }, tickets, conflicts: kept, processes };
 }
 
 function report(r) {
@@ -1385,7 +1411,7 @@ function selftest() {
       eq('C21 CLI: the scan looks for hot orphans on this machine and saves its samples to <Claude folder>/coord/cpu-samples.json', [Boolean(j && j.hot && j.hot.error === null && typeof j.hot.rows === 'number'), fs.existsSync(path.join(cfg20, 'coord', 'cpu-samples.json'))], [true, true]);
       eq('C21 CLI: the default look is on the main checkout of --repo (so ticket worktrees count)', j && j.hot && j.hot.repo, repo); }
     const watchSrc = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'coord-watch.mjs'), 'utf8');
-    eq('C20: the watcher runs this scan without --close-check, so it reads the same default file as the Chief', [watchSrc.includes("[path.join(here, 'coord-scan.mjs'), '--board', boardFile, '--repo', repo, '--requests', requestsFile, '--json']"), watchSrc.includes('scanArgv(HERE, boardFile, args.repo, requestsFile)'), watchSrc.includes('close-check')], [true, true, false]);
+    eq('C20: the watcher runs this scan without --close-check, so it reads the same default file as the Chief', [watchSrc.includes("[path.join(here, 'coord-scan.mjs'), '--board', boardFile, '--repo', repo, '--requests', requestsFile, ...(space ? ['--space', space] : []), '--json']"), watchSrc.includes('scanArgv(HERE, boardFile, args.repo, requestsFile, args.space)'), watchSrc.includes('close-check')], [true, true, false]);
 
     // TCK-2000: the base is origin/<branch>. The main checkout's own main lags behind it here, as on
     // 2026-12-06 (18 commits), when every ticket cut from origin/main showed main's newer files as its own.
@@ -1421,6 +1447,90 @@ function selftest() {
       eq('base: --base main measures against the local main, where main\'s newer files count as the ticket\'s (the old behavior)', [tk(rOld, 'TCK-21').committed.sort(), rOld.main.ref], [['b.txt', 'c/d.txt'], 'main']);
       let bad = null; try { run({ base: 'no-such-ref' }); } catch (e) { bad = e.message; }
       eq('base: a --base that is not a commit is refused', Boolean(bad && bad.includes('is not a commit')), true);
+      {
+        // TCK-1907: one space's tickets. A Loftware (bt-bartender) ticket maps to its study worktree by the Jira key its
+        // branch or folder names, is measured against the base its Fix version names, and md-manager's own rules are off.
+        sh(other, 'checkout', '-q', '-b', 'dev/14.x.x'); write(other, 'd14.txt', 'd\n'); sh(other, 'add', '-A'); sh(other, 'commit', '-q', '-m', 'dev 14');
+        sh(other, 'push', '-q', 'origin', 'dev/14.x.x'); sh(other, 'checkout', '-q', 'main'); sh(m, 'fetch', '-q', 'origin');
+        const s30 = path.join(rr, 'md-BPLAT-555'); sh(m, 'worktree', 'add', '-q', '-b', 'study/BPLAT-555-print-loops', s30, 'origin/dev/14.x.x');
+        write(s30, 'shared.txt', 'x\n'); write(s30, 'package-lock.json', '{}\n'); sh(s30, 'add', '-A'); sh(s30, 'commit', '-q', '-m', 'fix');
+        const s31 = path.join(rr, 'md-PHOENIX-9'); sh(m, 'worktree', 'add', '-q', '-b', 'wip-31', s31, 'origin/main');
+        write(s31, 'shared.txt', 'y\n'); sh(s31, 'add', '-A'); sh(s31, 'commit', '-q', '-m', 'other');
+        const t23 = path.join(rr, 'md-tck-23'); sh(m, 'worktree', 'add', '-q', '-b', 'loop/tck-23', t23, 'origin/main');
+        write(t23, 'package-lock.json', '{}\n'); sh(t23, 'add', '-A'); sh(t23, 'commit', '-q', '-m', 'lock');
+        // The base moves on after the study worktree was cut (main does not): the ticket is behind its base, not behind main.
+        sh(other, 'checkout', '-q', 'dev/14.x.x'); write(other, 'd14b.txt', 'later\n'); write(other, 'shared.txt', 'base\n'); write(other, 'c14/later.txt', 'l\n'); sh(other, 'add', '-A'); sh(other, 'commit', '-q', '-m', 'dev 14 later');
+        sh(other, 'push', '-q', 'origin', 'dev/14.x.x'); sh(other, 'checkout', '-q', 'main'); sh(m, 'fetch', '-q', 'origin');
+        const profiles = parseProfiles({ version: 1, hosts: {}, spaces: { Loftware: { kind: 'bt-bartender', repo: m, fixVersions: [{ names: ['BTO 12.4'], base: 'dev/14.x.x' }] } } }).profiles;
+        const bL = { issues: [
+          { key: 'TCK-30', work_status: 'implementing', space: 'Loftware', space_id: 3, title: 'BPLAT-555: print loops', refs: { jira: [{ key: 'BPLAT-555', fix_versions: ['BTO 12.4'] }] } },
+          { key: 'TCK-31', work_status: 'implementing', space: 'Loftware', space_id: 3, title: 'PHOENIX-9 / BPLAT-1: a clone', refs: null },
+          { key: 'TCK-23', work_status: 'implementing', space: 'Noesis', space_id: null, title: 'a Noesis ticket' },
+        ] };
+        const rL = run({ board: bL, space: 'Loftware', profiles });
+        const t30 = tk(rL, 'TCK-30');
+        const t31 = tk(rL, 'TCK-31');
+        eq('space: only the space\'s tickets are scanned, and the result names the space and its kind', [rL.tickets.map((t) => t.key), rL.space, rL.kind, rL.spaceNote], [['TCK-30', 'TCK-31'], 'Loftware', 'bt-bartender', null]);
+        eq('space: a study worktree maps by the Jira key of its branch, or of its folder', [t30.worktree, t30.mapBy, t31.worktree, t31.mapBy], [s30, 'jira', s31, 'jira']);
+        eq('space: each ticket is measured against the base its Fix version names (dev 14\'s own files are not the ticket\'s, and it is behind dev 14, not main)', [t30.baseRef, t30.committed.sort(), t30.behind, rL.conflicts.filter((c) => c.kind === 'C16' && c.a === 'TCK-30').map((c) => c.detail.startsWith('1 commit(s) behind origin/dev/14.x.x'))], ['origin/dev/14.x.x', ['package-lock.json', 'shared.txt'], 1, [true]]);
+        eq('space: the files the base changed and the merge into the base are measured against the base too', [t30.mainMovedOn, t30.mainConflicts], [['shared.txt'], ['shared.txt']]);
+        eq('space: a ticket with no Fix version is measured against the main ref, and its row says why', [t31.baseRef, /no Jira Fix version.*measured against origin\/main/.test(t31.baseNote || ''), t31.committed], ['origin/main', true, ['shared.txt']]);
+        const kindsL = [...new Set(rL.conflicts.map((c) => c.kind))];
+        eq('space: md-manager\'s own rules are off in a bt-bartender space (no C12), the others stay (C2)', [kindsL.includes('C2'), kindsL.filter((k) => MD_MANAGER_ONLY_KINDS.includes(k))], [true, []]);
+        const rN = run({ board: bL, space: 'default', profiles });
+        eq('space: "default" scans the default space with md-manager\'s rules (C12 for its lockfile)', [rN.tickets.map((t) => t.key), rN.kind, rN.conflicts.some((c) => c.kind === 'C12' && c.a === 'TCK-23')], [['TCK-23'], 'md-manager', true]);
+        const r3id = run({ board: bL, space: '3', profiles });
+        eq('space: an id resolves to the space\'s own profile (its kind and its Jira mapping)', [r3id.kind, tk(r3id, 'TCK-30').worktree, tk(r3id, 'TCK-30').mapBy], ['bt-bartender', s30, 'jira']);
+        eq('space: an id names the same space; a space no row names scans nothing and says so', [run({ board: bL, space: '3', profiles }).tickets.map((t) => t.key), run({ board: bL, space: 'Nowhere', profiles }).tickets.length, /--space Nowhere: no ticket of the board is in that space/.test(run({ board: bL, space: 'Nowhere', profiles }).spaceNote || '')], [['TCK-30', 'TCK-31'], 0, true]);
+        const rAll = run({ board: bL });
+        eq('space: without --space every ticket is scanned as md-manager, and a study folder maps to no ticket (as before)', [rAll.tickets.map((t) => t.key).sort(), rAll.kind, rAll.space, tk(rAll, 'TCK-30').worktree], [['TCK-23', 'TCK-30', 'TCK-31'], 'md-manager', null, null]);
+        // The command line: --space with --profiles takes the space's repository when --repo is not given.
+        const bLFile = path.join(rr, 'board-loftware.json'); fs.writeFileSync(bLFile, JSON.stringify(bL));
+        const profFile = path.join(rr, 'profiles.json'); fs.writeFileSync(profFile, JSON.stringify({ version: 1, hosts: {}, spaces: { Loftware: { kind: 'bt-bartender', repo: m, fixVersions: [{ names: ['BTO 12.4'], base: 'dev/14.x.x' }] } } }));
+        const cliL = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--board', bLFile, '--agents', path.join(rr, 'no-agents.json'), '--npm-latest', '2.12.0', '--space', 'Loftware', '--profiles', profFile, '--json'], { cwd: rr, encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: path.join(rr, 'cfg'), COORD_HOT_SAMPLES: '', COORD_ABSENT_FILE: '' }, timeout: 120_000 });
+        let jL = null; try { jL = JSON.parse(cliL.stdout); } catch { /* reported below */ }
+        eq('space CLI: --space and --profiles scan the space in its profile\'s repository', [cliL.status, jL && jL.main.path, jL && jL.tickets.map((t) => t.key)], [0, m, ['TCK-30', 'TCK-31']]);
+        const cliEnv = { ...process.env, CLAUDE_CONFIG_DIR: path.join(rr, 'cfg'), COORD_HOT_SAMPLES: '', COORD_ABSENT_FILE: '' };
+        const cliId = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--board', bLFile, '--agents', path.join(rr, 'no-agents.json'), '--npm-latest', '2.12.0', '--space', '3', '--profiles', profFile, '--json'], { cwd: rr, encoding: 'utf8', env: cliEnv, timeout: 120_000 });
+        let jId = null; try { jId = JSON.parse(cliId.stdout); } catch { /* reported below */ }
+        eq('space CLI: an id finds the space\'s profile, and with it its repository', [cliId.status, jId && jId.main.path, jId && jId.kind], [0, m, 'bt-bartender']);
+        // The board may also be a plain array of rows (the header allows both forms).
+        const bLArrFile = path.join(rr, 'board-loftware-array.json'); fs.writeFileSync(bLArrFile, JSON.stringify(bL.issues));
+        const cliArr = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--board', bLArrFile, '--agents', path.join(rr, 'no-agents.json'), '--npm-latest', '2.12.0', '--space', '3', '--profiles', profFile, '--json'], { cwd: rr, encoding: 'utf8', env: cliEnv, timeout: 120_000 });
+        let jArr = null; try { jArr = JSON.parse(cliArr.stdout); } catch { /* reported below */ }
+        eq('space CLI: with a plain-array board, an id resolves too, and the profile gives the repository', [cliArr.status, jArr && jArr.main.path, jArr && jArr.space, jArr && jArr.tickets.map((t) => t.key)], [0, m, 'Loftware', ['TCK-30', 'TCK-31']]);
+        const cliBare = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--board', bLFile, '--repo', m, '--space', '--json'], { encoding: 'utf8', env: cliEnv, timeout: 120_000 });
+        eq('space CLI: --space with no value is refused (exit 2)', cliBare.status, 2);
+        fs.writeFileSync(path.join(rr, 'broken-profiles.json'), '{');
+        const cliBad = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--board', bLFile, '--repo', m, '--space', 'Loftware', '--profiles', path.join(rr, 'broken-profiles.json'), '--json'], { encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: path.join(rr, 'cfg'), COORD_HOT_SAMPLES: '', COORD_ABSENT_FILE: '' }, timeout: 120_000 });
+        eq('space CLI: a broken profiles file with --space stops the scan (exit 2)', [cliBad.status, /coord-scan: .*profiles/.test(cliBad.stderr)], [2, true]);
+        const cliNoSpace = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--board', bLFile, '--repo', m, '--agents', path.join(rr, 'no-agents.json'), '--npm-latest', '2.12.0', '--profiles', path.join(rr, 'broken-profiles.json'), '--json'], { encoding: 'utf8', env: cliEnv, timeout: 120_000 });
+        eq('space CLI: without --space the profiles file is not read, so a broken one changes nothing', cliNoSpace.status, 0);
+        // More of the Jira mapping and the base, on a second board of the same space.
+        const s40 = path.join(rr, 'md-BPLAT-77'); sh(m, 'worktree', 'add', '-q', '-b', 'study/BPLAT-77-crash', s40, 'origin/dev/14.x.x');
+        const s41 = path.join(rr, 'md-PHOENIX-61'); sh(m, 'worktree', 'add', '-q', '-b', 'wip-61', s41, 'origin/main');
+        const plan37 = path.join(rr, 'plan-37.md');
+        fs.writeFileSync(plan37, '# Plan\n\n## Critical files\n- `c14/later.txt`\n');
+        const hourAgo = new Date(Date.now() - 3600_000);
+        fs.utimesSync(plan37, hourAgo, hourAgo);
+        const profiles2 = parseProfiles({ version: 1, hosts: {}, spaces: { Loftware: { kind: 'bt-bartender', repo: m, fixVersions: [{ names: ['BTO 12.4'], base: 'dev/14.x.x' }, { names: ['BTO 13'], base: 'dev/13.x.x' }] } } }).profiles;
+        const L = (o) => ({ work_status: 'implementing', space: 'Loftware', space_id: 3, ...o });
+        const bL2 = { issues: [
+          bL.issues[0], bL.issues[1],
+          L({ key: 'TCK-35', title: 'a ticket named by its worktree field', worktree: s30 }),
+          L({ key: 'TCK-36', title: 'BPLAT-36: an old version', refs: { jira: [{ key: 'BPLAT-36', fix_versions: ['BTO 13'] }] } }),
+          L({ key: 'TCK-37', work_status: 'planning', title: 'BPLAT-37: a plan', refs: { jira: [{ key: 'BPLAT-37', fix_versions: ['BTO 12.4'] }] } }),
+          L({ key: 'TCK-40', title: 'Fix the BPLAT-77 crash' }),
+          L({ key: 'TCK-41', title: 'BPLAT-60 / PHOENIX-61: a clone' }),
+        ] };
+        const r2b = run({ board: bL2, space: 'Loftware', profiles: profiles2, plans: { 'TCK-37': plan37 } });
+        eq('space: a ticket whose only key is in the middle of its title maps by that key, as coord-start names its worktree', [tk(r2b, 'TCK-40').worktree, tk(r2b, 'TCK-40').mapBy], [s40, 'jira']);
+        eq('space: a worktree named by a key that is not the ticket\'s first still maps', [tk(r2b, 'TCK-41').worktree, tk(r2b, 'TCK-41').mapBy], [s41, 'jira']);
+        const c2 = r2b.conflicts.filter((c) => c.kind === 'C2').map((c) => [c.a, c.b]);
+        eq('space: a Jira-mapped ticket leads its worktree before a ticket mapped by its worktree field (C2 pairs the lead, never TCK-35)', [r2b.conflicts.some((c) => c.kind === 'C13' && [c.a, c.b].includes('TCK-35')), c2.some(([a, b]) => a === 'TCK-30' && b === 'TCK-31'), c2.some((pair) => pair.includes('TCK-35'))], [true, true, false]);
+        eq('space: a base that is not fetched is measured against the main ref, and its row says so', [tk(r2b, 'TCK-36').baseRef, /origin\/dev\/13\.x\.x is not fetched \(measured against origin\/main\)/.test(tk(r2b, 'TCK-36').baseNote || '')], ['origin/main', true]);
+        eq('space: C15 reads the base\'s history: the base changed a file the plan names', r2b.conflicts.filter((c) => c.kind === 'C15').map((c) => [c.a, c.evidence.files]), [['TCK-37', ['c14/later.txt']]]);
+      }
       // origin moves on again and is fetched: both tickets are now behind origin/main.
       write(other, 'f.txt', 'f\n'); sh(other, 'add', '-A'); sh(other, 'commit', '-q', '-m', 'ship f'); sh(other, 'push', '-q', 'origin', 'main'); sh(m, 'fetch', '-q', 'origin');
       const refsBefore3 = refsM();
@@ -1662,7 +1772,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (!a.startsWith('--')) continue;
     const next = argv[i + 1];
-    if (next !== undefined && !next.startsWith('--') && ['repo', 'board', 'agents', 'npm-latest', 'plans', 'close-check', 'decisions', 'base', 'requests'].includes(a.slice(2))) { out[a.slice(2)] = next; i++; } else out[a.slice(2)] = true;
+    if (next !== undefined && !next.startsWith('--') && ['repo', 'board', 'agents', 'npm-latest', 'plans', 'close-check', 'decisions', 'base', 'requests', 'space', 'profiles'].includes(a.slice(2))) { out[a.slice(2)] = next; i++; } else out[a.slice(2)] = true;
   }
   return out;
 }
@@ -1671,15 +1781,32 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const args = parseArgs(process.argv.slice(2));
   if (args.selftest) process.exit(selftest());
   if (!args.board || !fs.existsSync(args.board)) {
-    console.error('usage: coord-scan.mjs --board <tickets.json> [--repo <main checkout>] [--base <ref>] [--agents <agents.json>] [--npm-latest <version>] [--plans <{"TCK-n": "plan.md"}>] [--close-check <file>] [--decisions <answered.json>] [--requests <requests.json>] [--json] | --selftest');
+    console.error('usage: coord-scan.mjs --board <tickets.json> [--repo <main checkout>] [--space <name|id|default> [--profiles <file>]] [--base <ref>] [--agents <agents.json>] [--npm-latest <version>] [--plans <{"TCK-n": "plan.md"}>] [--close-check <file>] [--decisions <answered.json>] [--requests <requests.json>] [--json] | --selftest');
     process.exit(2);
   }
   if (args.base === true) {
     console.error('coord-scan: --base needs a ref, such as origin/main');
     process.exit(2);
   }
+  if (args.space === true || args.profiles === true) {
+    console.error('coord-scan: --space needs a space name, and --profiles a file');
+    process.exit(2);
+  }
+  // TCK-1907: with --space, the profiles file names the space's repository (when --repo is not given).
+  const loaded = typeof args.space === 'string' ? loadProfiles(typeof args.profiles === 'string' ? args.profiles : undefined) : null;
+  if (loaded && loaded.error) {
+    console.error(`coord-scan: ${loaded.error}`);
+    process.exit(2);
+  }
+  const boardJson = JSON.parse(fs.readFileSync(args.board, 'utf8'));
+  // The space is resolved as scan() resolves it (a name, "default" or an id), so the profile is the space's own.
+  let profileRepo = null;
+  if (loaded) {
+    const sp = resolveSpace(spacesOfBoard(Array.isArray(boardJson) ? boardJson : boardJson.issues || []), args.space);
+    profileRepo = profileFor(loaded.profiles, sp.error ? args.space : sp.name).repo;
+  }
   const plans = args.plans ? JSON.parse(fs.readFileSync(args.plans, 'utf8')) : {};
-  const result = scan({ repo: path.resolve(args.repo || process.cwd()), board: JSON.parse(fs.readFileSync(args.board, 'utf8')), agents: loadAgents(args.agents), npm: npmLatest(args['npm-latest']), plans, closeCheck: readCloseCheck(args['close-check']), decisions: readDecisions(args.decisions), base: typeof args.base === 'string' ? args.base : null, requests: readRequests(args.requests), absent: readAbsent() });
+  const result = scan({ space: typeof args.space === 'string' ? args.space : null, profiles: loaded ? loaded.profiles : null, repo: path.resolve(args.repo || profileRepo || process.cwd()), board: boardJson, agents: loadAgents(args.agents), npm: npmLatest(args['npm-latest']), plans, closeCheck: readCloseCheck(args['close-check']), decisions: readDecisions(args.decisions), base: typeof args.base === 'string' ? args.base : null, requests: readRequests(args.requests), absent: readAbsent() });
   // The dead sessions count the scans in a row that missed a session: this scan's list is the next one's `absent`.
   try { saveAbsent(result.absent); } catch (e) { console.error(`coord-scan: could not save the absent sessions (${e.message})`); }
   console.log(args.json ? JSON.stringify(result, null, 2) : report(result));

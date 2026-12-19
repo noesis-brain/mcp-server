@@ -153,7 +153,7 @@ export async function readScanInputs(call) {
 }
 
 /** The scan's command line: the board, the main checkout and the saved requests. C20 reads the Chief's saved check from its default file. */
-export const scanArgv = (here, boardFile, repo, requestsFile) => [path.join(here, 'coord-scan.mjs'), '--board', boardFile, '--repo', repo, '--requests', requestsFile, '--json'];
+export const scanArgv = (here, boardFile, repo, requestsFile, space = null) => [path.join(here, 'coord-scan.mjs'), '--board', boardFile, '--repo', repo, '--requests', requestsFile, ...(space ? ['--space', space] : []), '--json'];
 /** The pause the Chief's inbox reports (TCK-2000): one message of the Chief's own inbox, which reading never changes. */
 export const pauseReader = (call, sessionOf) => async () => {
   const r = await call('GET', `/api/mcp/coordination/inbox?session=${encodeURIComponent(sessionOf())}&limit=1`);
@@ -494,7 +494,7 @@ async function realDeps(args, cfg, io = { fetch: (...a) => fetch(...a), agents: 
     scan: async (board) => {
       fs.writeFileSync(boardFile, JSON.stringify(board));
       fs.writeFileSync(requestsFile, JSON.stringify(await readScanInputs(call)));
-      const r = spawnSync(process.execPath, scanArgv(HERE, boardFile, args.repo, requestsFile), { encoding: 'utf8', timeout: 300_000, maxBuffer: 64 * 1024 * 1024 });
+      const r = spawnSync(process.execPath, scanArgv(HERE, boardFile, args.repo, requestsFile, args.space), { encoding: 'utf8', timeout: 300_000, maxBuffer: 64 * 1024 * 1024 });
       if (r.status !== 0) throw new Error(`coord-scan exit ${r.status}: ${(r.stderr || '').slice(0, 200)}`);
       return JSON.parse(r.stdout);
     },
@@ -722,6 +722,7 @@ async function selftest() {
   // INC-4's pin found its own text; the needle is built from parts now, so only realDeps' line can match it.
   eq('scan input: the watcher saves both lists before each scan', me.includes(['fs.writeFileSync(requestsFile, ', 'JSON.stringify(await readScanInputs(call)));'].join('')), true);
   eq('scan input: the scan gets the saved requests and no other input', scanArgv('/h', '/b.json', '/repo', '/r.json').slice(1), ['--board', '/b.json', '--repo', '/repo', '--requests', '/r.json', '--json']);
+  eq('scan input (TCK-1907): the watcher\'s --space goes to the scan', scanArgv('/h', '/b.json', '/repo', '/r.json', 'Loftware').slice(1), ['--board', '/b.json', '--repo', '/repo', '--requests', '/r.json', '--space', 'Loftware', '--json']);
 
   // The cards the owner answered (TCK-1983): a new one wakes the Chief, whose pass wakes the stopped loop it concerns.
   let answeredList = [{ id: 194, status: 'answered' }];

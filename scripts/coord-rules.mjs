@@ -84,7 +84,8 @@ function sessionOf(scan, key) {
 
 /**
  * The actions for one scan. Each is { key, type, ... } where type is:
- *   message    {to_session | null (everyone), ticket, body}; a message for one ticket whose
+ *   message    {to_session | null (everyone), ticket, body, space}; a message for everyone carries the scan's space
+ *              (TCK-1907), so the Chief posts it to its own space's sessions only; a message for one ticket whose
  *              ticket has no session becomes a note, so it never goes to everyone
  *   allocate   {what: 'mcp-version', ticket, inBranches}   (inBranches: every version a ticket's branch
  *              or the main checkout holds, sorted; the server cannot see them, so the next version skips them)
@@ -220,13 +221,13 @@ export function rulesFor(scan, done = []) {
         }
         break;
       case 'C8':
-        push(c, 'message', { type: 'message', to_session: null, ticket: null, body: `The main checkout's MCP build is older than its source. After it is rebuilt, run /mcp so your tools are current.` });
+        push(c, 'message', { type: 'message', to_session: null, space: scan.space ?? null, ticket: null, body: `The main checkout's MCP build is older than its source. After it is rebuilt, run /mcp so your tools are current.` });
         break;
       case 'C12':
-        push(c, 'message', { type: 'message', to_session: null, ticket: c.a, body: `${c.a} changes package-lock.json: after it ships, run npm install in your worktree.` });
+        push(c, 'message', { type: 'message', to_session: null, space: scan.space ?? null, ticket: c.a, body: `${c.a} changes package-lock.json: after it ships, run npm install in your worktree.` });
         break;
       case 'C18':
-        push(c, 'message', { type: 'message', to_session: null, ticket: null, body: `A shared Claude Code setting or hook changed (${c.detail}). Check that your loop still runs as expected.` });
+        push(c, 'message', { type: 'message', to_session: null, space: scan.space ?? null, ticket: null, body: `A shared Claude Code setting or hook changed (${c.detail}). Check that your loop still runs as expected.` });
         break;
       case 'C2':
         push(c, 'decide', { type: 'decide', category: 'rebase', rubric: SHARED_TWO_WAY, ticket: later, choice: `${later} rebases on ${first} after ${first} ships`, reason: `Both change files outside the shared list: ${c.detail}. The later ticket by number rebases, so the first one ships unchanged.`, evidence: [c.a, c.b] });
@@ -492,6 +493,9 @@ function selftest() {
   const appeared = rulesFor({ tickets: [{ key: 'TCK-2', sessionId: 's2' }], conflicts: [scan.conflicts[1]] }, lone.map((a) => a.key));
   eq('rules: once the session appears, the noted ticket still gets its message', appeared.map((a) => [a.type, a.key, a.to_session]), [['message', 'C16|TCK-2|main|message', 's2']]);
   const sessionless = rulesFor({ tickets: [], conflicts: scan.conflicts });
+  // TCK-1907: a message for everyone carries the scan's space, so the Chief posts it to its own space only.
+  const spaced = rulesFor({ ...scan, space: 'Loftware' }).filter((a) => a.type === 'message' && a.to_session === null);
+  eq('rules: a message for everyone carries the scan\'s space (none without --space); a message for one session carries none', [spaced.map((m) => m.space), by('message').filter((m) => m.to_session === null).map((m) => m.space), rulesFor({ ...scan, space: 'Loftware' }).filter((a) => a.type === 'message' && a.to_session !== null).every((m) => m.space === undefined)], [['Loftware', 'Loftware', 'Loftware'], [null, null, null], true]);
   eq('rules: with no sessions, only C8, C12 and C18 go to everyone', sessionless.filter((a) => a.type === 'message').map((m) => [m.key.split('|')[0], m.to_session]), [['C8', null], ['C12', null], ['C18', null]]);
   // A pair that arrives out of order (a stored row, a hand-made scan): the later ticket is the higher number, as a number.
   const reversed = rulesFor({ tickets: [{ key: 'TCK-9', sessionId: 's9' }, { key: 'TCK-10', sessionId: 's10' }], conflicts: [

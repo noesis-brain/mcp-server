@@ -74,6 +74,7 @@ import path from 'node:path';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { SELF_PID_WORD, claudePidFromEnv, isWindows, loadWinPorts, loadWinProcesses, runTool } from './coord-platform.mjs';
+import { baseFor, fixVersionsOf, inSpace, loadProfiles, profileFor, resolveSpace, ticketOfJiraWorktree } from './coord-profile.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const CLOSED_STATUSES = ['shipped', 'merged', 'dropped'];
@@ -407,7 +408,19 @@ export function readTranscript(text, now = Date.now()) {
 
 /** The machine-wide facts that every session's check shares. */
 export async function gather(args, deps) {
-  const repo = args.repo || process.cwd();
+  // TCK-1907: --space names the Chief's space, resolved as the server resolves it (a name, "default" or an id). Its
+  // profile gives the repository (when --repo is not given) and the kind. Without --space, everything is as before.
+  let space = null;
+  let profile = profileFor({ hosts: {}, spaces: {} }, undefined);
+  if (args.space !== undefined && args.space !== null) {
+    const listed = await deps.get('/api/mcp/backlog/spaces');
+    space = resolveSpace(listed && listed.spaces, args.space);
+    if (space.error) throw new Error(`--space ${args.space}: ${space.error}`);
+    const loaded = loadProfiles(args.profiles);
+    if (loaded.error) throw new Error(loaded.error);
+    profile = profileFor(loaded.profiles, space.name);
+  }
+  const repo = args.repo || profile.repo || process.cwd();
   const main = mainCheckout(repo);
   if (!main) throw new Error(`not a git repository: ${repo}`);
   // The main checkout's branch. A detached HEAD has none: then main (never the literal HEAD, which in a worktree is its own HEAD).
@@ -448,9 +461,10 @@ export async function gather(args, deps) {
     portSlots: allocations && Array.isArray(allocations.ports) ? allocations.ports : null,
     leases: leases && Array.isArray(leases.leases) ? leases.leases : null,
     configRepo, configWts: configRepo ? worktrees(configRepo) : [], hookStale, skills, now: deps.now(),
+    space, profile, kind: profile.kind, rows: statuses ? statuses.rows : [],
     scratchRoot: deps.scratchRoot ? deps.scratchRoot() : scratchRoot(),
   };
-  F.ticketOfDir = (dir) => { const w = worktreeOf(dir, F.wts); const n = w && path.resolve(w.path) !== path.resolve(main) ? ticketNumberOf(w) : null; return n ? `TCK-${n}` : null; };
+  F.ticketOfDir = (dir) => ticketOfWorktree(worktreeOf(dir, F.wts), F);
   F.bySid = new Map();
   // Every live session, background agents too: a background loop still works on its ticket (its tabs are in use).
   for (const a of (Array.isArray(agents) ? agents : []).filter((x) => x && sidOk(x.sessionId))) {
@@ -477,14 +491,47 @@ const LIST_LIMIT = 500; // the list route returns at most 500 rows
  */
 export async function loadStatuses(deps) {
   const map = new Map();
+  const rows = [];
   let truncated = false;
   for (const s of ALL_STATUSES) {
     const r = await deps.get(`/api/mcp/backlog/issues?status=${s}`);
     if (!r || !Array.isArray(r.issues)) return null;
     if (r.issues.length >= LIST_LIMIT) truncated = true;
-    for (const i of r.issues) if (i && TICKET_RE.test(i.key || '')) map.set(i.key, i.work_status || s);
+    for (const i of r.issues) {
+      if (!i || !TICKET_RE.test(i.key || '')) continue;
+      map.set(i.key, i.work_status || s);
+      // TCK-1907: what maps a study worktree to its ticket and names its base: the title, the Jira links and the space.
+      rows.push({ key: i.key, title: i.title ?? null, refs: i.refs ?? null, space_id: i.space_id ?? null, work_status: i.work_status || s });
+    }
   }
-  return { map, truncated };
+  return { map, truncated, rows };
+}
+
+/**
+ * The ticket a worktree belongs to (TCK-1907): never the main checkout. md-manager names it tck-<n> (branch or
+ * folder); in a bt-bartender space it is the ticket whose Jira keys hold the key its study branch or folder names.
+ */
+function ticketOfWorktree(w, F) {
+  if (!w || path.resolve(w.path) === path.resolve(F.main)) return null;
+  if (F.kind === 'bt-bartender') {
+    // Only the Chief's own space's tickets: another space's ticket with the same key never wins.
+    const row = ticketOfJiraWorktree((F.rows || []).filter((r) => !F.space || inSpace(r, F.space)), w, F.main);
+    return row ? row.key : null;
+  }
+  const n = ticketNumberOf(w);
+  return n ? `TCK-${n}` : null;
+}
+
+/** Whether a session belongs to the Chief's space (TCK-1907): its ticket is in the space, or, with no ticket, it works in the space's repository. */
+function inChiefSpace(agent, F) {
+  if (!F.space) return true;
+  const cached = F.bySid && F.bySid.get(agent.sessionId);
+  const key = cached && cached.ev ? cached.ev.key : null;
+  if (key) {
+    const row = (F.rows || []).find((r) => r.key === key);
+    return Boolean(row) && inSpace(row, F.space);
+  }
+  return Boolean(worktreeOf(agent.cwd, F.wts));
 }
 
 /** The machine-wide items for the owner, "after you close": listed once, never a reason. */
@@ -530,9 +577,8 @@ export function ticketEvidence(sid, cwd, F, transcript) {
     if (m) by.push(['loop-state', m[1]]);
   }
   for (const dir of [sc && sc.cwd, cwd]) {
-    const wt = worktreeOf(dir, F.wts);
-    const n = wt && path.resolve(wt.path) !== path.resolve(F.main) ? ticketNumberOf(wt) : null;
-    if (n) { by.push(['worktree-name', `TCK-${n}`]); break; }
+    const k = ticketOfWorktree(worktreeOf(dir, F.wts), F);
+    if (k) { by.push(['worktree-name', k]); break; }
   }
   return { key: by.length ? by[0][1] : null, by, sidecar: sc };
 }
@@ -540,8 +586,7 @@ export function ticketEvidence(sid, cwd, F, transcript) {
 /** The worktree where the session's work is: the loop's folder, a folder named for its ticket, else its own folder. Never the main checkout. */
 function workFolder(cwd, key, sc, F) {
   const notMain = (w) => w && path.resolve(w.path) !== path.resolve(F.main) ? w : null;
-  const n = key ? Number(key.slice(4)) : null;
-  return notMain(worktreeOf(sc && sc.cwd, F.wts)) || (n ? F.wts.find((w) => ticketNumberOf(w) === n && notMain(w)) : null) || notMain(worktreeOf(cwd, F.wts)) || null;
+  return notMain(worktreeOf(sc && sc.cwd, F.wts)) || (key ? F.wts.find((w) => notMain(w) && ticketOfWorktree(w, F) === key) || null : null) || notMain(worktreeOf(cwd, F.wts)) || null;
 }
 
 /** The files that a ticket's commits on a repository's branch changed: commits with the trailer
@@ -600,7 +645,7 @@ export async function checkSession(agent, F, deps, { selfCheck = false } = {}) {
   const status = key ? statusOf(key, F) : null;
   const wt = workFolder(agent.cwd, key, ev.sidecar, F);
   const n = key ? Number(key.slice(4)) : null;
-  const configWt = n && F.configRepo ? F.configWts.find((w) => ticketNumberOf(w) === n && path.resolve(w.path) !== path.resolve(F.configRepo)) || null : null;
+  const configWt = n && F.configRepo && F.kind !== 'bt-bartender' ? F.configWts.find((w) => ticketNumberOf(w) === n && path.resolve(w.path) !== path.resolve(F.configRepo)) || null : null;
   const state = agent.status || agent.state || null;
 
   // The facts the check could not read.
@@ -623,7 +668,17 @@ export async function checkSession(agent, F, deps, { selfCheck = false } = {}) {
   }
 
   // Its worktrees (md-manager, and the claude-config worktree of its ticket): uncommitted work and commits not on main.
-  if (wt) repoChecks(wt.path, F.mainRef, add);
+  if (wt && F.kind === 'bt-bartender') {
+    // TCK-1907: a study branch is never pushed, so its commits are an "after you close" item, counted against the
+    // base branch its Jira Fix version names; uncommitted work is still a reason.
+    const row = (F.rows || []).find((r) => r.key === key);
+    const b = row ? baseFor(F.profile, fixVersionsOf(row)) : { error: 'no row' };
+    // A base that is not fetched is counted against main, and the text says main.
+    const ref = b.base && git(wt.path, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${b.base}^{commit}`]).ok ? `origin/${b.base}` : F.mainRef;
+    repoChecks(wt.path, ref, (code, text, fixer, extra) => (code === 'not-on-main'
+      ? followUps.push({ code: 'study-commits', text: `${text.replace(/not on main$/, `not on ${ref}`)} (a study branch is never pushed)` })
+      : add(code, text, fixer, extra)));
+  } else if (wt) repoChecks(wt.path, F.mainRef, add);
   if (configWt) repoChecks(configWt.path, 'main', add);
 
   // Processes that run from its worktree or its scratch folders (TCK-1984) and are not the session, its parents, a shell or its own helpers.
@@ -667,7 +722,8 @@ export async function checkSession(agent, F, deps, { selfCheck = false } = {}) {
 
   // What its own commits changed and is not yet published or installed.
   const sub = path.join(F.main, MCP_DIR);
-  const subPaths = key ? ticketPaths(sub, 'HEAD', key) : [];
+  // The MCP package, the ticket hook and the skills are md-manager's (TCK-1907).
+  const subPaths = key && F.kind !== 'bt-bartender' ? ticketPaths(sub, 'HEAD', key) : [];
   const ownMcp = subPaths.length > 0;
   const unpublished = F.mainVersion && F.npm && verCmp(F.mainVersion, F.npm) > 0;
   if (ownMcp && unpublished) add('mcp-unpublished', `MCP ${F.mainVersion} on main is not on npm yet (npm has ${F.npm})`, 'owner');
@@ -717,7 +773,11 @@ export function interactive(agents) {
 export async function check(args, deps) {
   const F = await gather(args, deps);
   if (!F.agents) return { error: 'the check could not read `claude agents --json`', sessions: [] };
+  // TCK-1907: with --space, the ticket lists say which sessions are the space's; without them, none can be told apart.
+  if (F.space && !F.statuses) return { error: 'the check could not read the ticket lists, so it cannot tell which sessions are in the space', sessions: [] };
   let rows = interactive(F.agents);
+  // TCK-1907: with --space, a Chief checks, asks and closes only its own space's sessions.
+  if (F.space) rows = rows.filter((a) => inChiefSpace(a, F));
   if (args.session) rows = rows.filter((a) => a.sessionId === args.session);
   else if (args.pid) rows = rows.filter((a) => a.pid === Number(args.pid));
   // A session that checks itself (--pid or --session names the claude process this runs under) answers for itself.
@@ -1882,6 +1942,91 @@ async function selftest() {
       eq('TCK-1907: Windows processes, ports and folders come from PowerShell; no ps or lsof runs', [wps.get(41).command, wps.get(41).pgid, [...loadPorts(ps1, 'win32').entries()], loadCwds(ps1, 'win32').size, [...new Set(seen)]], ['node server.js', 41, [[41, [5555]]], 0, ['powershell.exe']]);
     }
 
+    {
+      // TCK-1907: the Chief of a bt-bartender space (--space) maps a study worktree to its ticket by the Jira key its
+      // branch or folder names, counts study commits against the ticket's base as an "after you close" item, and
+      // checks only its own space's sessions. Without --space nothing changes.
+      const bt = path.join(root, 'bt'); fs.mkdirSync(bt);
+      const btRemote = path.join(root, 'bt-remote.git');
+      sh(root, 'init', '-q', '--bare', '-b', 'main', btRemote);
+      sh(bt, 'init', '-q', '-b', 'main'); sh(bt, 'config', 'user.email', 't@t'); sh(bt, 'config', 'user.name', 't'); sh(bt, 'config', 'commit.gpgsign', 'false');
+      write(path.join(bt, 'a.txt'), 'a\n'); sh(bt, 'add', '-A'); sh(bt, 'commit', '-q', '-m', 'base');
+      sh(bt, 'remote', 'add', 'origin', btRemote); sh(bt, 'push', '-q', 'origin', 'main');
+      sh(bt, 'checkout', '-q', '-b', 'dev/14.x.x'); write(path.join(bt, 'd.txt'), 'd\n'); sh(bt, 'add', '-A'); sh(bt, 'commit', '-q', '-m', 'dev 14');
+      sh(bt, 'push', '-q', 'origin', 'dev/14.x.x'); sh(bt, 'checkout', '-q', 'main'); sh(bt, 'fetch', '-q', 'origin');
+      // A study worktree named by branch (and folder), and one named by its folder only.
+      const study = path.join(root, 'bt-BPLAT-555'); sh(bt, 'worktree', 'add', '-q', '-b', 'study/BPLAT-555-print-loops', study, 'origin/dev/14.x.x');
+      write(path.join(study, 'fix.txt'), 'fix\n'); sh(study, 'add', '-A'); sh(study, 'commit', '-q', '-m', 'fix');
+      write(path.join(study, 'draft.txt'), 'not committed\n'); // uncommitted work stays a reason
+      const folderOnly = path.join(root, 'bt-PHOENIX-9'); sh(bt, 'worktree', 'add', '-q', '-b', 'wip-other', folderOnly, 'main');
+      write(path.join(folderOnly, 'w.txt'), 'w\n'); sh(folderOnly, 'add', '-A'); sh(folderOnly, 'commit', '-q', '-m', 'wip');
+      // A ticket with no Jira link (before INC-10's refs, or made by hand): only its title names its key.
+      const titleOnly = path.join(root, 'bt-BPLAT-700'); sh(bt, 'worktree', 'add', '-q', '-b', 'study/BPLAT-700-title-only', titleOnly, 'main');
+      const prof = path.join(root, 'bt-profiles.json');
+      write(prof, JSON.stringify({ version: 1, hosts: {}, spaces: { Loftware: { kind: 'bt-bartender', repo: bt, fixVersions: [{ names: ['BTO 12.4'], base: 'dev/14.x.x' }, { names: ['BTO 13'], base: 'dev/13.x.x' }] } } }));
+      const btIssues = [
+        // A Noesis ticket with the same key as a Loftware study worktree, listed first: it never wins that worktree for the
+        // Loftware Chief.
+        { key: 'TCK-33', work_status: 'implementing', title: 'BPLAT-555: the same key in Noesis', refs: { jira: [{ key: 'BPLAT-555' }] }, space_id: null },
+        { key: 'TCK-30', work_status: 'implementing', title: 'BPLAT-555: print loops', refs: { jira: [{ key: 'BPLAT-555', fix_versions: ['BTO 12.4'] }] }, space_id: 3 },
+        { key: 'TCK-31', work_status: 'implementing', title: 'PHOENIX-9 / BPLAT-1: a clone', refs: { jira: [{ key: 'PHOENIX-9', fix_versions: ['BTO 13'] }] }, space_id: 3 },
+        { key: 'TCK-32', work_status: 'implementing', title: 'a Noesis ticket', refs: null, space_id: null },
+        { key: 'TCK-34', work_status: 'implementing', title: 'BPLAT-700: mapped by its title only', refs: null, space_id: 3 },
+      ];
+      const btGet = async (p) => {
+        if (p === '/api/mcp/backlog/spaces') return { spaces: [{ id: 1, name: 'Noesis', is_default: true }, { id: 3, name: 'Loftware', is_default: false }] };
+        if (p === '/api/mcp/coordination/allocations') return { allocations: [], ports: [] };
+        if (p === '/api/mcp/coordination/leases') return { leases: [], waiters: [] };
+        const m = /^\/api\/mcp\/backlog\/issues\?status=([a-z_]+)$/.exec(p);
+        return m ? { issues: btIssues.filter((i) => i.work_status === m[1]) } : null;
+      };
+      const bsid = (n) => `0000003${n}-aaaa-4bbb-8ccc-dddddddddddd`;
+      const btAgents = [
+        { pid: 301, cwd: study, kind: 'interactive', sessionId: bsid(1), name: 'loft', status: 'idle' },
+        { pid: 302, cwd: folderOnly, kind: 'interactive', sessionId: bsid(2), name: 'loft2', status: 'idle' },
+        { pid: 303, cwd: repo, kind: 'interactive', sessionId: bsid(3), name: 'noesis', status: 'idle' },
+        { pid: 304, cwd: study, kind: 'interactive', sessionId: bsid(4), name: 'noesis-here', status: 'idle' },
+        { pid: 305, cwd: bt, kind: 'interactive', sessionId: bsid(5), name: 'loft-main', status: 'idle' },
+        { pid: 306, cwd: study, kind: 'interactive', sessionId: bsid(6), name: 'unknown-ticket', status: 'idle' },
+        { pid: 307, cwd: titleOnly, kind: 'interactive', sessionId: bsid(7), name: 'title-only', status: 'idle' },
+      ];
+      // bsid(4) works in a Loftware folder but is bound to a Noesis ticket: its ticket's space decides.
+      write(path.join(cfg, 'tck-bindings', `${bsid(4)}.json`), JSON.stringify({ key: 'TCK-32', status: 'implementing', bound_session_id: bsid(4) }));
+      // bsid(5) runs in the main checkout, bound to TCK-30: its work is in TCK-30's study worktree.
+      write(path.join(cfg, 'tck-bindings', `${bsid(5)}.json`), JSON.stringify({ key: 'TCK-30', status: 'implementing', bound_session_id: bsid(5) }));
+      // bsid(6) is bound to a ticket that is not on the board: never in the space, whatever its folder.
+      write(path.join(cfg, 'tck-bindings', `${bsid(6)}.json`), JSON.stringify({ key: 'TCK-99', status: 'implementing', bound_session_id: bsid(6) }));
+      const btDeps = deps({ agents: () => btAgents, get: btGet, ps: () => new Map(), cwds: () => new Map(), ports: () => new Map() });
+      try {
+        const rs = await check({ configRepo: null, space: 'Loftware', profiles: prof, all: true }, btDeps);
+        const bs = (n) => rs.sessions.find((x) => x.sessionId === bsid(n));
+        eq('space: only the space\'s sessions are checked: by ticket, or with no ticket by the space\'s repository (repo from the profile)', [rs.main, rs.sessions.map((x) => x.sessionId).sort()], [bt, [bsid(1), bsid(2), bsid(5), bsid(7)]]);
+        eq('space: a ticket with no Jira link maps by the key its title names', [bs(7).ticket && bs(7).ticket.key, bs(7).ticket && bs(7).ticket.by.includes('worktree-name')], ['TCK-34', true]);
+        eq('space: a session in the main checkout finds its ticket\'s study worktree by the Jira key', [bs(5).worktree, bs(5).followUps.some((f) => f.code === 'study-commits')], [study, true]);
+        eq('space: a study worktree maps to its ticket by the Jira key of its branch, or of its folder', [bs(1).ticket && bs(1).ticket.key, bs(1).ticket && bs(1).ticket.by.includes('worktree-name'), bs(2).ticket && bs(2).ticket.key], ['TCK-30', true, 'TCK-31']);
+        const study1 = bs(1).followUps.find((f) => f.code === 'study-commits');
+        eq('space: study commits are an "after you close" item counted against the ticket\'s base, never a reason', [bs(1).reasons.map((x) => x.code).includes('not-on-main'), Boolean(study1), study1 && /1 commit in .* is not on origin\/dev\/14\.x\.x \(a study branch is never pushed\)/.test(study1.text)], [false, true, true]);
+        eq('space: uncommitted work in a study worktree is still a reason', bs(1).reasons.map((x) => x.code).includes('uncommitted'), true);
+        const study2 = bs(2).followUps.find((f) => f.code === 'study-commits');
+        eq('space: a base that is not fetched is counted against main, and the text says main', Boolean(study2 && /1 commit in .* is not on main \(a study branch is never pushed\)/.test(study2.text)), true);
+        const rid = await check({ configRepo: null, repo: bt, space: '3', profiles: prof, all: true }, btDeps);
+        eq('space: an id finds the space\'s own profile (its tickets map by Jira key)', [rid.sessions.map((x) => x.sessionId).sort(), (rid.sessions.find((x) => x.sessionId === bsid(1)) || {}).ticket?.key], [[bsid(1), bsid(2), bsid(5), bsid(7)], 'TCK-30']);
+        const noLists = await check({ configRepo: null, space: 'Loftware', profiles: prof, all: true }, deps({ agents: () => btAgents, get: async (p) => (p.startsWith('/api/mcp/backlog/issues') ? null : btGet(p)), ps: () => new Map(), cwds: () => new Map(), ports: () => new Map() }));
+        eq('space: without the ticket lists, the check says so and checks no session', [Boolean(noLists.error && noLists.error.includes('ticket lists')), noLists.sessions.length], [true, 0]);
+        const refused = (argv) => { try { parseArgs(argv); return 'ok'; } catch { return 'refused'; } };
+        eq('space args: --space and --profiles are read; an empty --space is refused', [parseArgs(['check', '--all', '--space', 'Loftware', '--profiles', '/p.json']).space, parseArgs(['check', '--space', 'Loftware', '--profiles', '/p.json']).profiles, refused(['check', '--space', ' '])], ['Loftware', '/p.json', 'refused']);
+        let bad = null; try { await check({ configRepo: null, space: 'Nowhere', profiles: prof, all: true }, btDeps); } catch (e) { bad = e.message; }
+        eq('space: a space the owner does not have stops the check', Boolean(bad && bad.includes('--space Nowhere') && bad.includes('no Jot space named Nowhere')), true);
+        const ro = await check({ configRepo: null, repo: bt, all: true }, btDeps);
+        const ob = (n) => ro.sessions.find((x) => x.sessionId === bsid(n));
+        eq('space: without --space every session is checked, and a study folder has no tck-<n> ticket (as before)', [ro.sessions.length, ob(1).ticket, ob(1).reasons.map((x) => x.code).includes('not-on-main')], [7, null, true]);
+      } finally {
+        fs.rmSync(path.join(cfg, 'tck-bindings', `${bsid(4)}.json`), { force: true });
+        fs.rmSync(path.join(cfg, 'tck-bindings', `${bsid(5)}.json`), { force: true });
+        fs.rmSync(path.join(cfg, 'tck-bindings', `${bsid(6)}.json`), { force: true });
+      }
+    }
+
     // The dry run: the real CLI under --prove-read-only, where every side effect throws and is listed.
     // ps and lsof are this machine's own (read-only); the API address is closed, so each GET fails fast.
     const agentsFile = path.join(root, 'agents.json');
@@ -2022,7 +2167,7 @@ async function selftest() {
 
 // ── main ─────────────────────────────────────────────────────────────────────
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const args = { left: [] };
   const [cmd, ...rest] = argv;
   args.cmd = cmd;
@@ -2039,6 +2184,8 @@ function parseArgs(argv) {
     else if (a === '--self-pid') args.selfPid = Number(val());
     else if (a === '--closed') args.closed = val();
     else if (a === '--repo') args.repo = val();
+    else if (a === '--space') { args.space = val(); if (!args.space || !args.space.trim()) throw new Error('--space needs a space name, id or "default"'); }
+    else if (a === '--profiles') args.profiles = val();
     else if (a === '--agents') args.agents = val();
     else if (a === '--npm-latest') args.npmLatest = val();
     else if (a === '--config-repo') args.configRepo = val();
@@ -2049,7 +2196,7 @@ function parseArgs(argv) {
   return args;
 }
 
-const USAGE = 'usage: coord-close.mjs ask --session <id> [--by-message] [--closed <file>] [--json] | close --session <id> [--closed <file>] [--json] | gone --session <id> [--agents <file>] [--json] | check [--session <id> | --pid <pid> | --all [--save]] [--closed <file>] [--repo <main checkout>] [--agents <file>] [--json] [--prove-read-only] | record (--pid <pid> | --session <id>) --verdict yes|no [--left <text>]... | candidates [--self-pid <pid>] [--json] [--prove-read-only] | --selftest';
+const USAGE = 'usage: coord-close.mjs ask --session <id> [--by-message] [--closed <file>] [--json] | close --session <id> [--closed <file>] [--json] | gone --session <id> [--agents <file>] [--json] | check [--session <id> | --pid <pid> | --all [--save]] [--closed <file>] [--repo <main checkout>] [--space <name|id|default> [--profiles <file>]] [--agents <file>] [--json] [--prove-read-only] | record (--pid <pid> | --session <id>) --verdict yes|no [--left <text>]... | candidates [--self-pid <pid>] [--json] [--prove-read-only] | --selftest';
 
 /**
  * The Claude Code process this script runs under: CLAUDE_PID when Claude Code set it (TCK-1907; on Windows the parent
