@@ -280,6 +280,14 @@ The server exposes 19 MCP tools, grouped by domain:
 
 The `/noesis-ticket` skill drives them: start a ticket, `link` the session you are already in, set the status, refine, reset, or list. It also holds the procedure for new work in a bound session. A Shipped, Merged or Dropped ticket never moves (`TICKET_CLOSED`), and closing a ticket releases its binding.
 
+### Spaces, PCs and the Chiefs channel (2.32.0)
+
+- The coord tools take an optional `space` (a name, an id or "default"); with none, a list reads the calling session's space, and "all" lists every space. `coord_heartbeat` takes `space`, and `coord-watch.mjs` sends its Chief's space.
+- `coord_channel` reads and posts the Chiefs channel for a Chief. `coord_message` with `to: "chief"` reaches the live Chief of the sender's own space.
+- `backlog_refs` links Jira keys and Noesis notes to a ticket, and `backlog_get` returns them as `refs`.
+- The Chief's scripts run on Windows (shims through cmd.exe, CLAUDE_PID, PowerShell processes and ports, Windows Terminal tabs, a close by message only), and `scripts/coord-windows-smoke.mjs` checks those parts with dry runs.
+- Space profiles (`~/.claude/coord-profiles.json`): a bt-bartender space uses study worktrees, a base branch per Fix version and no merge or push at ship; the ticket hook follows the profile.
+
 ### Ship phrases and the ship lease (2.31.0)
 
 - The ticket hook counts a ship phrase ("ship it", "merge to main", ...) only in a prompt the owner typed. A task notification, a message from another session or a compaction summary that quotes one no longer brings the ship steps.
