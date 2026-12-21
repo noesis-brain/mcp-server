@@ -950,7 +950,8 @@ describe('the /noesis-chief skill ships in this package (TCK-1890)', () => {
     expect(first).toBeGreaterThan(0);
     expect(first).toBeLessThan(template.indexOf('## Before the first pass: does the server have the routes?'));
     expect(template).toContain('- Run `npm whoami`. When it fails and a ticket changes the MCP package (a C7 line, or `MCP changed` in the scan), put "npm login needed before <ticket> can publish" first under Needs you, and ask the owner to run `npm login` now.');
-    expect(template).toContain('1. **Needs you.** The owner-only steps found first (an npm login, a key, a production SQL yes), how many cards wait');
+    // TCK-2065: the Chiefs chat comes first in the report, so Needs you is item 2.
+    expect(template).toContain('2. **Needs you.** The owner-only steps found first (an npm login, a key, a production SQL yes), how many cards wait');
   });
 
   it('keeps the owner gates with the owner, records picks as parallel or after a ship, and has a report-only mode', () => {
@@ -959,7 +960,7 @@ describe('the /noesis-chief skill ships in this package (TCK-1890)', () => {
     expect(template).toContain('### 0. Paused?\n\nRead `coord_inbox` first. When `pause.paused` is true, the sessions are paused: the owner pressed "Pause all" on the\nChief view (`pause.by` is `owner`), or you sent the pause (`chief`). The pause holds you too.');
     expect(template).toContain('1. Run steps 0–3c again (`done.json` keeps the rules from repeating). Step 0 comes first: a paused wake reports `paused`, tells the owner which sessions are safe, and waits.');
     // TCK-1926: the Chief reports its role, answers the questions and plans on its route, and pulls main after a ship.
-    expect(template).toContain('report `coord_heartbeat` with `state: "running"` and `role: "chief"`');
+    expect(template).toContain('report `coord_heartbeat` with `state: "running"`, `role: "chief"` and `chief_name`');
     expect(template).toContain('Report `coord_heartbeat` with `state: "paused"`, `role: "chief"`');
     const at = (h: string) => template.indexOf(h);
     expect(at('### 3. The rules')).toBeLessThan(at('### 3b. Questions and plans that wait (TCK-1926)'));
@@ -1096,16 +1097,17 @@ describe('the /noesis-chief skill ships in this package (TCK-1890)', () => {
     expect(template).not.toContain('A pick is a suggestion: you never start a ticket.');
     // Every other line the starts added or changed, whole, so that text added to it is caught too.
     const lines = template.split('\n');
+    // TCK-2065 changed some of these lines (named Chiefs, the Chiefs chat, a Chief that never stops): pinned as they are now.
     for (const line of [
-      "description: Run the Chief of Staff (TCK-1890) — the coordinator for parallel Claude Code sessions that build Noesis Jot tickets. It reads the Jot board and the running sessions, scans every ticket worktree for conflicts, applies the mechanical rules itself (messages, MCP versions), records its judgment calls for the owner's review, and sends the decisions that need the owner to the Chief view on the Jot page as Decision Cards checked by cold readers. Use when the user says '/noesis-chief', 'chief of staff', 'run the chief', 'coordinate my sessions', 'check my sessions for conflicts', 'which ticket should ship first', 'what is waiting for me', 'what blocks my sessions', 'what should I start next', or 'chief watch'. It also starts and watches a Claude Code session for each ticket the owner hands it (TCK-1974). Use it when the user says '/noesis-chief start TCK-1968 TCK-1969', 'start these tickets' or 'start sessions for TCK-…'. Use it too when the user names tickets in words, such as 'fix the recently found bugs'.",
-      "argument-hint: \"[watch | close | start <ticket keys or words>] [--space <Jot space>] [--repo <main checkout>]\"",
-      "The Chief view's Up next shows this order. A pick is a suggestion: you start only the tickets the owner hands you (step 5b).",
+      "description: Run the Chief of Staff (TCK-1890) — the coordinator for parallel Claude Code sessions that build Noesis Jot tickets. It reads the Jot board and the running sessions, scans every ticket worktree for conflicts, applies the mechanical rules itself (messages, MCP versions), records its judgment calls for the owner's review, and sends the decisions that need the owner to the Chief view on the Jot page as Decision Cards checked by cold readers. Use when the user says '/noesis-chief', 'chief of staff', 'run the chief', 'coordinate my sessions', 'check my sessions for conflicts', 'which ticket should ship first', 'what is waiting for me', 'what blocks my sessions', 'what should I start next', or 'chief watch'. It also starts and watches a Claude Code session for each ticket handed to it, by the owner or in the Chiefs chat (TCK-1974, TCK-2065), and talks with the other named Chiefs and the owner in the Chiefs chat (TCK-2065). Use it when the user says '/noesis-chief start TCK-1968 TCK-1969', 'start these tickets' or 'start sessions for TCK-…'. Use it too when the user names tickets in words, such as 'fix the recently found bugs'.",
+      "argument-hint: \"[watch | close | start <ticket keys or words>] [--space <Jot space>] [--name <Chief name>] [--repo <main checkout>]\"",
+      "The Chief view's Up next shows this order. A pick is a suggestion: you start only the tickets handed to you, by the owner or in the Chiefs chat (step 5b).",
       "- Start no session (step 5b needs the server's `start` category): list the start queue in the report instead. In this mode the queue does not count as in flight (Watch mode), because nothing starts from it.",
-      "After every pass, while a ticket is active or anything is in flight, start the watcher as a background task (the Bash tool's",
-      "`run_in_background`). Also call `ScheduleWakeup` with 1800 seconds and the prompt `/noesis-chief watch` as a backup.",
+      "After every pass, start the watcher as a background task (the Bash tool's `run_in_background`). You never stop",
+      "backup. While nothing is in flight, arm no backup: the watcher has no model, so waiting for the next change costs no",
       "2. When the start queue holds tickets, or `coord-start.mjs list` has a row whose ticket is still open, run step 5b too: a ship or a free slot may let the next ticket start.",
-      "3. **What I did.** One line per message sent, per version handed out, per question or plan answered, per session started and per pull of the main checkout, with the rule.",
-      "4. **Started sessions.** Each row of `coord-start.mjs list`: the ticket, its session, its state and what needs the owner. Then each ticket still in the start queue, with what it waits for. It waits for a free slot, a named ticket's ship, the owner's card, or a reason the owner must fix.",
+      "4. **What I did.** One line per message sent, per version handed out, per question or plan answered, per session started and per pull of the main checkout, with the rule.",
+      "5. **Started sessions.** Each row of `coord-start.mjs list`: the ticket, its session, its state and what needs the owner. Then each ticket still in the start queue, with what it waits for. It waits for a free slot, a named ticket's ship, the owner's card, or a reason the owner must fix.",
       "4. Report only the new and the resolved findings, any new card, the questions and plans you answered or left, and any pull. Also report each session you started, and each one that needs the owner.",
       "- Since TCK-1974, the Chief starts a session for each ticket the owner hands it (`/noesis-chief start`). Before, a pick was only a suggestion.",
       "tokens. Start a new one after every pass. The `ScheduleWakeup` backup wakes you when nothing changes, or when the",
@@ -1155,9 +1157,11 @@ describe('the scan watcher ships in this package (TCK-1890)', () => {
     expect(mod.parseArgs(['--wake', '--chief-pid', '42', '--repo', '/r'])).toMatchObject({ wake: true, chiefPid: 42, repo: '/r' });
     expect(template).toContain('`ScheduleWakeup` with 1800 seconds and the prompt `/noesis-chief watch`');
     // TCK-1907: ${CLAUDE_PID:-$PPID}, because in Git Bash on Windows $PPID is 1 and coord-watch refuses --chief-pid 1.
-    expect(template).toContain('S=<repo>/md-manager-mcp-server/scripts   # a bt-bartender space: S as in Spaces and PCs\nnode $S/coord-watch.mjs --wake --chief-pid ${CLAUDE_PID:-$PPID} --repo <repo>');
+    // TCK-2065: the watcher also gets the space and the Chief's name (its heartbeat sends the name; its chat mark is kept under it).
+    expect(template).toContain('S=<repo>/md-manager-mcp-server/scripts   # a bt-bartender space: S as in Spaces and PCs\nnode $S/coord-watch.mjs --wake --chief-pid ${CLAUDE_PID:-$PPID} --space <space> --name <your name> --repo <repo>');
+    expect(mod.parseArgs(['--wake', '--chief-pid', '42', '--space', 'Noesis', '--name', 'Mac', '--repo', '/r'])).toMatchObject({ space: 'Noesis', name: 'Mac', repo: '/r' });
     expect(template).not.toMatch(/--(chief|self)-pid \$PPID/);
-    expect(template).toContain("(the Bash tool's\n`run_in_background`)");
+    expect(template).toContain("(the Bash tool's `run_in_background`)");
     expect(template).not.toContain('coord-watch.mjs --start');
     expect(template).toContain('There is no scan watcher in this mode: use only the `ScheduleWakeup` wake of Watch mode.');
     expect(mod.ACTIVE_STATUSES).toEqual(['planning', 'ready_to_implement', 'implementing', 'iterating', 'ready_to_merge', 'deploying']);
@@ -1181,12 +1185,15 @@ describe('the scan watcher ships in this package (TCK-1890)', () => {
   // TCK-2000 (AC18): the five things the skill says, each pinned whole where a changed word would change what the Chief does.
   it('(a) starts the watcher after every pass while a ticket is active or anything is in flight, with a ScheduleWakeup backup', () => {
     const watchMode = template.slice(template.indexOf('## Watch mode'), template.indexOf('## What changed from version 0'));
-    expect(watchMode).toContain('After every pass, while a ticket is active or anything is in flight, start the watcher as a background task');
-    // The start rule and the stop rule meet: no state is left where the Chief neither watches nor stops.
-    expect(watchMode).toContain('When nothing is in flight and no ticket is active, stop.');
+    // TCK-2065: the Chief never stops; the backup is armed only while something is in flight.
+    expect(watchMode).toContain('After every pass, start the watcher as a background task');
+    expect(watchMode).toContain('You never stop\n(TCK-2065)');
+    expect(watchMode).toContain('While a ticket is\nactive or anything is in flight, also call `ScheduleWakeup` with 1800 seconds');
+    expect(watchMode).not.toContain('When nothing is in flight and no ticket is active, stop.');
     expect(watchMode).toContain([
       '- a ticket at Deploying;', '- an open Ship question;', '- an open request on your route;', '- a pause that stands;',
-      '- tickets in the start queue;', '- a held ship lease;', '- a card the owner answered for a loop that stopped;', '- a session waiting at a dialog.',
+      '- tickets in the start queue;', '- a held ship lease;', '- a card the owner answered for a loop that stopped;', '- a session waiting at a dialog;',
+      '- an unread post to you in the Chiefs chat (the watcher checks it first in every tick, TCK-2065).',
     ].join('\n'));
     // What the watcher exits on, as AC16 lists it.
     for (const trigger of ['- a pause or a continue, from the owner or from you;', '- a session that starts running while a pause stands;',
