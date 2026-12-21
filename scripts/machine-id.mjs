@@ -28,6 +28,8 @@ export const UNSAFE_TEXT_RE = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorab
 export const fitsLine = (v, max) => typeof v === 'string' && v.length > 0 && Array.from(v).length <= max && !UNSAFE_TEXT_RE.test(v);
 
 const validId = (v) => typeof v === 'string' && ID_PATTERN.test(v) && !/^legacy:/i.test(v);
+/** TCK-2065: whether a value is a machine id the server takes (the rule of resolveDaemonId). */
+export const isMachineId = validId;
 
 /** Where the agent keeps its state, the same folder as src/agent/identity.ts agentRunDir. */
 export function agentRunDir(env = process.env) {

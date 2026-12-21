@@ -25,6 +25,7 @@ import { claudePidFromEnv, isOrphan, loadWinPorts, loadWinProcesses, runTool, se
 import { loadProfiles, profileFor, profilesFile, spaceForHost } from './coord-profile.mjs';
 import { wtArgs } from './coord-start.mjs';
 import { normRemote } from './noesis-ticket-session.mjs';
+import { computerName, fitsLine, isMachineId } from './machine-id.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -39,6 +40,8 @@ export function realFacts() {
     pid: process.pid,
     ppid: process.ppid,
     scripts: HERE,
+    // TCK-2065: this PC's friendly name, as the heartbeats send it.
+    computer: () => computerName(),
     run: (cmd, args, opts = {}) => spawnSync(cmd, args, { encoding: 'utf8', timeout: 120_000, windowsHide: true, ...opts }),
     exists: (p) => fs.existsSync(p),
     read: (p) => fs.readFileSync(p, 'utf8'),
@@ -146,12 +149,37 @@ export const CHECKS = [
     fs.writeFileSync(agents, '[]');
     // --profiles names the real profiles file (CLAUDE_CONFIG_DIR is the temporary folder, so the scan would not find it
     // there), and --agents and --npm-latest keep the scan from starting claude or asking npm.
-    const r = f.run(process.execPath, [path.join(f.scripts, 'coord-scan.mjs'), '--board', board, '--space', c.space, '--profiles', f.profilesFile(), '--agents', agents, '--npm-latest', '0.0.0', '--json'], { env: { ...f.env, CLAUDE_CONFIG_DIR: c.tmp, COORD_HOT_SAMPLES: '', COORD_ABSENT_FILE: '' }, maxBuffer: 64 * 1024 * 1024 });
+    // TCK-2065: a fixed PC id, so the scan never makes ~/.noesis-agent/daemon-id on a PC that has none yet.
+    const r = f.run(process.execPath, [path.join(f.scripts, 'coord-scan.mjs'), '--board', board, '--space', c.space, '--profiles', f.profilesFile(), '--agents', agents, '--npm-latest', '0.0.0', '--json'], { env: { ...f.env, CLAUDE_CONFIG_DIR: c.tmp, COORD_HOT_SAMPLES: '', COORD_ABSENT_FILE: '', NOESIS_AGENT_ID: 'smoke-pc' }, maxBuffer: 64 * 1024 * 1024 });
     let j = null;
     try { j = JSON.parse(r.stdout); } catch { /* reported below */ }
     if (r.status !== 0 || !j) return fail(`coord-scan exit ${r.status}: ${String(r.stderr).trim().slice(0, 200)}`);
     if (path.resolve(j.main.path) !== path.resolve(c.profile.repo)) return fail(`scanned ${j.main.path}, not the profile's ${c.profile.repo}`);
     return j.kind === c.profile.kind ? ok(`scanned ${j.main.path} as ${j.kind}`) : fail(`scanned as ${j.kind}, not the profile's ${c.profile.kind}`);
+  } },
+  // TCK-2065: the Chiefs chat. This PC's id and name, read only (the first heartbeat makes the id file), and the watcher's
+  // own self-test, whose chat cases check that a post wakes the Chief.
+  { id: 'pc-id', ac: 'TCK-2065', title: "this PC's stable id and friendly name, for the Chiefs chat (read only)", run: (f) => {
+    const file = path.join((f.env && f.env.NOESIS_AGENT_RUN_DIR) || path.join(f.home, '.noesis-agent'), 'daemon-id');
+    const name = String(f.computer()).trim();
+    if (!fitsLine(name, 100)) return warn(`the computer name ${JSON.stringify(name)} breaks the server's text rule: heartbeats leave it out`);
+    const override = String((f.env && f.env.NOESIS_AGENT_ID) || '').trim();
+    if (override) return isMachineId(override) ? ok(`${name}, id ${override.slice(0, 8)}… (NOESIS_AGENT_ID)`) : fail('NOESIS_AGENT_ID holds no valid machine id');
+    if (!f.exists(file)) return warn(`no ${file} yet: the first heartbeat makes it`);
+    const id = f.read(file).trim();
+    return isMachineId(id) ? ok(`${name}, id ${id.slice(0, 8)}…`) : fail(`${file} holds no valid machine id`);
+  } },
+  { id: 'chat-watch', ac: 'TCK-2065', title: "the watcher's self-test, with its Chiefs chat cases", run: (f, c) => {
+    const r = f.run(process.execPath, [path.join(f.scripts, 'coord-watch.mjs'), '--selftest'], { env: { ...f.env, NOESIS_AGENT_ID: 'smoke-pc', CLAUDE_CONFIG_DIR: c.tmp, COORD_WATCH_STATE: '' }, maxBuffer: 64 * 1024 * 1024 });
+    const out = String(r.stdout || '');
+    const m = out.match(/(\d+)\/(\d+) passed/);
+    // The chat cases decide: a failure elsewhere in the watcher's self-test (a case written for macOS) is only a WARN here.
+    const chatOk = (out.match(/^ok +chat: /gm) || []).length;
+    const chatFail = out.match(/^FAIL +chat: .*$/m);
+    if (chatFail) return fail(`a Chiefs chat case fails: ${chatFail[0].replace(/^FAIL +/, '')}`);
+    if (!/^ok +chat: an unread post wakes the Chief/m.test(out)) return fail(`its self-test has no Chiefs chat cases (exit ${r.status}): this package is older than TCK-2065`);
+    if (r.status !== 0 || !m || m[1] !== m[2]) return warn(`the ${chatOk} chat cases pass, but the self-test has other failures${m ? ` (${m[0]})` : ''}: ${(out.match(/^FAIL +.*$/m) || ['?'])[0]}`);
+    return ok(`${m[0]}, ${chatOk} chat cases`);
   } },
   { id: 'hook', ac: 'AC4.5', title: 'the installed ticket hook is the package\'s', run: (f) => {
     const installed = path.join(f.home, '.claude', 'hooks', 'noesis-ticket-session.mjs');
@@ -237,6 +265,9 @@ function selftest() {
     fs.copyFileSync(path.join(HERE, 'noesis-ticket-session.mjs'), path.join(home, '.claude', 'hooks', 'noesis-ticket-session.mjs'));
     fs.writeFileSync(path.join(home, '.claude', 'tools', 'coord-lease.mjs'), '// a stand-in');
     fs.writeFileSync(path.join(home, '.claude', 'noesis-ticket.json'), JSON.stringify({ enabled: true, repos: [], space: 'Loftware' }));
+    fs.mkdirSync(path.join(home, '.noesis-agent'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.noesis-agent', 'daemon-id'), 'smoke-id-1234\n');
+    let watchOut = { status: 0, stdout: 'ok    chat: an unread post wakes the Chief with one line\n\n170/170 passed\n', stderr: '' };
     const calls = [];
     let leaseStatus = null;
     const answers = {
@@ -261,6 +292,7 @@ function selftest() {
           return { status: 0, stdout: JSON.stringify(withProfile ? { main: { path: 'C:/w/bt' }, kind: 'bt-bartender' } : { main: { path: 'C:/cwd' }, kind: 'md-manager' }), stderr: '' };
         }
         if (script === 'coord-lease.mjs' && leaseStatus) return { status: leaseStatus(args), stdout: '', stderr: '' };
+        if (script === 'coord-watch.mjs') return watchOut;
         return { status: 0, stdout: '', stderr: '' };
       }
       const a = answers[cmd] || answers[path.basename(cmd)];
@@ -275,11 +307,12 @@ function selftest() {
       winProcesses: () => new Map([[77, { pid: 77, ppid: 76, command: 'node coord-windows-smoke.mjs' }], [76, { pid: 76, ppid: 1, command: 'claude' }]]),
       winPorts: () => new Map(),
       tmp: () => fs.mkdtempSync(path.join(root, 'tmp-')),
+      computer: () => 'WINPC Laptop',
     };
     const rows = runChecks(winFacts);
     const by = (id) => rows.find((r) => r.id === id);
     eq('windows: every check runs (none skipped)', rows.filter((r) => r.result === 'skip').map((r) => r.id), []);
-    eq('windows: the passing checks', rows.filter((r) => r.result === 'pass').map((r) => r.id), ['git', 'shims', 'wt', 'powershell', 'self-pid', 'processes', 'ports', 'wt-args', 'close', 'tabs', 'profiles', 'host-space', 'repo', 'scan', 'hook', 'switch', 'lease']);
+    eq('windows: the passing checks', rows.filter((r) => r.result === 'pass').map((r) => r.id), ['git', 'shims', 'wt', 'powershell', 'self-pid', 'processes', 'ports', 'wt-args', 'close', 'tabs', 'profiles', 'host-space', 'repo', 'scan', 'pc-id', 'chat-watch', 'hook', 'switch', 'lease']);
     eq('windows: an empty Fix-version table is a WARN, not a failure', [by('fix-versions').result, /every ticket's Fix version becomes a card/.test(by('fix-versions').detail)], ['warn', true]);
     eq('windows: CLAUDE_PID is the session\'s process', by('self-pid').detail, 'pid 4242 from CLAUDE_PID');
     eq('windows: git runs without a shell; the .cmd shims run through the shell (cmd.exe)', [calls.find((c) => c[0] === 'git' && c[1][0] === '--version')[2], calls.filter((c) => ['npm', 'claude'].includes(c[0]) && c[1][0] === '--version').map((c) => [c[0], c[2]])], [false, [['npm', true], ['claude', true]]]);
@@ -289,6 +322,33 @@ function selftest() {
     const tmpOf = (name, key) => envs.filter((e) => e[0] === name).map((e) => inTmp(e[1] && e[1][key]));
     eq('windows: the scan, the lease, close and tabs write only into the temporary folder', [tmpOf('coord-scan.mjs', 'CLAUDE_CONFIG_DIR'), tmpOf('coord-lease.mjs', 'COORD_LEASE_DIR'), tmpOf('coord-close.mjs', 'CLAUDE_CONFIG_DIR'), tmpOf('coord-tabs.mjs', 'CLAUDE_CONFIG_DIR')], [[true], [true, true], [true], [true]]);
     eq('windows: PowerShell and where.exe start without a shell', calls.filter((c) => ['powershell.exe', 'where.exe'].includes(c[0])).map((c) => [c[0], c[2]]), [['where.exe', false], ['powershell.exe', false]]);
+    // TCK-2065: the PC's id and name, and the watcher's chat cases.
+    eq('windows: the PC id check names the PC and the start of its id', by('pc-id').detail, 'WINPC Laptop, id smoke-id…');
+    eq('windows: the watcher runs its self-test with a fixed PC id and the temporary Claude folder', envs.filter((e) => e[0] === 'coord-watch.mjs').slice(0, 1).map((e) => [e[1].NOESIS_AGENT_ID, path.resolve(e[1].CLAUDE_CONFIG_DIR).startsWith(path.join(root, 'tmp-')), e[1].COORD_WATCH_STATE]), [['smoke-pc', true, '']]);
+    watchOut = { status: 0, stdout: 'ok    something else\n\n150/150 passed\n', stderr: '' };
+    eq('windows: a watcher with no chat cases (an older package) fails the chat check', runChecks(winFacts).find((r) => r.id === 'chat-watch').result, 'fail');
+    watchOut = { status: 1, stdout: 'ok    chat: an unread post wakes the Chief with one line\nFAIL  chat: a newer post wakes it again\n\n169/170 passed\n', stderr: '' };
+    eq('windows: a failing chat case fails the chat check, and names it', runChecks(winFacts).find((r) => r.id === 'chat-watch').detail, 'a Chiefs chat case fails: chat: a newer post wakes it again');
+    watchOut = { status: 1, stdout: 'ok    chat: an unread post wakes the Chief with one line\nFAIL  alive: pid 1 exists\n\n169/170 passed\n', stderr: '' };
+    eq('windows: a failure outside the chat cases is a WARN that names it', [runChecks(winFacts).find((r) => r.id === 'chat-watch').result, runChecks(winFacts).find((r) => r.id === 'chat-watch').detail], ['warn', 'the 1 chat cases pass, but the self-test has other failures (169/170 passed): FAIL  alive: pid 1 exists']);
+    watchOut = { status: 0, stdout: 'ok    chat: an unread post wakes the Chief with one line\n\n170/170 passed\n', stderr: '' };
+    eq('windows: a computer name the server would refuse, or no id file yet, is a WARN', [
+      runChecks({ ...winFacts, computer: () => 'Dev \u{1F468}\u200D\u{1F4BB} PC' }).find((r) => r.id === 'pc-id').result,
+      runChecks({ ...winFacts, env: { ...winFacts.env, NOESIS_AGENT_RUN_DIR: path.join(root, 'no-agent-dir') } }).find((r) => r.id === 'pc-id').result,
+      runChecks({ ...winFacts, computer: () => 'x'.repeat(101) }).find((r) => r.id === 'pc-id').result,
+    ], ['warn', 'warn', 'warn']);
+    // An id file with a bad id fails; NOESIS_AGENT_ID wins over the file, and a bad one fails too.
+    const badIdDir = path.join(root, 'bad-agent-dir');
+    fs.mkdirSync(badIdDir, { recursive: true });
+    const pcIdWith = (content, extraEnv = {}) => {
+      fs.writeFileSync(path.join(badIdDir, 'daemon-id'), content);
+      const r = runChecks({ ...winFacts, env: { ...winFacts.env, NOESIS_AGENT_RUN_DIR: badIdDir, ...extraEnv } }).find((x) => x.id === 'pc-id');
+      return [r.result, r.detail];
+    };
+    eq('windows: a daemon-id with a bad id fails; NOESIS_AGENT_ID is used when set',
+      [pcIdWith('legacy:x\n')[0], pcIdWith('has space\n')[0], pcIdWith('legacy:x\n', { NOESIS_AGENT_ID: 'env-id-77' }), pcIdWith('ok-id\n', { NOESIS_AGENT_ID: 'a b' })[0]],
+      ['fail', 'fail', ['pass', 'WINPC Laptop, id env-id-7… (NOESIS_AGENT_ID)'], 'fail']);
+    eq('windows: the scan runs with a fixed PC id, so it never makes the real id file', envs.filter((e) => e[0] === 'coord-scan.mjs').slice(0, 1).map((e) => e[1].NOESIS_AGENT_ID), ['smoke-pc']);
     leaseStatus = (args) => (args.includes('npm') ? 1 : 0);
     eq('windows: a .cmd command that fails under the lease fails the check', runChecks(winFacts).find((r) => r.id === 'lease').result, 'fail');
     leaseStatus = () => 1;

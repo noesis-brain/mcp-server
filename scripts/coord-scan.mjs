@@ -66,6 +66,7 @@ import { fileURLToPath } from 'node:url';
 import { look as hotLook } from './coord-hot.mjs';
 import { isWindows, loadWinPorts, loadWinProcesses, runTool } from './coord-platform.mjs';
 import { DEAD_AFTER_S, transcriptFile } from './coord-close.mjs';
+import { machineId } from './machine-id.mjs';
 
 const ACTIVE = ['planning', 'ready_to_implement', 'implementing', 'iterating', 'ready_to_merge', 'deploying'];
 const MCP_DIR = 'md-manager-mcp-server';
@@ -591,7 +592,7 @@ export function closeRows(saved, now = Date.now()) {
   return rows;
 }
 
-export function scan({ repo, board, agents, npm, plans = {}, withProcesses = true, listen = listeners, hot = (main) => hotLook({ repo: main }), closeCheck = null, decisions = null, inboxRead = inboxReadAt, now = Date.now(), base: baseGiven = null, requests = null, absent = {}, host = os.hostname(), hasTranscript, space = null, profiles = null }) {
+export function scan({ repo, board, agents, npm, plans = {}, withProcesses = true, listen = listeners, hot = (main) => hotLook({ repo: main }), closeCheck = null, decisions = null, inboxRead = inboxReadAt, now = Date.now(), base: baseGiven = null, requests = null, absent = {}, host = os.hostname(), hasTranscript, space = null, profiles = null, pcId = null }) {
   const main = mainCheckout(repo);
   if (!main) throw new Error(`not a git repository: ${repo}`);
   const baseInfo = baseRef(main, baseGiven);
@@ -607,7 +608,14 @@ export function scan({ repo, board, agents, npm, plans = {}, withProcesses = tru
   const spaceInfo = space === null || space === undefined ? null : resolveSpace(spacesOfBoard(allRows), space);
   const profile = profileFor(profiles || { hosts: {}, spaces: {} }, spaceInfo && !spaceInfo.error ? spaceInfo.name : space ?? undefined);
   const kind = spaceInfo ? profile.kind : 'md-manager';
-  const issues = allRows.filter((t) => ACTIVE.includes(t.work_status)).filter((t) => !spaceInfo || (!spaceInfo.error && inSpace(t, spaceInfo)));
+  // TCK-2065: a space may have a Chief on each PC. A ticket whose bound session runs on another PC (the server lists that
+  // session with a machine id that is not this PC's, `pcId`, and this PC does not run it) is that PC's Chief's, so this
+  // scan leaves it out: its C17 row would call the other PC's loop stopped. With no machine id on either side, it stays.
+  const otherPc = new Set((requests && Array.isArray(requests.sessions) ? requests.sessions : [])
+    .filter((x) => x && typeof x.session_id === 'string' && typeof x.machine_id === 'string' && x.machine_id && typeof pcId === 'string' && pcId && x.machine_id !== pcId)
+    .map((x) => x.session_id));
+  const issues = allRows.filter((t) => ACTIVE.includes(t.work_status)).filter((t) => !spaceInfo || (!spaceInfo.error && inSpace(t, spaceInfo)))
+    .filter((t) => !(typeof t.bound_session_id === 'string' && otherPc.has(t.bound_session_id) && !agentsBySid.has(t.bound_session_id)));
   // A bt-bartender ticket is measured against the base branch its Jira Fix version names (origin/<base>); one whose
   // base is unknown or not fetched is measured against the main ref, and its row says so.
   const baseOf = (t) => {
@@ -871,6 +879,8 @@ function report(r) {
 // ── selftest ─────────────────────────────────────────────────────────────────
 
 function selftest() {
+  // TCK-2065: the CLI runs below ask this PC's id; a fixed one, so the self-test never reads or makes ~/.noesis-agent.
+  if (!process.env.NOESIS_AGENT_ID) process.env.NOESIS_AGENT_ID = 'scan-selftest-pc';
   let failed = 0;
   const eq = (name, got, want) => {
     const ok = JSON.stringify(got) === JSON.stringify(want);
@@ -1079,6 +1089,20 @@ function selftest() {
     eq('C1: two live sessions in a shipping ticket\'s worktree (a folder inside it counts); not in a ticket still being built', rs.conflicts.filter((c) => c.kind === 'C1' && c.b === 'sessions').map((c) => [c.a, c.evidence.sessions, c.evidence.bound]), [['TCK-7', ['sid-7a', 'sid-7b'], 'sid-7a']]);
     eq('C6: a ticket ready to merge with a new migration file; not one already deploying, nor one still being built', rs.conflicts.filter((c) => c.kind === 'C6').map((c) => [c.a, c.b, c.evidence.phases]), [['TCK-1', 'prod-schema', ['scripts/phase75-one.sql']]]);
     eq('C7: a ticket ready to merge with an MCP change gets a publish gate; not one already deploying', rs.conflicts.filter((c) => c.kind === 'C7' && c.b === 'npm-publish').map((c) => [c.a, c.evidence.publish, c.evidence.version]), [['TCK-1', true, '2.11.1']]);
+    // TCK-2065: a ticket bound to a session on another PC is that PC's Chief's: no row, no C17.
+    {
+      const pcBoard = { issues: [{ key: 'TCK-77', work_status: 'implementing', bound_session_id: 'sid-77' }] };
+      const pcReq = (machine_id) => ({ requests: [], sessions: [{ session_id: 'sid-77', state: 'running', ticket: 'TCK-77', machine_id }] });
+      const run77 = (requests, pcId, agents = []) => scan({ repo: w2, board: pcBoard, agents, npm: '2.12.0', withProcesses: false, requests, pcId });
+      const seen77 = (r) => [r.tickets.map((t) => t.key), r.conflicts.filter((c) => c.a === 'TCK-77' || c.b === 'TCK-77').map((c) => c.kind)];
+      const other = run77(pcReq('id-win'), 'id-mac');
+      const here = run77(pcReq('id-mac'), 'id-mac');
+      eq('pc (TCK-2065): a ticket whose session is on another machine id is left out, its C17 too; one on this PC stays',
+        [seen77(other), seen77(here)[0], seen77(here)[1].includes('C17')], [[[], []], ['TCK-77'], true]);
+      eq('pc (TCK-2065): with no machine id on either side, or a session this PC runs, the ticket stays',
+        [seen77(run77(pcReq(null), 'id-mac'))[0], seen77(run77(pcReq('id-win'), null))[0], seen77(run77(pcReq('id-win'), 'id-mac', [{ sessionId: 'sid-77', pid: 1, cwd: '/x', status: 'busy' }]))[0], seen77(run77(null, 'id-mac'))[0]],
+        [['TCK-77'], ['TCK-77'], ['TCK-77'], ['TCK-77']]);
+    }
     // TCK-2000: the ticket's own Ship question already asks for the publish; the row says so, and the rules write no card.
     const pubOf = (requests) => scan({ repo: w2, board: shipBoard, agents: shipAgents, npm: '2.12.0', withProcesses: false, requests }).conflicts.filter((c) => c.kind === 'C7' && c.b === 'npm-publish').map((c) => [c.a, c.evidence.shipQuestion === true]);
     const shipQ = (o) => ({ id: 1, status: 'open', kind: 'question', ticket: 'TCK-1', questions: [{ header: 'Ship', question: 'Ship TCK-1 now?', options: [] }], ...o });
@@ -1102,7 +1126,23 @@ function selftest() {
       const sa = path.join(root, 'ship-agents.json'); fs.writeFileSync(sa, JSON.stringify(shipAgents));
       const cliReq = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--board', sb, '--repo', w2, '--agents', sa, '--npm-latest', '2.12.0', '--requests', reqFile, '--json'], { encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: path.join(root, 'cfg-req'), COORD_HOT_SAMPLES: '' }, timeout: 120_000 });
       let jr = null; try { jr = JSON.parse(cliReq.stdout); } catch { /* reported below */ }
-      eq('C7 CLI: --requests marks the publish row', jr && jr.conflicts.filter((c) => c.kind === 'C7' && c.b === 'npm-publish').map((c) => [c.a, c.evidence.shipQuestion === true]), [['TCK-1', true]]); }
+      eq('C7 CLI: --requests marks the publish row', jr && jr.conflicts.filter((c) => c.kind === 'C7' && c.b === 'npm-publish').map((c) => [c.a, c.evidence.shipQuestion === true]), [['TCK-1', true]]);
+      // TCK-2065: the CLI passes this PC's id (NOESIS_AGENT_ID here), so a ticket bound on another PC is left out.
+      const pcB = path.join(root, 'pc-board.json'); fs.writeFileSync(pcB, JSON.stringify({ issues: [{ key: 'TCK-77', work_status: 'implementing', bound_session_id: 'sid-77' }] }));
+      const pcR = path.join(root, 'pc-requests.json'); fs.writeFileSync(pcR, JSON.stringify({ requests: [], sessions: [{ session_id: 'sid-77', state: 'running', ticket: 'TCK-77', machine_id: 'id-win' }] }));
+      const pcAgents = path.join(root, 'pc-agents.json'); fs.writeFileSync(pcAgents, '[]');
+      const cliPc = (id) => {
+        const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--board', pcB, '--repo', w2, '--agents', pcAgents, '--npm-latest', '2.12.0', '--requests', pcR, '--json'], { encoding: 'utf8', env: { ...process.env, NOESIS_AGENT_ID: id, CLAUDE_CONFIG_DIR: path.join(root, 'cfg-pc'), COORD_HOT_SAMPLES: '', COORD_ABSENT_FILE: '' }, timeout: 120_000 });
+        try { return JSON.parse(r.stdout).tickets.map((t) => t.key); } catch { return `exit ${r.status}: ${String(r.stderr).slice(0, 120)}`; }
+      };
+      eq('pc CLI (TCK-2065): this PC is id-mac, so the id-win session\'s ticket is left out; on id-win it is scanned', [cliPc('id-mac'), cliPc('id-win')], [[], ['TCK-77']]);
+      // The id from the PC's daemon-id file, with no NOESIS_AGENT_ID (machineId() reads <run dir>/daemon-id).
+      const runDir = path.join(root, 'pc-run-dir'); fs.mkdirSync(runDir, { recursive: true }); fs.writeFileSync(path.join(runDir, 'daemon-id'), 'id-mac\n');
+      const fileEnv = { ...process.env, NOESIS_AGENT_RUN_DIR: runDir, CLAUDE_CONFIG_DIR: path.join(root, 'cfg-pc'), COORD_HOT_SAMPLES: '', COORD_ABSENT_FILE: '' };
+      delete fileEnv.NOESIS_AGENT_ID;
+      const rf = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--board', pcB, '--repo', w2, '--agents', pcAgents, '--npm-latest', '2.12.0', '--requests', pcR, '--json'], { encoding: 'utf8', env: fileEnv, timeout: 120_000 });
+      let fromFile = null; try { fromFile = JSON.parse(rf.stdout).tickets.map((t) => t.key); } catch { fromFile = `exit ${rf.status}`; }
+      eq('pc CLI (TCK-2065): with no NOESIS_AGENT_ID the id comes from the daemon-id file', fromFile, []); }
     // The edges: a shipping ticket with ONE session (listed twice), a deploying ticket with two, a
     // shipping ticket with no worktree, one whose sessions are both in the main checkout, one that
     // shares TCK-1's worktree, and an MCP change with no version.
@@ -1806,7 +1846,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     profileRepo = profileFor(loaded.profiles, sp.error ? args.space : sp.name).repo;
   }
   const plans = args.plans ? JSON.parse(fs.readFileSync(args.plans, 'utf8')) : {};
-  const result = scan({ space: typeof args.space === 'string' ? args.space : null, profiles: loaded ? loaded.profiles : null, repo: path.resolve(args.repo || profileRepo || process.cwd()), board: boardJson, agents: loadAgents(args.agents), npm: npmLatest(args['npm-latest']), plans, closeCheck: readCloseCheck(args['close-check']), decisions: readDecisions(args.decisions), base: typeof args.base === 'string' ? args.base : null, requests: readRequests(args.requests), absent: readAbsent() });
+  const result = scan({ space: typeof args.space === 'string' ? args.space : null, profiles: loaded ? loaded.profiles : null, repo: path.resolve(args.repo || profileRepo || process.cwd()), board: boardJson, agents: loadAgents(args.agents), npm: npmLatest(args['npm-latest']), plans, closeCheck: readCloseCheck(args['close-check']), decisions: readDecisions(args.decisions), base: typeof args.base === 'string' ? args.base : null, requests: readRequests(args.requests), absent: readAbsent(), pcId: machineId() });
   // The dead sessions count the scans in a row that missed a session: this scan's list is the next one's `absent`.
   try { saveAbsent(result.absent); } catch (e) { console.error(`coord-scan: could not save the absent sessions (${e.message})`); }
   console.log(args.json ? JSON.stringify(result, null, 2) : report(result));

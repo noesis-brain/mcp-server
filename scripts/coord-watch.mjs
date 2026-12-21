@@ -103,6 +103,31 @@ export async function step(deps, state) {
   return { changed: true, added: d.added, gone: d.gone, posted };
 }
 
+/** TCK-2065: the key of this Chief in the saved chat state (its name, case ignored; else one key for a Chief with no name). */
+export const chatKey = (name) => (typeof name === 'string' && CHIEF_NAME_RE.test(name) ? name.toLowerCase() : '-');
+
+/**
+ * TCK-2065: the Chiefs chat. `deps.chat()` reads the server's unread count for this Chief: the posts by someone else
+ * after the Chief's read cursor (kept per Chief name) that are to all, to its space or to its name, with no time window,
+ * as `{ count, newest_id }`. A newest id above the one this Chief was last woken for (`state.chat[key]`) wakes it. So a
+ * post wakes the Chief once, not on every tick while it stays unread. Unlike the other triggers, the first read is no
+ * baseline: posts that waited while no watcher ran (the PC slept) wake the Chief at once. A failed read changes nothing.
+ */
+export async function checkChat(deps, state, key = '-') {
+  if (!deps.chat) return null;
+  let r;
+  try {
+    r = await deps.chat();
+  } catch {
+    return null;
+  }
+  if (!r || !Number.isInteger(r.count) || !Number.isInteger(r.newest_id) || r.count <= 0) return null;
+  const woken = state.chat && Number.isInteger(state.chat[key]) ? state.chat[key] : 0;
+  if (r.newest_id <= woken) return null;
+  state.chat = { ...(state.chat || {}), [key]: r.newest_id };
+  return { count: r.count, newest: r.newest_id };
+}
+
 /**
  * The questions and plans that wait for the Chief (TCK-1926): `state.requests` holds the open ids on its route. A new
  * id wakes the Chief. A failed read changes nothing; the first read only sets the baseline.
@@ -214,6 +239,7 @@ export const decisionsReader = (call) => async () => {
 /** What a tick found that wakes the Chief, one phrase each; empty when nothing changed. */
 export function changesOf(out) {
   const c = [];
+  if (out.chat) c.push(`${out.chat.count} new Chiefs chat post(s) for you`);
   if (out.scan && out.scan.changed) c.push(`the scan changed (+${out.scan.added.length} -${out.scan.gone.length})`);
   if (out.requests) c.push(`${out.requests.fresh.length} new question(s) or plan(s) on the Chief's route`);
   if (out.answered) c.push(`${out.answered.fresh.length} card(s) answered by the owner`);
@@ -315,6 +341,13 @@ export async function checkMain(deps, state) {
 /** One 10-second tick: a scan on every `every`-th tick (after a fetch), then the other reads. `changes` lists what wakes the Chief. */
 export async function tick(deps, state, every) {
   const out = {};
+  // TCK-2065: the chat first, before the scan, which can take up to 300 s: a post to the Chief wakes it within one tick.
+  const chat = await checkChat(deps, state, deps.chatKey || '-');
+  if (chat) {
+    out.chat = chat;
+    out.changes = changesOf(out);
+    return out;
+  }
   const scanTick = state.ticks % every === 0;
   if (scanTick) {
     // TCK-2000: the scan measures against origin/main, so fetch it first; never while a ship holds its lease.
@@ -358,6 +391,11 @@ export function startState(saved) {
   if (textList(s.waits)) out.waits = s.waits;
   if (s.statuses && typeof s.statuses === 'object' && !Array.isArray(s.statuses) && Object.values(s.statuses).every((v) => typeof v === 'string')) out.statuses = s.statuses;
   if (typeof s.main === 'string' && /^[0-9a-f]{40}$/.test(s.main)) out.main = s.main;
+  // TCK-2065: the newest chat post each Chief (by name) was woken for.
+  if (s.chat && typeof s.chat === 'object' && !Array.isArray(s.chat)) {
+    const chat = Object.fromEntries(Object.entries(s.chat).filter(([, v]) => Number.isInteger(v)));
+    if (Object.keys(chat).length) out.chat = chat;
+  }
   return out;
 }
 
@@ -380,7 +418,7 @@ export function saveState(state, file = stateFile(), now = Date.now()) {
   fs.writeFileSync(tmp, JSON.stringify({
     savedAt: new Date(now).toISOString(), last: state.last, requests: state.requests ?? null, answered: state.answered ?? null,
     pauseId: state.pauseId ?? null, paused: state.paused ?? null, running: state.running ?? null, waits: state.waits ?? null,
-    statuses: state.statuses ?? null, main: state.main ?? null,
+    statuses: state.statuses ?? null, main: state.main ?? null, chat: state.chat ?? null,
   }));
   fs.renameSync(tmp, file);
   return true;
@@ -416,12 +454,14 @@ export async function fetchOrigin(repo, readLeases, run = spawnSync) {
 // ---- The Chief's heartbeat (TCK-2000) ----
 
 const SESSION_ID_RE = /^[A-Za-z0-9._:-]{1,100}$/;
+/** TCK-2065: a Chief's own name, the server's rule. */
+const CHIEF_NAME_RE = /^[A-Za-z][A-Za-z0-9_-]{1,23}$/;
 
 /**
  * The heartbeat the watcher sends for the Chief: its session id and folder from `claude agents --json`, role chief,
  * this machine, and state `paused` while the pause stands (TCK-2000), otherwise `running`. No note: the server keeps the
  * one the Chief wrote. Null when the Chief is not listed. TCK-2065: `pc` adds this PC's friendly name (`computer`) and its
- * stable id (`machineId`, scripts/machine-id.mjs); the server keeps the Chief's name, so the watcher never sends one.
+ * stable id (`machineId`, scripts/machine-id.mjs), and the Chief's own name (`chiefName`, the watcher's --name).
  */
 export function heartbeatBody(agents, pid, host, paused = false, space = undefined, pc = {}) {
   const row = (Array.isArray(agents) ? agents : []).find((a) => a && a.pid === pid);
@@ -436,6 +476,8 @@ export function heartbeatBody(agents, pid, host, paused = false, space = undefin
     // server refuses the whole heartbeat for it, and the other two senders leave it out too.
     ...(typeof pc.computer === 'string' && fitsLine(pc.computer.trim(), 100) ? { computer: pc.computer.trim() } : {}),
     ...(typeof pc.machineId === 'string' && /^[A-Za-z0-9._:-]{1,80}$/.test(pc.machineId) && !/^legacy:/i.test(pc.machineId) ? { machine_id: pc.machineId } : {}),
+    // TCK-2065: the Chief's own name (--name), so a Chief whose session id changed (a /clear) keeps its name on the server.
+    ...(typeof pc.chiefName === 'string' && CHIEF_NAME_RE.test(pc.chiefName) ? { chief_name: pc.chiefName } : {}),
     ...(typeof row.cwd === 'string' && row.cwd ? { cwd: row.cwd.slice(0, 500) } : {}),
     // TCK-1907: the Chief's space, only when --space named one (a client of the default space leaves it out).
     ...(space !== undefined ? { space } : {}),
@@ -518,11 +560,14 @@ async function realDeps(args, cfg, io = { fetch: (...a) => fetch(...a), agents: 
     // TCK-2000 (AC16): the pause the Chief's inbox reports, the sessions, origin/main, and a fetch before each scan.
     pause: pauseReader(call, chiefSession),
     sessions: sessionsReader(call),
+    // TCK-2065: the unread posts for this Chief (no time window), and its key in the saved chat state.
+    chat: async () => call('GET', `/api/mcp/coordination/channel/unread?session=${encodeURIComponent(chiefSession())}`),
+    chatKey: chatKey(args.name),
     remoteHead: async () => remoteMain(args.repo),
     fetch: async () => fetchOrigin(args.repo, () => call('GET', '/api/mcp/coordination/leases')),
     // TCK-2000: the Chief's heartbeat, so a Chief that waits on its watcher is not shown as stale.
     heartbeat: async (paused) => {
-      const body = heartbeatBody(io.agents(), args.chiefPid, os.hostname(), paused, args.space, { computer: computerName(), machineId: machineId() });
+      const body = heartbeatBody(io.agents(), args.chiefPid, os.hostname(), paused, args.space, { computer: computerName(), machineId: machineId(), chiefName: args.name });
       if (!body) return null;
       if (args.dryRun) return console.error(`[dry-run] would report the Chief ${body.session_id} ${body.state}`);
       return call('POST', '/api/mcp/coordination/sessions/heartbeat', body);
@@ -563,6 +608,12 @@ export function parseArgs(argv) {
     else if (a === '--repo') out.repo = path.resolve(argv[++i] || '');
     else if (a === '--interval') out.interval = Math.max(60, Number(argv[++i]) || 300);
     else if (a === '--chief-pid') out.chiefPid = Number(argv[++i]) || 0;
+    else if (a === '--name') {
+      // TCK-2065: the Chief's own name: its heartbeat sends it, and its chat state is kept under it.
+      const v = String(argv[++i] ?? '').trim();
+      if (!CHIEF_NAME_RE.test(v)) throw new Error('--name needs a Chief name: 2 to 24 letters, digits, - or _, starting with a letter');
+      out.name = v;
+    }
     else if (a === '--space') {
       const v = String(argv[++i] ?? '').trim();
       if (!SPACE_ARG_RE.test(v)) throw new Error('--space needs a space name, id or "default" (at most 60 characters)');
@@ -759,7 +810,7 @@ async function selftest() {
     const file = path.join(root, 'coord', 'watch-state.json');
     eq('saved state: none yet is null; the start state then waits for its first reads', [readSaved(file), startState(readSaved(file))], [null, { last: null, ticks: 0 }]);
     const seen = { last: ['TCK-1|implementing'], requests: [5], answered: [194], ticks: 7 };
-    const none = { pauseId: null, paused: null, running: null, waits: null, statuses: null, main: null };
+    const none = { pauseId: null, paused: null, running: null, waits: null, statuses: null, main: null, chat: null };
     eq('saved state: written whole', [saveState(seen, file, Date.parse('2026-12-10T08:00:00Z')), JSON.parse(fs.readFileSync(file, 'utf8'))], [true, { savedAt: '2026-12-10T08:00:00.000Z', last: ['TCK-1|implementing'], requests: [5], answered: [194], ...none }]);
     eq('saved state: a new watcher starts from it, its ticks at 0', startState(readSaved(file)), { last: ['TCK-1|implementing'], requests: [5], answered: [194], ticks: 0 });
     eq('saved state: odd values are not trusted (they read as no baseline)', [startState({ last: 'x', requests: ['5'], answered: [1.5] }), startState(null), startState([])], [{ last: null, ticks: 0 }, { last: null, ticks: 0 }, { last: null, ticks: 0 }]);
@@ -793,7 +844,7 @@ async function selftest() {
   eq('heartbeat: the Chief\'s session, running, role chief, this machine and its folder; no note', heartbeatBody(agents, 42, 'mac'), { session_id: 'chief-sid-1', state: 'running', role: 'chief', machine: 'mac', cwd: '/Users/me/temp_cGit/md-manager' });
   eq('heartbeat: a Chief that is not listed, an odd id or no list gives none', [heartbeatBody(agents, 9, 'mac'), heartbeatBody([{ pid: 42, sessionId: 'has space' }], 42, 'mac'), heartbeatBody(null, 42, 'mac'), heartbeatBody([{ pid: 42 }], 42, 'mac')], [null, null, null, null]);
   eq('heartbeat: the real watcher reports the Chief found by its pid in claude agents, to the heartbeat route', [
-    code.includes('const body = heartbeatBody(io.agents(), args.chiefPid, os.hostname(), paused, args.space, { computer: computerName(), machineId: machineId() });'),
+    code.includes('const body = heartbeatBody(io.agents(), args.chiefPid, os.hostname(), paused, args.space, { computer: computerName(), machineId: machineId(), chiefName: args.name });'),
     code.includes("return call('POST', '/api/mcp/coordination/sessions/heartbeat', body);"),
   ], [true, true]);
   eq('heartbeat: while the pause stands it says paused; only true counts', [heartbeatBody(agents, 42, 'mac', true).state, heartbeatBody(agents, 42, 'mac', 'yes').state, heartbeatBody(agents, 42, 'mac').state], ['paused', 'running', 'running']);
@@ -811,6 +862,45 @@ async function selftest() {
     pcName('Dev \u{1F468}\u200D\u{1F4BB} Mac'), pcName('Love \u2764\uFE0F Mac'), pcName('Tab\tMac'), pcName('x'.repeat(100) + '\u{1F600}'), pcName('x'.repeat(101)),
   ], [undefined, undefined, undefined, undefined, undefined]);
   eq('pc: a name of 100 code points, an emoji included, and a name with spaces around it are sent', [pcName('x'.repeat(99) + '\u{1F600}'), pcName("  Chandler\u2019s MacBook Pro  ")], ['x'.repeat(99) + '\u{1F600}', 'Chandler\u2019s MacBook Pro']);
+
+  // TCK-2065: the Chiefs chat. The server answers { count, newest_id } for the posts after the Chief's read cursor.
+  {
+    let unread = { count: 0, newest_id: 0 };
+    let chatReads = 0;
+    const scans = [];
+    const chatDeps = {
+      chat: async () => (chatReads++, unread),
+      chatKey: 'mac',
+      listIssues: async () => [],
+      scan: async () => (scans.push('scan'), { conflicts: [], tickets: [] }),
+      postReport: async () => null,
+    };
+    const st = { last: null, ticks: 0 };
+    eq('chat: nothing unread wakes nothing, and the scan still runs', [(await tick(chatDeps, st, 1)).changes, scans.length], [undefined, 1]);
+    unread = { count: 2, newest_id: 41 };
+    const woke = await tick(chatDeps, st, 1);
+    eq('chat: an unread post wakes the Chief with one line, before the scan, which does not run in that tick', [woke.changes, woke.chat, scans.length, st.chat], [['2 new Chiefs chat post(s) for you'], { count: 2, newest: 41 }, 1, { mac: 41 }]);
+    eq('chat: the same unread posts do not wake it again', [(await tick(chatDeps, st, 1)).chat, scans.length], [undefined, 2]);
+    unread = { count: 3, newest_id: 42 };
+    eq('chat: a newer post wakes it again', (await tick(chatDeps, st, 1)).chat, { count: 3, newest: 42 });
+    // Another Chief's key on this PC keeps its own mark.
+    eq('chat: another Chief on this PC is woken for the same posts under its own key', [await checkChat(chatDeps, st, 'win'), st.chat], [{ count: 3, newest: 42 }, { mac: 42, win: 42 }]);
+    // A watcher that starts with no saved state, while posts wait (the PC slept): the first read wakes it.
+    eq('chat: posts that waited while no watcher ran wake a new watcher at once', await checkChat({ chat: async () => ({ count: 1, newest_id: 7 }) }, { ticks: 0 }, 'mac'), { count: 1, newest: 7 });
+    const bad = [null, {}, { count: 1 }, { newest_id: 3 }, { count: '1', newest_id: 3 }, { count: 0, newest_id: 99 }, { count: -1, newest_id: 99 }];
+    const results = [];
+    for (const v of bad) results.push(await checkChat({ chat: async () => v }, { ticks: 0 }, 'mac'));
+    eq('chat: an odd answer, or nothing unread, wakes nothing', results, bad.map(() => null));
+    eq('chat: a failed read, or no chat reader, wakes nothing and keeps the mark', [await checkChat({ chat: async () => { throw new Error('HTTP 404'); } }, st, 'mac'), await checkChat({}, st, 'mac'), st.chat.mac], [null, null, 42]);
+    eq('chat: the saved mark survives a new watcher; odd values are dropped', [startState({ chat: { mac: 42, win: 'x', '-': 5 } }).chat, 'chat' in startState({ chat: [1] }), 'chat' in startState({ chat: { a: 'x' } })], [{ mac: 42, '-': 5 }, false, false]);
+    eq('chat: the key is the Chief name in lower case, else one key for a Chief with no name', [chatKey('Mac'), chatKey('WIN_2'), chatKey(undefined), chatKey('主管'), chatKey('a')], ['mac', 'win_2', '-', '-', '-']);
+    void chatReads;
+  }
+  eq('pc: the heartbeat sends the Chief name of --name; a bad one is left out', [
+    heartbeatBody(agents, 42, 'm', false, undefined, { chiefName: 'Mac' }).chief_name, 'chief_name' in heartbeatBody(agents, 42, 'm', false, undefined, { chiefName: 'M' }), 'chief_name' in heartbeatBody(agents, 42, 'm'),
+    heartbeatBody(agents, 42, 'm', false, undefined, { chiefName: 'a'.repeat(24) }).chief_name, 'chief_name' in heartbeatBody(agents, 42, 'm', false, undefined, { chiefName: 'a'.repeat(25) }),
+    'chief_name' in heartbeatBody(agents, 42, 'm', false, undefined, { chiefName: '_Mac' }),
+  ], ['Mac', false, false, 'a'.repeat(24), false, false]);
   eq('space: a list read gets the space; a keyed read, the inbox and a write do not', [
     scopePath('/api/mcp/coordination/requests', 'Loftware'),
     scopePath('/api/mcp/coordination/sessions', 'default'),
@@ -996,6 +1086,9 @@ async function selftest() {
     };
     const cfg = { baseUrl: 'https://x.test', token: 't' };
     const listed = () => [{ pid: 42, sessionId: 'chief-sid-1', cwd: '/w' }];
+    // TCK-2065: the heartbeat asks this PC's id; a fixed one here, so the self-test never reads or writes ~/.noesis-agent.
+    const savedAgentId = process.env.NOESIS_AGENT_ID;
+    process.env.NOESIS_AGENT_ID = 'selftest-pc';
     const drive = async (argv, agents) => {
       seen.length = 0;
       const d = await realDeps(parseArgs(['--chief-pid', '42', ...argv]), cfg, { fetch: fakeFetch, agents });
@@ -1032,6 +1125,18 @@ async function selftest() {
     eq('real calls: the default space\'s Chief not yet listed still posts its report (no session: the default space)',
       (await drive([], () => [])).calls.filter((x) => x.startsWith('POST')),
       ['POST https://x.test/api/mcp/coordination/report {"conflicts":[{"kind":"C5"}]}']);
+    {
+      seen.length = 0;
+      const d = await realDeps(parseArgs(['--chief-pid', '42', '--name', 'Mac']), cfg, { fetch: fakeFetch, agents: listed });
+      await d.chat();
+      await d.heartbeat(false);
+      const beat = seen.find((x) => x.includes('/sessions/heartbeat'));
+      const body = JSON.parse(beat.slice(beat.indexOf('{')));
+      eq('real calls (TCK-2065): the chat reads this Chief\'s unread count; --name and this PC\'s id go into the heartbeat',
+        [seen[0], d.chatKey, body.chief_name, body.machine_id], ['GET https://x.test/api/mcp/coordination/channel/unread?session=chief-sid-1', 'mac', 'Mac', 'selftest-pc']);
+    }
+    if (savedAgentId === undefined) delete process.env.NOESIS_AGENT_ID;
+    else process.env.NOESIS_AGENT_ID = savedAgentId;
   }
   eq('lease: a ship lease stops the fetch; an expired one or another resource does not; an unreadable list counts as held',
     [shipLeaseHeld({ leases: [{ resource: 'ship', expired: false }] }), shipLeaseHeld({ leases: [{ resource: 'ship', expired: true }] }), shipLeaseHeld({ leases: [{ resource: 'test-db', expired: false }] }), shipLeaseHeld({ leases: [] }), shipLeaseHeld(null), shipLeaseHeld({})],
@@ -1087,6 +1192,15 @@ async function selftest() {
   eq('alive: this process yes, an ended one no, pid 1 (another user: EPERM) yes', [alive(process.pid), alive(spawnSync(process.execPath, ['-e', '0']).pid), alive(1)], [true, false, true]);
   eq('session id: the row with this pid, else null', [sessionIdIn([{ pid: 7, sessionId: 'a' }, { pid: 42, sessionId: 'b' }], 42), sessionIdIn([{ pid: 42 }], 42), sessionIdIn(null, 42)], ['b', null, null]);
   eq('args: defaults, the interval floor of 60 s, the Chief pid, --wake', [parseArgs([]).interval, parseArgs(['--interval', '5']).interval, parseArgs(['--interval', '600']).interval, parseArgs(['--chief-pid', '42']).chiefPid, parseArgs([]).wake, parseArgs(['--wake']).wake], [300, 60, 600, 42, false, true]);
+  eq('args: --name (TCK-2065) takes a Chief name; none by default', [parseArgs([]).name, parseArgs(['--name', ' Mac ']).name], [undefined, 'Mac']);
+  {
+    const refused = [];
+    for (const v of ['', 'M', '1Mac', 'Mac Chief', '主管', 'a'.repeat(25), '_Mac', '-Mac', 'Mac.1']) {
+      try { parseArgs(['--name', v]); refused.push(false); } catch { refused.push(true); }
+    }
+    eq('args: --name refuses a name the server would refuse (25 letters, a first _ or -, a dot included)', refused, [true, true, true, true, true, true, true, true, true]);
+    eq('args: --name takes a name of 24 letters, and - or _ after the first letter', [parseArgs(['--name', 'a'.repeat(24)]).name, parseArgs(['--name', 'M-_1']).name], ['a'.repeat(24), 'M-_1']);
+  }
   eq('args: --space (TCK-1907) takes a name, an id or default; none by default', [parseArgs([]).space, parseArgs(['--space', 'Loftware']).space, parseArgs(['--space', ' 3 ']).space, parseArgs(['--space', 'default']).space], [undefined, 'Loftware', '3', 'default']);
   for (const badSpace of [[], [''], ['x'.repeat(61)], ['a\u0000b'], ['a\u200bb'], ['a\u2028b'], ['a\u2029b'], ['all'], ['ALL'], [' All ']]) {
     let threw = false;
