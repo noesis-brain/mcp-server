@@ -34,6 +34,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runTool } from './coord-platform.mjs';
+import { computerName, fitsLine, machineId } from './machine-id.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const ACTIVE_STATUSES = ['planning', 'ready_to_implement', 'implementing', 'iterating', 'ready_to_merge', 'deploying'];
@@ -419,9 +420,10 @@ const SESSION_ID_RE = /^[A-Za-z0-9._:-]{1,100}$/;
 /**
  * The heartbeat the watcher sends for the Chief: its session id and folder from `claude agents --json`, role chief,
  * this machine, and state `paused` while the pause stands (TCK-2000), otherwise `running`. No note: the server keeps the
- * one the Chief wrote. Null when the Chief is not listed.
+ * one the Chief wrote. Null when the Chief is not listed. TCK-2065: `pc` adds this PC's friendly name (`computer`) and its
+ * stable id (`machineId`, scripts/machine-id.mjs); the server keeps the Chief's name, so the watcher never sends one.
  */
-export function heartbeatBody(agents, pid, host, paused = false, space = undefined) {
+export function heartbeatBody(agents, pid, host, paused = false, space = undefined, pc = {}) {
   const row = (Array.isArray(agents) ? agents : []).find((a) => a && a.pid === pid);
   if (!row || typeof row.sessionId !== 'string' || !SESSION_ID_RE.test(row.sessionId)) return null;
   return {
@@ -430,6 +432,10 @@ export function heartbeatBody(agents, pid, host, paused = false, space = undefin
     state: paused === true ? 'paused' : 'running',
     role: 'chief',
     machine: String(host).slice(0, 100),
+    // A name the server would refuse (an emoji with a joiner, a tab, over 100 code points) is left out, never cut: the
+    // server refuses the whole heartbeat for it, and the other two senders leave it out too.
+    ...(typeof pc.computer === 'string' && fitsLine(pc.computer.trim(), 100) ? { computer: pc.computer.trim() } : {}),
+    ...(typeof pc.machineId === 'string' && /^[A-Za-z0-9._:-]{1,80}$/.test(pc.machineId) && !/^legacy:/i.test(pc.machineId) ? { machine_id: pc.machineId } : {}),
     ...(typeof row.cwd === 'string' && row.cwd ? { cwd: row.cwd.slice(0, 500) } : {}),
     // TCK-1907: the Chief's space, only when --space named one (a client of the default space leaves it out).
     ...(space !== undefined ? { space } : {}),
@@ -516,7 +522,7 @@ async function realDeps(args, cfg, io = { fetch: (...a) => fetch(...a), agents: 
     fetch: async () => fetchOrigin(args.repo, () => call('GET', '/api/mcp/coordination/leases')),
     // TCK-2000: the Chief's heartbeat, so a Chief that waits on its watcher is not shown as stale.
     heartbeat: async (paused) => {
-      const body = heartbeatBody(io.agents(), args.chiefPid, os.hostname(), paused, args.space);
+      const body = heartbeatBody(io.agents(), args.chiefPid, os.hostname(), paused, args.space, { computer: computerName(), machineId: machineId() });
       if (!body) return null;
       if (args.dryRun) return console.error(`[dry-run] would report the Chief ${body.session_id} ${body.state}`);
       return call('POST', '/api/mcp/coordination/sessions/heartbeat', body);
@@ -787,7 +793,7 @@ async function selftest() {
   eq('heartbeat: the Chief\'s session, running, role chief, this machine and its folder; no note', heartbeatBody(agents, 42, 'mac'), { session_id: 'chief-sid-1', state: 'running', role: 'chief', machine: 'mac', cwd: '/Users/me/temp_cGit/md-manager' });
   eq('heartbeat: a Chief that is not listed, an odd id or no list gives none', [heartbeatBody(agents, 9, 'mac'), heartbeatBody([{ pid: 42, sessionId: 'has space' }], 42, 'mac'), heartbeatBody(null, 42, 'mac'), heartbeatBody([{ pid: 42 }], 42, 'mac')], [null, null, null, null]);
   eq('heartbeat: the real watcher reports the Chief found by its pid in claude agents, to the heartbeat route', [
-    code.includes('const body = heartbeatBody(io.agents(), args.chiefPid, os.hostname(), paused, args.space);'),
+    code.includes('const body = heartbeatBody(io.agents(), args.chiefPid, os.hostname(), paused, args.space, { computer: computerName(), machineId: machineId() });'),
     code.includes("return call('POST', '/api/mcp/coordination/sessions/heartbeat', body);"),
   ], [true, true]);
   eq('heartbeat: while the pause stands it says paused; only true counts', [heartbeatBody(agents, 42, 'mac', true).state, heartbeatBody(agents, 42, 'mac', 'yes').state, heartbeatBody(agents, 42, 'mac').state], ['paused', 'running', 'running']);
@@ -795,6 +801,16 @@ async function selftest() {
   eq('heartbeat: a long machine name is cut to 100 characters, and no folder is sent when there is none', heartbeatBody([{ pid: 42, sessionId: 's1' }], 42, 'm'.repeat(140)), { session_id: 's1', state: 'running', role: 'chief', machine: 'm'.repeat(100) });
   // TCK-1907: one space per Chief.
   eq('space: the heartbeat names the Chief\'s space only when --space gave one', [heartbeatBody(agents, 42, 'win', false, 'Loftware').space, 'space' in heartbeatBody(agents, 42, 'mac')], ['Loftware', false]);
+  // TCK-2065: the PC's friendly name and its stable id ride along; a bad id or an empty name is left out.
+  eq('pc: the heartbeat carries the computer name and the machine id', heartbeatBody(agents, 42, 'Mac.hitronhub.home', false, undefined, { computer: "Chandler's MacBook Pro", machineId: 'id-mac' }),
+    { session_id: 'chief-sid-1', state: 'running', role: 'chief', machine: 'Mac.hitronhub.home', computer: "Chandler's MacBook Pro", machine_id: 'id-mac', cwd: '/Users/me/temp_cGit/md-manager' });
+  eq('pc: a bad machine id, a legacy: id or an empty computer name is left out', [heartbeatBody(agents, 42, 'm', false, undefined, { computer: '  ', machineId: 'a b' }), heartbeatBody(agents, 42, 'm', false, undefined, { machineId: 'legacy:1' })].map((b) => ['computer' in b, 'machine_id' in b]), [[false, false], [false, false]]);
+  // The server refuses the whole heartbeat for these names, so they are left out, never cut.
+  const pcName = (computer) => heartbeatBody(agents, 42, 'm', false, undefined, { computer }).computer;
+  eq('pc: a computer name the server would refuse is left out', [
+    pcName('Dev \u{1F468}\u200D\u{1F4BB} Mac'), pcName('Love \u2764\uFE0F Mac'), pcName('Tab\tMac'), pcName('x'.repeat(100) + '\u{1F600}'), pcName('x'.repeat(101)),
+  ], [undefined, undefined, undefined, undefined, undefined]);
+  eq('pc: a name of 100 code points, an emoji included, and a name with spaces around it are sent', [pcName('x'.repeat(99) + '\u{1F600}'), pcName("  Chandler\u2019s MacBook Pro  ")], ['x'.repeat(99) + '\u{1F600}', 'Chandler\u2019s MacBook Pro']);
   eq('space: a list read gets the space; a keyed read, the inbox and a write do not', [
     scopePath('/api/mcp/coordination/requests', 'Loftware'),
     scopePath('/api/mcp/coordination/sessions', 'default'),

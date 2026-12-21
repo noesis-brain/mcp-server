@@ -1858,7 +1858,7 @@ export class NoesisClient {
     return this.requestWithCode('POST', '/api/mcp/coordination/messages', body);
   }
 
-  /** TCK-1907: the Chiefs channel posts a Chief sees (to its space, to all, its own) after the cursor. */
+  /** TCK-1907, TCK-2065: the Chiefs chat. With `since`, a page of the whole thread after it; without, this Chief's unread posts (its read cursor moves). */
   async coordChannel(session: string, opts: { since?: number; limit?: number } = {}): Promise<any> {
     const q = new URLSearchParams({ session });
     if (opts.since !== undefined) q.set('since', String(opts.since));
@@ -1866,8 +1866,8 @@ export class NoesisClient {
     return this.requestWithCode('GET', `/api/mcp/coordination/channel?${q.toString()}`);
   }
 
-  /** TCK-1907: a Chief posts to the Chiefs channel, to one space or to "all". */
-  async coordChannelPost(body: { session_id: string; to: string; body: string }): Promise<any> {
+  /** TCK-1907: a Chief posts to the Chiefs channel, to one space or to "all"; TCK-2065: or to one Chief by name, optionally as a reply. */
+  async coordChannelPost(body: { session_id: string; to?: string; to_name?: string; reply_to?: number; body: string }): Promise<any> {
     return this.requestWithCode('POST', '/api/mcp/coordination/channel', body);
   }
 

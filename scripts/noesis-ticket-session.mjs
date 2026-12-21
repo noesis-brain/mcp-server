@@ -94,8 +94,56 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createHash, randomUUID } from 'node:crypto';
 
 export const HOOK_VERSION = 2;
+
+// TCK-2065: this PC's stable id and its friendly name, for the heartbeat. `noesis-mcp setup` copies this hook alone into
+// ~/.claude/hooks/, so it cannot import scripts/machine-id.mjs: these two functions are that file's rules (which are the
+// rules of src/agent/identity.ts resolveDaemonId and src/machineLabel.ts computeMachineLabel). test/machineId.test.ts
+// runs all four versions on the same inputs, so none of them can drift.
+const MACHINE_ID_RE = /^[A-Za-z0-9._:-]{1,80}$/;
+const validMachineId = (v) => typeof v === 'string' && MACHINE_ID_RE.test(v) && !/^legacy:/i.test(v);
+
+/** This PC's stable id: NOESIS_AGENT_ID, else <run dir>/daemon-id (created once), else a hash of host, platform and home. */
+export function hookMachineId(env = process.env) {
+  const override = (env.NOESIS_AGENT_ID || '').trim();
+  if (validMachineId(override)) return override;
+  const dir = env.NOESIS_AGENT_RUN_DIR || path.join(os.homedir(), '.noesis-agent');
+  const file = path.join(dir, 'daemon-id');
+  try {
+    const existing = fs.readFileSync(file, 'utf8').trim();
+    if (validMachineId(existing)) return existing;
+  } catch {
+    /* not created yet */
+  }
+  const id = randomUUID();
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, `${id}\n`, { mode: 0o600 });
+    return id;
+  } catch {
+    return `h-${createHash('sha256').update(`${os.hostname()}|${os.platform()}|${os.homedir()}`).digest('hex').slice(0, 32)}`;
+  }
+}
+
+/** This PC's friendly name: NOESIS_AGENT_LABEL, else on macOS `scutil --get ComputerName`, else the host name. */
+export function hookComputerName(deps = {}) {
+  const env = deps.env || process.env;
+  const fromEnv = (env.NOESIS_AGENT_LABEL || '').trim();
+  if (fromEnv) return fromEnv.slice(0, 200);
+  const platform = deps.platform || process.platform;
+  if (platform === 'darwin') {
+    try {
+      const run = deps.execFile || ((f, a, o) => execFileSync(f, a, o));
+      const name = String(run('scutil', ['--get', 'ComputerName'], { encoding: 'utf8', timeout: 1000 })).trim();
+      if (name) return name.slice(0, 200);
+    } catch {
+      /* no scutil answer: the host name */
+    }
+  }
+  return (deps.hostname || os.hostname)().slice(0, 200);
+}
 const TIMEOUT_MS = 2500;
 export const RECHECK_MS = 60 * 1000;
 const PRUNE_MS = 14 * 24 * 60 * 60 * 1000;
@@ -1192,10 +1240,16 @@ function messageLine(m) {
 const heartbeatBody = (ids, cwd, entry, st, state) => {
   const host = oneLine(os.hostname(), 100);
   const sw = loadSwitch();
+  // TCK-2065: the PC's friendly name and its stable id; the host name changes with the network. A name the server would
+  // refuse is left out, never cut, as coord_heartbeat and the watcher do.
+  const computer = hookComputerName().trim();
+  const machineId = hookMachineId();
   return {
     session_id: ids[0],
     state,
     ...(fits(host, 100) ? { machine: host } : {}),
+    ...(fits(computer, 100) ? { computer } : {}),
+    ...(validMachineId(machineId) ? { machine_id: machineId } : {}),
     ...(fits(cwd, 500) ? { cwd } : {}),
     ...(openEntry(entry) ? { ticket: entry.key } : {}),
     // TCK-1907: with no ticket, the space this computer's switch file names (a ticket's space wins on the server).

@@ -88,6 +88,9 @@ function run(home: string, payload: Record<string, unknown>, extraEnv: Record<st
       USERPROFILE: home,
       NOESIS_API_URL: baseUrl(),
       NOESIS_API_TOKEN: 'noe_test_token',
+      // TCK-2065: a fixed PC id and name, so the heartbeat is the same on every PC and no daemon-id file is written.
+      NOESIS_AGENT_ID: 'hook-test-pc',
+      NOESIS_AGENT_LABEL: 'Hook Test PC',
       ...extraEnv,
     };
     if (!('TCK_SESSION_HOOK' in extraEnv)) delete env.TCK_SESSION_HOOK;
@@ -1802,7 +1805,9 @@ describe('TCK-1890: the Chief of Staff — inbox, pause flag, heartbeat, warn-on
     const home = boundHome();
     await run(home, { ...read, cwd: '/work/md-manager-tck-12' }, ON);
     expect(beatCalls()).toHaveLength(1);
-    expect(beatCalls()[0].body).toEqual({ session_id: HOOK_SID, state: 'running', machine: os.hostname(), cwd: '/work/md-manager-tck-12', ticket: 'TCK-12' });
+    expect(beatCalls()[0].body).toEqual({
+      session_id: HOOK_SID, state: 'running', machine: os.hostname(), computer: 'Hook Test PC', machine_id: 'hook-test-pc', cwd: '/work/md-manager-tck-12', ticket: 'TCK-12',
+    });
     requests.length = 0;
     writeState(home, { ...readState(home), inboxAt: Date.now() - 61_000 });
     await run(home, read, ON);
@@ -1812,6 +1817,20 @@ describe('TCK-1890: the Chief of Staff — inbox, pause flag, heartbeat, warn-on
     writeState(home, { ...readState(home), inboxAt: Date.now() - 61_000, beatAt: Date.now() - 301_000 });
     await run(home, read, ON);
     expect(beatCalls()).toHaveLength(1);
+  });
+
+  it('TCK-2065: the heartbeat leaves out a computer name the server would refuse, never cuts it', async () => {
+    const cases: Array<[string, string | undefined]> = [
+      ['Dev \u{1F468}\u200D\u{1F4BB} Mac', undefined],
+      ['Tab\tMac', undefined],
+      ['x'.repeat(101), undefined],
+      ['  Chandler\u2019s MacBook Pro  ', 'Chandler\u2019s MacBook Pro'],
+    ];
+    for (const [name, want] of cases) {
+      requests.length = 0;
+      await run(boundHome(), { ...read, cwd: '/work/md-manager-tck-12' }, { ...ON, NOESIS_AGENT_LABEL: name });
+      expect([name, beatCalls()[0].body.computer]).toEqual([name, want]);
+    }
   });
 
   it('while paused, every read repeats the pause; the first read after a continue says so once', async () => {
@@ -1866,7 +1885,9 @@ describe('TCK-1890: the Chief of Staff — inbox, pause flag, heartbeat, warn-on
     const home = boundHome();
     expect(await stateOf(home, stop())).toEqual(['idle']);
     // The report never carries a note: the server keeps the one the session or the Chief wrote.
-    expect(beatCalls()[0].body).toEqual({ session_id: HOOK_SID, state: 'idle', machine: os.hostname(), cwd: '/work/md-manager-tck-12', ticket: 'TCK-12' });
+    expect(beatCalls()[0].body).toEqual({
+      session_id: HOOK_SID, state: 'idle', machine: os.hostname(), computer: 'Hook Test PC', machine_id: 'hook-test-pc', cwd: '/work/md-manager-tck-12', ticket: 'TCK-12',
+    });
     expect(inboxCalls()).toHaveLength(0);
     expect(await stateOf(home, stop({ background_tasks: [{ type: 'subagent', status: 'running' }] }))).toEqual(['running']);
     expect(await stateOf(home, stop({ background_tasks: [{ type: 'shell', status: 'completed' }, { type: 'subagent', status: 'failed' }] }))).toEqual(['idle']);
@@ -2049,7 +2070,7 @@ describe('TCK-1890: the Chief of Staff — inbox, pause flag, heartbeat, warn-on
     box = { messages: [msg(2, 'Hello.')], cursor: 2, pause: box.pause };
     const r = await run(home, { ...read, cwd: dir }, ON);
     expect(r.ctx).toContain('- #2 from the Chief of Staff: Hello.');
-    expect(beatCalls()[0].body).toEqual({ session_id: HOOK_SID, state: 'running', machine: os.hostname(), cwd: dir });
+    expect(beatCalls()[0].body).toEqual({ session_id: HOOK_SID, state: 'running', machine: os.hostname(), computer: 'Hook Test PC', machine_id: 'hook-test-pc', cwd: dir });
   });
 
   it('the API down, slow or refusing: no context, no crash, within the timeout, and the minute is still stamped', async () => {
@@ -2205,7 +2226,7 @@ describe('TCK-1890: the Chief of Staff — inbox, pause flag, heartbeat, warn-on
   it('the heartbeat leaves out a folder the server would refuse', async () => {
     const home = boundHome();
     await run(home, { ...read, cwd: '/work/a\tb' }, ON);
-    expect(beatCalls()[0].body).toEqual({ session_id: HOOK_SID, state: 'running', machine: os.hostname(), ticket: 'TCK-12' });
+    expect(beatCalls()[0].body).toEqual({ session_id: HOOK_SID, state: 'running', machine: os.hostname(), computer: 'Hook Test PC', machine_id: 'hook-test-pc', ticket: 'TCK-12' });
   });
 
   it('the ticket steps and the Chief run side by side: two hanging calls cost one timeout, not two', async () => {
