@@ -1163,7 +1163,8 @@ describe('the scan watcher ships in this package (TCK-1890)', () => {
     expect(template).not.toMatch(/--(chief|self)-pid \$PPID/);
     expect(template).toContain("(the Bash tool's `run_in_background`)");
     expect(template).not.toContain('coord-watch.mjs --start');
-    expect(template).toContain('There is no scan watcher in this mode: use only the `ScheduleWakeup` wake of Watch mode.');
+    // TCK-2065: report-only mode has no watcher and no chat, so it keeps a wake while anything is in flight and stops after.
+    expect(template).toContain('There is no scan watcher and no Chiefs chat in this mode: arm the `ScheduleWakeup` wake of Watch mode while anything is\n  in flight, and stop when nothing is.');
     expect(mod.ACTIVE_STATUSES).toEqual(['planning', 'ready_to_implement', 'implementing', 'iterating', 'ready_to_merge', 'deploying']);
   });
 
@@ -1183,13 +1184,13 @@ describe('the scan watcher ships in this package (TCK-1890)', () => {
   });
 
   // TCK-2000 (AC18): the five things the skill says, each pinned whole where a changed word would change what the Chief does.
-  it('(a) starts the watcher after every pass while a ticket is active or anything is in flight, with a ScheduleWakeup backup', () => {
+  it('(a) starts the watcher after every pass, with a ScheduleWakeup backup while anything is in flight (TCK-2065)', () => {
     const watchMode = template.slice(template.indexOf('## Watch mode'), template.indexOf('## What changed from version 0'));
     // TCK-2065: the Chief never stops; the backup is armed only while something is in flight.
     expect(watchMode).toContain('After every pass, start the watcher as a background task');
     expect(watchMode).toContain('You never stop\n(TCK-2065)');
-    expect(watchMode).toContain('While a ticket is\nactive or anything is in flight, also call `ScheduleWakeup` with 1800 seconds');
-    expect(watchMode).not.toContain('When nothing is in flight and no ticket is active, stop.');
+    expect(watchMode).toContain('While anything is in\nflight, also call `ScheduleWakeup` with 1800 seconds');
+    expect(template).not.toContain('When nothing is in flight and no ticket is active, stop.');
     expect(watchMode).toContain([
       '- a ticket at Deploying;', '- an open Ship question;', '- an open request on your route;', '- a pause that stands;',
       '- tickets in the start queue;', '- a held ship lease;', '- a card the owner answered for a loop that stopped;', '- a session waiting at a dialog;',

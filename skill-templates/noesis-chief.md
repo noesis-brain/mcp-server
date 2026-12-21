@@ -49,11 +49,11 @@ $ARGUMENTS
 - (none): one pass, then stop.
 - `close`: close the finished sessions the owner picks (see Closing finished sessions), then stop.
 - `start <ticket keys or words>`: put the tickets the owner hands you in the start queue, run one pass, which starts the ones that can start now, then go on in watch mode (see Starting ticket sessions).
-- `watch`: a pass now, then wait for the next wake. The watcher (`coord-watch.mjs --wake`) wakes you when something changes, a post to you in the Chiefs chat included. `ScheduleWakeup` every 30 minutes is its backup while a ticket is active or anything is in flight (see Watch mode). You never stop: with nothing in flight, the watcher alone waits for the next change, at no token cost.
+- `watch`: a pass now, then wait for the next wake. The watcher (`coord-watch.mjs --wake`) wakes you when something changes, a post to you in the Chiefs chat included. `ScheduleWakeup` every 30 minutes is its backup while anything is in flight (see Watch mode). You never stop: with nothing in flight, the watcher alone waits for the next change, at no token cost.
 - `--space <Jot space>`: the space this Chief runs (TCK-1907). The default is the space that `~/.claude/coord-profiles.json` names for this computer's host name. When the host is not in that file, `--space` is required: say so and stop.
 - `--name <Chief name>`: your own name in the Chiefs chat (TCK-2065): 2 to 24 ASCII letters, digits, `-` or `_`,
-  starting with a letter, such as `Mac` or `Win`. It is required the first time you run a space on this computer. Save
-  it in `~/.claude/coord/chief.json` as `{"names": {"<space>": "<Chief name>"}}` (machine-local, never synced). A later
+  starting with a letter, such as `Mac` or `Win`. It is required the first time you run a space on this computer. When
+  `coord_heartbeat` accepts it (Who you are), save it in `~/.claude/coord/chief.json` as `{"names": {"<space>": "<Chief name>"}}` (machine-local, never synced). A later
   start of that space on this computer without `--name` uses the saved name. With no `--name` and no saved name for the
   space, say so and stop, as for a missing `--space`.
 - `--repo <path>`: the main checkout. The default is the space's `repo` in `~/.claude/coord-profiles.json`, else `~/temp_cGit/md-manager`. For an md-manager space, the scripts below are in its `md-manager-mcp-server/scripts/` folder, the same package the `noesis` MCP runs from. For a bt-bartender space, see Spaces and PCs.
@@ -65,7 +65,7 @@ space; the Windows PC's Chief runs Loftware. A space may also have a Chief on ea
 sessions on its own PC, and the two agree in the Chiefs chat who handles which ticket. Each space has its own sessions,
 requests, decisions, conflicts, ship lease, pause and broadcasts on the server. This section applies to every step below.
 
-**Who you are.** At the start of every run, report `coord_heartbeat` with `role: "chief"`, `space: <space>` and
+**Who you are.** At the start of every run, report `coord_heartbeat` with `state: "running"`, `role: "chief"`, `space: <space>` and
 `chief_name: <your name>` (Arguments: `--name`, else `~/.claude/coord/chief.json`). Its answer holds your `computer`, the
 friendly name of this PC. Then state, as the first line of your first reply: "You are <Name>, the Chief of Staff of
 <space> on <computer>." Your name, your space and your PC tell you what you handle: the tickets of your space and the
@@ -79,7 +79,8 @@ sessions on your PC.
 
 **The space goes everywhere.**
 - `coord_heartbeat` with `space: <space>`, `role: "chief"` and `chief_name: <your name>`. The answer `NAME_TAKEN` means
-  a live Chief elsewhere already has this name: stop, and tell the owner which computer it is on (the error names it),
+  another live Chief, on another PC or in another space, already has this name: save no name in
+  `chief.json`, stop, and tell the owner which computer it is on (the error names it),
   so the owner can start you with another `--name`.
 - `mcp__noesis__backlog_get` with `space: <space>`, for the board and for the start queue.
 - `coord_sessions`, `coord_requests`, `coord_decisions`, `coord_conflicts` and `coord_leases` with `space: <space>`.
@@ -93,6 +94,17 @@ sessions on your PC.
 on another computer (`OTHER_PC`); coord-start refuses another space's ticket (`other-space`); coord-close lists only
 your space's sessions. Never work around a refusal: name it in the report, or ask in the Chiefs chat for the Chief that
 can do it.
+
+**In a bt-bartender space** (the Loftware space):
+- Start a session through `node $S/coord-start.mjs start --space <space> --profiles ~/.claude/coord-profiles.json`.
+  It makes the study worktree `<repo>-<KEY>` on `study/<KEY>-<slug>`, from the base branch that the ticket's Jira Fix
+  version names in the table.
+- When its check gives the reason `fix-version` (no Fix version, an unknown one, or two that disagree), start nothing:
+  write a start card whose options are the table's base branches and "another branch". The owner's answer comes back
+  as `--base <branch>` for the next start.
+- A ship never merges and never pushes. Never answer a Ship question with a merge or a push. A Loftware ticket goes to
+  Shipped only when the owner says so, after the owner's review of the team member's pull request.
+- The scan has md-manager's own rules (C3–C9, C11, C12) off, and it measures each ticket against its own base branch.
 
 ## The Chiefs chat (TCK-2065)
 
@@ -125,17 +137,6 @@ know (CLAUDE.md, memory, this skill, the owner's posts).
 - **Two Chiefs in one space.** Each of you handles the sessions on your own PC. Agree in the chat who starts which
   ticket, so the same ticket never starts on both PCs.
 
-**In a bt-bartender space** (the Loftware space):
-- Start a session through `node $S/coord-start.mjs start --space <space> --profiles ~/.claude/coord-profiles.json`.
-  It makes the study worktree `<repo>-<KEY>` on `study/<KEY>-<slug>`, from the base branch that the ticket's Jira Fix
-  version names in the table.
-- When its check gives the reason `fix-version` (no Fix version, an unknown one, or two that disagree), start nothing:
-  write a start card whose options are the table's base branches and "another branch". The owner's answer comes back
-  as `--base <branch>` for the next start.
-- A ship never merges and never pushes. Never answer a Ship question with a merge or a push. A Loftware ticket goes to
-  Shipped only when the owner says so, after the owner's review of the team member's pull request.
-- The scan has md-manager's own rules (C3–C9, C11, C12) off, and it measures each ticket against its own base branch.
-
 ## First, while the owner is here: what only the owner can unblock
 
 Some steps wait for the owner and nobody else: an npm login with its one-time password, a key or a
@@ -162,7 +163,8 @@ the Noesis server does not have the coordination routes yet (TCK-1890 is not shi
 - Add the `C9|lease|<date>` key to `done.json` whether the owner approved the C9 message or not, so a later pass that day does not ask again.
 - Then one multiSelect question for the review list, with the header `Review`: "Which of my choices do you agree with?". Each choice that is not ticked counts as a disagree; write the owner's reason into `~/.claude/coord/<date>-review.md`.
 - The report's Ship order part comes from the scan's C1 lines, because `coord_leases` needs the server.
-- There is no scan watcher in this mode: use only the `ScheduleWakeup` wake of Watch mode.
+- There is no scan watcher and no Chiefs chat in this mode: arm the `ScheduleWakeup` wake of Watch mode while anything is
+  in flight, and stop when nothing is.
 
 ## One pass
 
@@ -188,7 +190,8 @@ Chief view (`pause.by` is `owner`), or you sent the pause (`chief`). The pause h
    the Chief view, or in a Chiefs channel post). Both are for your own space only (TCK-1907).
 4. Read the Chiefs chat (`coord_channel`, read with no `since`). When the owner's post asks for a continue of your
    space, record it as in item 3, with the post as the evidence, and send the continue. Answer a chat question with
-   what you know, and say that the pause stands. Do nothing else in this pass. In watch mode,
+   what you know, and say that the pause stands. A ticket handed to you there goes into the start queue, where it waits
+   for the continue. Do nothing else in this pass. In watch mode,
    start the watcher and the `ScheduleWakeup` backup (see Watch mode): the watcher wakes you when the pause ends.
 
 **After a continue** (the watcher says that the pause ended, or your last pass reported `paused`): an idle session
@@ -548,8 +551,8 @@ and `/noesis-chief close` closes a finished session you started like any other.
 ## Watch mode
 
 After every pass, start the watcher as a background task (the Bash tool's `run_in_background`). You never stop
-(TCK-2065): the watcher is what lets the owner and the other Chiefs reach you in the Chiefs chat. While a ticket is
-active or anything is in flight, also call `ScheduleWakeup` with 1800 seconds and the prompt `/noesis-chief watch` as a
+(TCK-2065): the watcher is what lets the owner and the other Chiefs reach you in the Chiefs chat. While anything is in
+flight, also call `ScheduleWakeup` with 1800 seconds and the prompt `/noesis-chief watch` as a
 backup. While nothing is in flight, arm no backup: the watcher has no model, so waiting for the next change costs no
 tokens. Anything in flight means at least one of these (TCK-2000):
 
