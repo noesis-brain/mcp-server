@@ -1829,6 +1829,15 @@ const WAIT_POLL_MS = Number(process.env.COORD_WAIT_POLL_MS) || 2000;
 const WAIT_GRACE_MS = Number(process.env.COORD_WAIT_GRACE_MS) || 20 * 1000;
 // A dialog has no time limit: past this the watcher stops WITHOUT ending the wait (the next event or Stop does).
 const WAIT_MAX_MS = Number(process.env.COORD_WAIT_MAX_MS) || 12 * 60 * 60 * 1000;
+// TCK-2074: the watcher also tells the server that the session still waits, so the owner's browsers can ring. Every 15 s
+// while the first notification (at 2 minutes) is near, then once a minute.
+const WAIT_PING_MS = Number(process.env.COORD_WAIT_PING_MS) || 15 * 1000;
+const WAIT_PING_SLOW_MS = Number(process.env.COORD_WAIT_PING_MS) || 60 * 1000;
+const WAIT_PING_NEAR_MS = 3 * 60 * 1000;
+/** The watcher's timings, for the tests: the first notification, at 2 minutes, comes at most 15 s late. */
+export const PING_TIMES = { nearMs: WAIT_PING_NEAR_MS, fastMs: WAIT_PING_MS, slowMs: WAIT_PING_SLOW_MS };
+/** A dialog that opens this soon after a hold ended without an answer is that same question or plan. */
+const HELD_NOTE_MS = 60 * 1000;
 /** The characters the server refuses in a line (UNSAFE_TEXT_RE), removed rather than sent. */
 const UNSAFE_TEXT_ALL = new RegExp(UNSAFE_TEXT_RE.source, 'gu');
 const clean = (v, max) => oneLine(String(v ?? '').replace(/\s+/g, ' ').replace(UNSAFE_TEXT_ALL, ''), max);
@@ -1864,6 +1873,51 @@ function dropWait(sessionId) {
   }
 }
 
+/**
+ * The Claude Code process this hook runs for: CLAUDE_PID, which Claude Code sets for its hooks, else the parent
+ * (TCK-2074). The parent serves a hold, which it outlives. The detached watcher takes 0 (unknown) instead: on Windows its
+ * parent may be a shell that ends with the hook, and a live wait would look like a dead session's.
+ */
+export function claudePid(env = process.env, ppid = process.ppid) {
+  const raw = String(env.CLAUDE_PID ?? '');
+  return /^[1-9]\d{0,9}$/.test(raw) ? Number(raw) : ppid;
+}
+
+/** Whether a process still runs. One that may not be signalled does run. */
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return !e || e.code !== 'ESRCH';
+  }
+}
+
+/** The held question or plan that went back to the terminal (TCK-2074): its dialog, which opens at once, is the same wait. */
+const heldFile = (sessionId) => path.join(coordDir(), `${String(sessionId).replace(/[^A-Za-z0-9_-]/g, '')}.held.json`);
+
+function noteHeld(sessionId, id, kind) {
+  try {
+    fs.mkdirSync(coordDir(), { recursive: true });
+    fs.writeFileSync(heldFile(sessionId), JSON.stringify({ id, kind, at: Date.now() }));
+  } catch {
+    /* a read-only home: the dialog counts as a new wait */
+  }
+}
+
+/** The request that a dialog of this kind continues, read once; null when there is none. */
+function takeHeld(sessionId, kind) {
+  let h = null;
+  try {
+    h = JSON.parse(fs.readFileSync(heldFile(sessionId), 'utf8'));
+    fs.unlinkSync(heldFile(sessionId));
+  } catch {
+    if (!h) return null;
+  }
+  const age = Date.now() - (h && h.at);
+  return h && Number.isInteger(h.id) && h.kind === kind && age >= 0 && age < HELD_NOTE_MS ? h.id : null;
+}
+
 /** What the session waits for, as one line the owner reads. */
 export function waitOf(p) {
   const ti = p.tool_input && typeof p.tool_input === 'object' ? p.tool_input : {};
@@ -1884,7 +1938,7 @@ export function waitOf(p) {
 /** The watcher: this script again, detached, so the hook answers at once. */
 function spawnWatcher(sessionId, since, cwd) {
   try {
-    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--watch-wait', sessionId, since, cwd || ''], {
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--watch-wait', sessionId, since, cwd || '', String(claudePid(process.env, 0))], {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
@@ -1904,10 +1958,16 @@ async function reportWait(p, sw) {
   const cfg = loadConfig(p.cwd);
   if (!cfg) return;
   const agent = p.agent_id ? clean(p.agent_type || 'subagent', 100) || 'subagent' : null;
-  const res = await api(cfg, 'POST', `/api/mcp/coordination/sessions/${encodeURIComponent(sid)}/wait`, {
-    ...waitOf(p),
-    ...(agent ? { agent } : {}),
-  });
+  const report = { ...waitOf(p), ...(agent ? { agent } : {}) };
+  const send = (body) => api(cfg, 'POST', `/api/mcp/coordination/sessions/${encodeURIComponent(sid)}/wait`, body);
+  const held = agent ? null : takeHeld(sid, report.kind);
+  let res;
+  try {
+    res = await send(held ? { ...report, request_id: held } : report);
+  } catch (e) {
+    if (!held || !e || e.status !== 400) throw e;
+    res = await send(report); // a server older than TCK-2074 refuses the field: the wait is reported without it
+  }
   const since = res && res.session && res.session.waiting && res.session.waiting.since;
   if (typeof since !== 'string') return;
   writeWait(sid, { since, agent_id: p.agent_id ? String(p.agent_id) : null });
@@ -1931,15 +1991,21 @@ async function endWait(p) {
   if (event === 'Stop' || event === 'SessionEnd' || sameActor) await clearWait(p.session_id, w.since, p.cwd);
 }
 
+/** The call that lists the sessions. On Windows `claude` may be a .cmd shim, which only a shell starts (TCK-2074); its words are fixed. */
+export const agentsCommand = (platform = process.platform) =>
+  platform === 'win32' ? ['claude agents --json', [], true] : ['claude', ['agents', '--json'], false];
+
 /** This session in `claude agents --json`: { status, name }, null when it is not listed, undefined when unknown. */
 function agentOf(sessionId) {
   try {
     const custom = process.env.COORD_AGENTS_CMD; // tests: an executable that prints the list
-    const out = execFileSync(custom || 'claude', custom ? [] : ['agents', '--json'], {
+    const [cmd, args, shell] = agentsCommand();
+    const out = execFileSync(custom || cmd, custom ? [] : args, {
       encoding: 'utf8',
       timeout: 5000,
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
+      shell: custom ? false : shell,
     });
     const list = JSON.parse(out);
     if (!Array.isArray(list)) return undefined;
@@ -1952,41 +2018,61 @@ function agentOf(sessionId) {
 }
 
 /**
- * `--watch-wait <session> <since> [cwd]`: ends the wait when the session stops waiting. It has to see the session
- * listed; a session listed once and then gone has closed. It never ends a wait it cannot see (never listed, or
- * `claude agents` failing past the grace: the next event does), and past WAIT_MAX_MS it stops without ending it. It
- * also keeps the session's name for the heartbeat.
+ * Tells the server that this wait still stands (TCK-2074): a notification that is due rings now. 'ended' when the server
+ * has ended the wait, 'unknown' when it has no such route or session, else null.
  */
-async function watchWait(sessionId, since, cwd) {
+async function pingWait(cfg, sessionId, since) {
+  try {
+    const r = await api(cfg, 'POST', `/api/mcp/coordination/sessions/${encodeURIComponent(sessionId)}/wait/ping`, { since }, HOLD_CALL_MS);
+    return r && r.waiting === false ? 'ended' : null;
+  } catch (e) {
+    return e && e.status === 404 ? 'unknown' : null; // no answer: the next ping tries again
+  }
+}
+
+/**
+ * `--watch-wait <session> <since> [cwd] [pid]`: ends the wait when the session stops waiting, and rings the owner while
+ * it waits (TCK-2074). It has to see the session listed; a session listed once and then gone has closed, and so has one
+ * whose Claude Code process (`pid`) no longer runs. When it cannot see the session (never listed, or `claude agents`
+ * failing), it never ends the wait: it watches the process alone, and the next event ends the wait. Past WAIT_MAX_MS it
+ * stops without ending it. It also keeps the session's name for the heartbeat.
+ */
+async function watchWait(sessionId, since, cwd, pid) {
+  const cfg = loadConfig(cwd || undefined);
   const started = Date.now();
   let seenWaiting = false;
   let listed = false;
+  let pings = !!cfg;
+  let pingAt = 0; // the first one at once: a wait that continues a held question may be due now
   for (;;) {
     await sleep(WAIT_POLL_MS);
     const w = readWait(sessionId);
     if (!w || w.since !== since) return; // ended or replaced by the hook
     const elapsed = Date.now() - started;
     if (elapsed > WAIT_MAX_MS) return; // still waiting, or unknown: never ended by the clock
+    if (pid && !alive(pid)) break; // the session was closed or killed
     const me = agentOf(sessionId);
-    if (me === undefined) {
-      if (!listed && elapsed > WAIT_GRACE_MS) return; // `claude agents` keeps failing: it cannot tell
-      continue;
-    }
-    if (me === null) {
-      if (listed) break; // the session closed
-      if (elapsed > WAIT_GRACE_MS) return; // never listed: it cannot tell
-      continue;
-    }
-    listed = true;
-    if (me.name && fits(me.name, 100)) {
-      const st = readCoord(sessionId);
-      if (st.name !== me.name) writeCoord(sessionId, { ...st, name: me.name });
-    }
-    if (me.status === 'waiting') {
+    if (me) {
+      listed = true;
+      if (me.name && fits(me.name, 100)) {
+        const st = readCoord(sessionId);
+        if (st.name !== me.name) writeCoord(sessionId, { ...st, name: me.name });
+      }
+      if (me.status !== 'waiting') {
+        if (seenWaiting || elapsed > WAIT_GRACE_MS) break;
+        continue;
+      }
       seenWaiting = true;
-      continue;
+    } else {
+      if (me === null && listed) break; // the session closed
+      if (elapsed <= WAIT_GRACE_MS) continue; // it may be listed in a moment
+      if (!listed && !pid) return; // it cannot tell
     }
-    if (seenWaiting || elapsed > WAIT_GRACE_MS) break;
+    if (!pings || Date.now() < pingAt) continue;
+    const told = await pingWait(cfg, sessionId, since);
+    if (told === 'ended') return;
+    if (told === 'unknown') pings = false;
+    pingAt = Date.now() + (elapsed < WAIT_PING_NEAR_MS ? WAIT_PING_MS : WAIT_PING_SLOW_MS);
   }
   const w = readWait(sessionId);
   if (w && w.since === since) await clearWait(sessionId, since, cwd || undefined);
@@ -2194,14 +2280,25 @@ export async function hold(p) {
   const id = created && created.request && created.request.id;
   if (!Number.isInteger(id)) return null; // no request: the dialog, as before
   holding = { cfg, id, sid };
+  // TCK-2074: with no answer the dialog opens now, and it is the same wait. A session that was killed waits for nothing,
+  // and its hold, a process of its own, would keep polling and ring the owner for up to an hour.
+  const session = claudePid();
+  const toTerminal = () => {
+    noteHeld(sid, id, kind);
+    return null;
+  };
   const started = Date.now();
   let lastReply = started;
   while (holding) {
     await sleep(HOLD_POLL_MS);
     if (!holding) return null;
-    if (Date.now() - started > HOLD_MAX_MS) {
+    if (!alive(session)) {
       await releaseHeld();
       return null;
+    }
+    if (Date.now() - started > HOLD_MAX_MS) {
+      await releaseHeld();
+      return toTerminal();
     }
     let cur = null;
     try {
@@ -2209,20 +2306,20 @@ export async function hold(p) {
     } catch (e) {
       if (e && e.status === 404) {
         holding = null;
-        return null;
+        return toTerminal();
       }
     }
     if (!cur || typeof cur.status !== 'string') {
       if (Date.now() - lastReply > HOLD_LOST_MS) {
         await releaseHeld();
-        return null;
+        return toTerminal();
       }
       continue;
     }
     lastReply = Date.now();
     if (cur.status === 'open') continue;
     holding = null;
-    return cur.status === 'answered' ? applyAnswer(p, kind, cur) : null;
+    return cur.status === 'answered' ? applyAnswer(p, kind, cur) : toTerminal();
   }
   return null;
 }
@@ -2534,7 +2631,7 @@ if (isMain && process.argv.includes('--trailer-key')) {
     process.exit(0);
   });
 } else if (isMain && process.argv[2] === '--watch-wait') {
-  watchWait(String(process.argv[3] || ''), String(process.argv[4] || ''), process.argv[5] || '')
+  watchWait(String(process.argv[3] || ''), String(process.argv[4] || ''), process.argv[5] || '', Number(process.argv[6]) || 0)
     .catch(() => null)
     .finally(() => process.exit(0));
 } else if (isMain) {

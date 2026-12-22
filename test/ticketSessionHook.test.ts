@@ -2763,6 +2763,169 @@ describe('TCK-1926: the sessions that wait for the owner', () => {
     expect(clearCalls()).toHaveLength(0);
     expect(fs.existsSync(waitPath(broken))).toBe(true);
   }, 20_000);
+
+  // --- TCK-2074: the watcher is the clock of the owner's notification. ---
+
+  const pingCalls = () => requests.filter((r) => r.url === `/api/mcp/coordination/sessions/${HOOK_SID}/wait/ping`);
+  const answerPing = (reply: () => { status: number; body: unknown }) => {
+    const before = respond;
+    respond = (method, url) => (url.endsWith('/wait/ping') ? reply() : before(method, url));
+  };
+  /** A process that stands in for the session's Claude Code. */
+  function fakeSession() {
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    return { pid: String(child.pid), kill: () => new Promise<void>((done) => { child.once('exit', () => done()); child.kill('SIGKILL'); }) };
+  }
+  const FAST_WATCH = { ...ON, COORD_WAIT_WATCH: 'on', COORD_WAIT_POLL_MS: '100', COORD_WAIT_GRACE_MS: '300', COORD_WAIT_PING_MS: '300' };
+
+  it('TCK-2074: while the dialog is open, the watcher tells the server again and again that this wait stands', async () => {
+    const agents = fakeAgents();
+    agents.set([{ sessionId: HOOK_SID, status: 'waiting', name: 'ring' }]);
+    answerPing(() => ({ status: 200, body: { waiting: true } }));
+    const home = boundHome();
+    await run(home, ask('Bash', { command: 'ls' }), { ...FAST_WATCH, COORD_AGENTS_CMD: agents.cmd });
+    expect(await until(() => pingCalls().length >= 3)).toBe(true);
+    expect(new Set(pingCalls().map((c) => JSON.stringify(c.body)))).toEqual(new Set([JSON.stringify({ since: sinceOf(1) })]));
+    agents.set([{ sessionId: HOOK_SID, status: 'busy', name: 'ring' }]);
+    expect(await until(() => clearCalls().length === 1)).toBe(true);
+    const told = pingCalls().length;
+    await new Promise((r) => setTimeout(r, 700));
+    expect(pingCalls()).toHaveLength(told);
+  }, 20_000);
+
+  it('TCK-2074: no word to the server while the session is not at a dialog; it stops when the server says that the wait ended', async () => {
+    const agents = fakeAgents();
+    answerPing(() => ({ status: 200, body: { waiting: false } }));
+    const busy = boundHome();
+    agents.set([{ sessionId: HOOK_SID, status: 'busy' }]);
+    await run(busy, ask('Bash', { command: 'ls' }), { ...FAST_WATCH, COORD_WAIT_GRACE_MS: '900', COORD_AGENTS_CMD: agents.cmd });
+    expect(await until(() => clearCalls().length === 1)).toBe(true);
+    expect(pingCalls()).toHaveLength(0);
+    requests.length = 0;
+    agents.set([{ sessionId: HOOK_SID, status: 'waiting' }]);
+    const home = boundHome();
+    await run(home, ask('Bash', { command: 'ls' }), { ...FAST_WATCH, COORD_AGENTS_CMD: agents.cmd });
+    expect(await until(() => pingCalls().length === 1)).toBe(true);
+    await new Promise((r) => setTimeout(r, 900));
+    expect(pingCalls()).toHaveLength(1);
+    expect(clearCalls()).toHaveLength(0);
+  }, 20_000);
+
+  it('TCK-2074: a server without the route is asked once, and the watcher still ends the wait', async () => {
+    const agents = fakeAgents();
+    agents.set([{ sessionId: HOOK_SID, status: 'waiting' }]);
+    const home = boundHome();
+    await run(home, ask('Bash', { command: 'ls' }), { ...FAST_WATCH, COORD_AGENTS_CMD: agents.cmd });
+    expect(await until(() => pingCalls().length === 1)).toBe(true);
+    await new Promise((r) => setTimeout(r, 900));
+    expect(pingCalls()).toHaveLength(1);
+    agents.set([{ sessionId: HOOK_SID, status: 'busy' }]);
+    expect(await until(() => clearCalls().length === 1)).toBe(true);
+  }, 20_000);
+
+  it('TCK-2074: a killed session no longer waits: the wait ends and nothing is told to the server any more', async () => {
+    const agents = fakeAgents();
+    agents.set([{ sessionId: HOOK_SID, status: 'waiting' }]); // the list may be late to notice
+    answerPing(() => ({ status: 200, body: { waiting: true } }));
+    const session = fakeSession();
+    const home = boundHome();
+    await run(home, ask('Bash', { command: 'ls' }), { ...FAST_WATCH, COORD_AGENTS_CMD: agents.cmd, CLAUDE_PID: session.pid });
+    expect(await until(() => pingCalls().length >= 1)).toBe(true);
+    await session.kill();
+    expect(await until(() => clearCalls().length === 1)).toBe(true);
+    const told = pingCalls().length;
+    await new Promise((r) => setTimeout(r, 700));
+    expect(pingCalls()).toHaveLength(told);
+    expect(fs.existsSync(waitPath(home))).toBe(false);
+  }, 20_000);
+
+  it('TCK-2074: with a list that cannot be read, or without this session in it, the wait is told while its process lives', async () => {
+    const agents = fakeAgents();
+    const failing = path.join(path.dirname(agents.cmd), 'no-list.mjs');
+    fs.writeFileSync(failing, `#!${process.execPath}\nprocess.exit(3);\n`);
+    fs.chmodSync(failing, 0o755);
+    agents.set([{ sessionId: 'someone-else', status: 'waiting' }]);
+    answerPing(() => ({ status: 200, body: { waiting: true } }));
+    for (const cmd of [failing, agents.cmd]) {
+      requests.length = 0;
+      const session = fakeSession();
+      const home = boundHome();
+      await run(home, ask('Bash', { command: 'ls' }), { ...FAST_WATCH, COORD_AGENTS_CMD: cmd, CLAUDE_PID: session.pid });
+      expect(await until(() => pingCalls().length >= 2), cmd).toBe(true);
+      expect(clearCalls()).toHaveLength(0);
+      await session.kill();
+      expect(await until(() => clearCalls().length === 1), cmd).toBe(true);
+    }
+  }, 30_000);
+
+  it('TCK-2074: one failed answer, or a list that starts to fail, does not silence the wait', async () => {
+    const agents = fakeAgents();
+    let n500 = 0;
+    answerPing(() => (n500++ === 0 ? { status: 500, body: { error_code: 'INTERNAL' } } : { status: 200, body: { waiting: true } }));
+    const flag = path.join(path.dirname(agents.cmd), 'fail.flag');
+    const cmd = path.join(path.dirname(agents.cmd), 'fails-later.mjs');
+    fs.writeFileSync(cmd, `#!${process.execPath}\nimport fs from 'node:fs';\nif (fs.existsSync(${JSON.stringify(flag)})) process.exit(3);\nprocess.stdout.write(JSON.stringify([{ sessionId: ${JSON.stringify(HOOK_SID)}, status: 'waiting' }]));\n`);
+    fs.chmodSync(cmd, 0o755);
+    const session = fakeSession();
+    const home = boundHome();
+    await run(home, ask('Bash', { command: 'ls' }), { ...FAST_WATCH, COORD_AGENTS_CMD: cmd, CLAUDE_PID: session.pid });
+    expect(await until(() => pingCalls().length >= 3)).toBe(true); // the first got a 500
+    fs.writeFileSync(flag, '1');
+    await new Promise((r) => setTimeout(r, 300));
+    const told = pingCalls().length;
+    expect(await until(() => pingCalls().length >= told + 2)).toBe(true);
+    expect(clearCalls()).toHaveLength(0);
+    await session.kill();
+    expect(await until(() => clearCalls().length === 1)).toBe(true);
+  }, 20_000);
+
+  it('TCK-2074: without CLAUDE_PID the watcher still ends and tells the wait from the list, and never takes its parent for the session', async () => {
+    const agents = fakeAgents();
+    const flag = path.join(path.dirname(agents.cmd), 'fail.flag');
+    const list = path.join(path.dirname(agents.cmd), 'agents.json');
+    fs.writeFileSync(agents.cmd, `#!${process.execPath}\nimport fs from 'node:fs';\nif (fs.existsSync(${JSON.stringify(flag)})) process.exit(3);\nprocess.stdout.write(fs.readFileSync(${JSON.stringify(list)}, 'utf8'));\n`);
+    agents.set([{ sessionId: HOOK_SID, status: 'waiting' }]);
+    answerPing(() => ({ status: 200, body: { waiting: true } }));
+    const home = boundHome();
+    // The hook runs under a shell that ends with it, as on Windows.
+    const env = { ...process.env, HOME: home, USERPROFILE: home, NOESIS_API_URL: baseUrl(), NOESIS_API_TOKEN: 'noe_test_token', ...FAST_WATCH, COORD_AGENTS_CMD: agents.cmd } as Record<string, string | undefined>;
+    for (const k of ['CLAUDE_PID', 'TCK_SESSION_HOOK', 'TCK_BINDINGS_DIR', 'NOESIS_TICKET_CONFIG', 'COORD_STATE_DIR']) delete env[k];
+    await new Promise<void>((done) => {
+      const sh = spawn('sh', ['-c', `"${process.execPath}" "${HOOK}"; true`], { env: env as NodeJS.ProcessEnv, stdio: ['pipe', 'ignore', 'ignore'] });
+      sh.on('close', () => done());
+      sh.stdin.end(JSON.stringify({ session_id: HOOK_SID, ...ask('Bash', { command: 'ls' }) }));
+    });
+    expect(await until(() => pingCalls().length >= 2)).toBe(true);
+    // The list fails for a while, longer than the grace, and comes back: the wait is still told and still ends.
+    fs.writeFileSync(flag, '1');
+    await new Promise((r) => setTimeout(r, 900));
+    fs.rmSync(flag);
+    const told = pingCalls().length;
+    expect(await until(() => pingCalls().length >= told + 2)).toBe(true);
+    expect(clearCalls()).toHaveLength(0);
+    agents.set([{ sessionId: HOOK_SID, status: 'busy' }]);
+    expect(await until(() => clearCalls().length === 1)).toBe(true);
+  }, 20_000);
+
+  it('TCK-2074: by default the server is told every 15 seconds for 3 minutes, then once a minute', async () => {
+    const before = process.env.COORD_WAIT_PING_MS;
+    delete process.env.COORD_WAIT_PING_MS;
+    try {
+      const { pathToFileURL } = await import('node:url');
+      const { PING_TIMES } = await import(`${pathToFileURL(HOOK).href}?pings=${Date.now()}`);
+      expect(PING_TIMES).toEqual({ nearMs: 180_000, fastMs: 15_000, slowMs: 60_000 });
+    } finally {
+      if (before !== undefined) process.env.COORD_WAIT_PING_MS = before;
+    }
+  });
+
+  it('TCK-2074: the session process is CLAUDE_PID, else the parent; `claude` runs through a shell only on Windows', async () => {
+    const { claudePid, agentsCommand } = await import(HOOK);
+    expect(claudePid({ CLAUDE_PID: '4321' }, 77)).toBe(4321);
+    for (const bad of [undefined, '', '0', '-5', '12x', '99999999999']) expect(claudePid({ CLAUDE_PID: bad }, 77), String(bad)).toBe(77);
+    expect(agentsCommand('darwin')).toEqual(['claude', ['agents', '--json'], false]);
+    expect(agentsCommand('win32')).toEqual(['claude agents --json', [], true]);
+  });
 });
 
 describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner (--hold)', () => {
@@ -3176,6 +3339,93 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
     expect((await run(home, { ...askPlan(), hook_event_name: 'PermissionRequest', agent_id: 'a1' }, FAST)).json).toBeNull();
     expect(fs.existsSync(planPath(home))).toBe(true);
   });
+
+  // --- TCK-2074: a held question that goes back to the terminal is the same wait, and a dead session waits for nothing. ---
+
+  const waitCalls = () => requests.filter((r) => r.url.endsWith('/wait'));
+  const heldPath = (home: string) => path.join(home, '.claude', 'coord-inbox', `${HOOK_SID}.held.json`);
+  const dialog = (tool: string, input: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({ hook_event_name: 'PermissionRequest', tool_name: tool, tool_input: input, cwd: '/tmp', ...extra });
+
+  it('TCK-2074: the dialog that opens after the hold names the request it continues, once and only for its kind', async () => {
+    const ends: Array<[string, () => void, Record<string, string>]> = [
+      ['released', () => { polls = [{ status: 'open' }, { status: 'released' }]; }, {}],
+      ['gone', () => { polls = [404]; }, {}],
+      ['the time limit', () => { polls = [{ status: 'open' }]; }, { COORD_HOLD_MAX_MS: '200' }],
+      ['a lost server', () => { polls = ['fail']; }, {}],
+    ];
+    for (const [name, set, env] of ends) {
+      const home = boundHome();
+      set();
+      requests.length = 0;
+      expect((await runHold(home, askQ(), { ...FAST, ...env })).json, name).toBeNull();
+      await run(home, dialog('AskUserQuestion', { questions: QUESTIONS }), FAST);
+      await run(home, dialog('AskUserQuestion', { questions: QUESTIONS }), FAST);
+      expect(waitCalls().map((c) => c.body.request_id), name).toEqual([41, undefined]);
+    }
+    // A plan too, and not only a question.
+    const planned = boundHome();
+    polls = [{ status: 'open' }, { status: 'released' }];
+    requests.length = 0;
+    expect((await runHold(planned, askPlan(), FAST)).json).toBeNull();
+    await run(planned, dialog('ExitPlanMode', { plan: '# Plan' }, { permission_mode: 'plan' }), FAST);
+    expect(waitCalls().map((c) => [c.body.kind, c.body.request_id])).toEqual([['plan', 41]]);
+    // Two sessions whose holds end together keep their own notes.
+    const shared = boundHome();
+    seed(shared, SAME, 'hook-session-two');
+    polls = [{ status: 'released' }];
+    requests.length = 0;
+    await Promise.all([runHold(shared, askQ(), FAST), runHold(shared, askQ({ session_id: 'hook-session-two' }), FAST)]);
+    await run(shared, dialog('AskUserQuestion', { questions: QUESTIONS }), FAST);
+    await run(shared, dialog('AskUserQuestion', { questions: QUESTIONS }, { session_id: 'hook-session-two' }), FAST);
+    expect(waitCalls().map((c) => [c.url.includes('hook-session-two'), c.body.request_id])).toEqual([[false, 41], [true, 41]]);
+    // Another kind of dialog, a subagent's, and one that opens a minute later are waits of their own.
+    const others: Array<[Record<string, unknown>, number]> = [
+      [dialog('Bash', { command: 'ls' }), 0],
+      [dialog('AskUserQuestion', { questions: QUESTIONS }, { agent_id: 'a1', agent_type: 'Explore' }), 0],
+      [dialog('AskUserQuestion', { questions: QUESTIONS }), 61_000],
+      [dialog('AskUserQuestion', { questions: QUESTIONS }), -5_000],
+    ];
+    for (const [payload, ago] of others) {
+      const home = boundHome();
+      fs.mkdirSync(path.dirname(heldPath(home)), { recursive: true });
+      fs.writeFileSync(heldPath(home), JSON.stringify({ id: 41, kind: 'question', at: Date.now() - ago }));
+      requests.length = 0;
+      await run(home, payload, FAST);
+      expect(waitCalls().map((c) => c.body.request_id), JSON.stringify(payload).slice(0, 60)).toEqual([undefined]);
+    }
+  }, 30_000);
+
+  it('TCK-2074: an answered question leaves no note, and a server that refuses the field still gets the wait', async () => {
+    const answered = boundHome();
+    polls = [{ status: 'answered', answered_by: 'owner', answer: { answers: { 'Which file first?': 'UpNext.tsx', 'Which checks?': 'tsc' }, notes: {} } }];
+    await runHold(answered, askQ(), FAST);
+    expect(fs.existsSync(heldPath(answered))).toBe(false);
+    const home = boundHome();
+    polls = [{ status: 'released' }];
+    await runHold(home, askQ(), FAST);
+    const before = respond;
+    respond = (method, url, body) => (url.endsWith('/wait') && (body as Record<string, unknown>)?.request_id ? { status: 400, body: { error_code: 'VALIDATION' } } : before(method, url, body));
+    requests.length = 0;
+    await run(home, dialog('AskUserQuestion', { questions: QUESTIONS }), FAST);
+    expect(waitCalls().map((c) => c.body.request_id)).toEqual([41, undefined]);
+  }, 30_000);
+
+  it('TCK-2074: when the session is killed, its hold releases the request and ends, although nobody signals it', async () => {
+    const session = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    const home = boundHome();
+    const held = runHold(home, askQ(), { ...FAST, CLAUDE_PID: String(session.pid) });
+    const end = Date.now() + 5000;
+    while (pollCalls().length < 2 && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+    expect(pollCalls().length).toBeGreaterThanOrEqual(2);
+    expect(releaseCalls()).toHaveLength(0);
+    session.kill('SIGKILL');
+    const killed = Date.now();
+    const r = await held;
+    expect(Date.now() - killed).toBeLessThan(2000);
+    expect(r.json).toBeNull();
+    expect(releaseCalls()).toHaveLength(1);
+    expect(fs.existsSync(heldPath(home))).toBe(false);
+  }, 30_000);
 });
 
 describe('TCK-1907: a ticket of a bt-bartender space', () => {
