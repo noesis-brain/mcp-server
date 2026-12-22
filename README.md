@@ -280,6 +280,13 @@ The server exposes 19 MCP tools, grouped by domain:
 
 The `/noesis-ticket` skill drives them: start a ticket, `link` the session you are already in, set the status, refine, reset, or list. It also holds the procedure for new work in a bound session. A Shipped, Merged or Dropped ticket never moves (`TICKET_CLOSED`), and closing a ticket releases its binding.
 
+### The Chiefs chat (2.33.0)
+
+- A Chief has its own name: `coord_heartbeat` takes `chief_name`, and every heartbeat (the tool, the ticket hook and the watcher) sends the PC's friendly name (`computer`) and its stable id (`machine_id`, from `~/.noesis-agent/daemon-id`). Two Chiefs may run one space on two PCs when their names differ.
+- `coord_channel` posts to all, to a space, or to one Chief by name (`to_name`), and may reply to a post (`reply_to`). A read with no `since` returns this Chief's unread posts and moves its read cursor; with `since` it pages the whole thread.
+- `scripts/coord-watch.mjs --name <name>` checks the chat first in every tick and exits with `CHANGE: <n> new Chiefs chat post(s) for you`, so a post wakes the Chief within seconds. `coord-scan.mjs` leaves out the tickets of a session on another PC.
+- The `/noesis-chief` skill takes `--name`, reads and answers the chat, counts a ticket handed over in the chat as handed over, and keeps watching instead of stopping.
+
 ### Spaces, PCs and the Chiefs channel (2.32.0)
 
 - The coord tools take an optional `space` (a name, an id or "default"); with none, a list reads the calling session's space, and "all" lists every space. `coord_heartbeat` takes `space`, and `coord-watch.mjs` sends its Chief's space.
