@@ -42,7 +42,7 @@ const writeSettings = (s: unknown) => {
 const canonical = () => `node "${hookPath().replace(/\\/g, '/')}"`;
 /** TCK-1926: the second PreToolUse entry, where a question or plan waits for the Chief of Staff or the owner. */
 const HOLD_MATCHER = 'AskUserQuestion|ExitPlanMode';
-const holdHook = (command = `${canonical()} --hold`) => ({ type: 'command', command, timeout: 3600, statusMessage: 'Waiting for the Chief of Staff or the owner…' });
+const holdHook = (command = `${canonical()} --hold`) => ({ type: 'command', command, timeout: 3600, statusMessage: 'Waiting for the Chief of Staff or you. Type here to talk to this session first…' });
 const holdGroup = (command?: string) => ({ matcher: HOLD_MATCHER, hooks: [holdHook(command)] });
 
 async function setup(...args: string[]): Promise<string> {
@@ -255,7 +255,7 @@ describe('--with-ticket-hook', () => {
     expect(readSettings().hooks.PreToolUse).toEqual([{ matcher: '*', hooks: [{ type: 'command', command: canonical() }] }, holdGroup()]);
     expect(await setup('--with-ticket-hook')).toMatch(/settings unchanged/);
     // Each field alone is refreshed: the right timeout with an old text, and the right text with a short timeout.
-    for (const stale of [{ timeout: 3600, statusMessage: 'Waiting…' }, { timeout: 600, statusMessage: 'Waiting for the Chief of Staff or the owner…' }]) {
+    for (const stale of [{ timeout: 3600, statusMessage: 'Waiting…' }, { timeout: 600, statusMessage: 'Waiting for the Chief of Staff or you. Type here to talk to this session first…' }, { timeout: 3600, statusMessage: 'Waiting for the Chief of Staff or the owner…' }]) {
       const s1 = readSettings();
       s1.hooks.PreToolUse[1].hooks[0] = { type: 'command', command: `${canonical()} --hold`, ...stale };
       writeSettings(s1);

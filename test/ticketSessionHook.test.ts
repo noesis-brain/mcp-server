@@ -13,13 +13,16 @@
  * response), never its own payload id — after /clear the two differ — a mere mention of a
  * ticket must not produce a bind nudge, and a plan must never move a ticket backwards.
  */
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as http from 'node:http';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import type { AddressInfo } from 'node:net';
+
+// Each case starts one or more processes: on a busy computer the default 5 s is too short (TCK-2074).
+vi.setConfig({ testTimeout: 30_000 });
 
 // TICKET_HOOK_UNDER_TEST runs the cases against another copy of the hook (the one before a change,
 // to see a new case red, or a mutant).
@@ -2917,7 +2920,7 @@ describe('TCK-1926: the sessions that wait for the owner', () => {
     } finally {
       if (before !== undefined) process.env.COORD_WAIT_PING_MS = before;
     }
-  });
+  }, 30_000);
 
   it('TCK-2074: the session process is CLAUDE_PID, else the parent; `claude` runs through a shell only on Windows', async () => {
     const { claudePid, agentsCommand } = await import(HOOK);
@@ -2925,7 +2928,7 @@ describe('TCK-1926: the sessions that wait for the owner', () => {
     for (const bad of [undefined, '', '0', '-5', '12x', '99999999999']) expect(claudePid({ CLAUDE_PID: bad }, 77), String(bad)).toBe(77);
     expect(agentsCommand('darwin')).toEqual(['claude', ['agents', '--json'], false]);
     expect(agentsCommand('win32')).toEqual(['claude agents --json', [], true]);
-  });
+  }, 30_000);
 });
 
 describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner (--hold)', () => {
@@ -3005,7 +3008,7 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
     polls = [{ status: 'open' }, { status: 'open' }, { status: 'answered', answered_by: 'owner', answer: { answers: { 'Which file first?': 'UpNext.tsx', 'Which checks?': 'tsc, vitest' }, notes: { 'Which checks?': 'both, please' } } }];
     const r = await runHold(home, askQ(), FAST);
     expect(r.code).toBe(0);
-    expect(createCalls().map((c) => c.body)).toEqual([{ session_id: HOOK_SID, ticket: 'TCK-12', kind: 'question', questions: QUESTIONS }]);
+    expect(createCalls().map((c) => c.body)).toEqual([{ session_id: HOOK_SID, ticket: 'TCK-12', kind: 'question', questions: QUESTIONS, can_talk: true }]);
     expect(pollCalls()).toHaveLength(3);
     expect(pollCalls().every((c) => c.body.session_id === HOOK_SID)).toBe(true);
     expect(r.json.hookSpecificOutput).toEqual({
@@ -3036,7 +3039,7 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
       write(home, moment, ago);
       requests.length = 0;
       const r = await runHold(home, askT(), FAST);
-      expect(createCalls().map((c) => c.body), moment).toEqual([{ session_id: HOOK_SID, ticket_moment: moment, kind: 'question', questions: TQ }]);
+      expect(createCalls().map((c) => c.body), moment).toEqual([{ session_id: HOOK_SID, ticket_moment: moment, kind: 'question', questions: TQ, can_talk: true }]);
       expect(r.json?.hookSpecificOutput?.updatedInput?.answers, moment).toEqual({ 'Which ticket is this work for?': 'TCK-12' });
     }
     // In the terminal: a merge or a push, a stop older than 10 minutes or dated in the future, no stop at all, the
@@ -3065,7 +3068,7 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
     write(bound, 'plan');
     requests.length = 0;
     await runHold(bound, askT(), FAST);
-    expect(createCalls().map((c) => c.body)).toEqual([{ session_id: HOOK_SID, ticket: 'TCK-12', kind: 'question', questions: TQ }]);
+    expect(createCalls().map((c) => c.body)).toEqual([{ session_id: HOOK_SID, ticket: 'TCK-12', kind: 'question', questions: TQ, can_talk: true }]);
   });
 
   it('a slow server (a create that takes 3 s, as on a cold start) still holds: the hold waits longer than the hook\'s 2.5 s', async () => {
@@ -3232,7 +3235,7 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
     polls = [{ status: 'answered', kind: 'plan', answered_by: 'owner', answer: { plan: 'approve' } }];
     const held = await runHold(home, askPlan(), FAST);
     expect(held.json).toBeNull();
-    expect(createCalls().map((c) => c.body)).toEqual([{ session_id: HOOK_SID, ticket: 'TCK-12', kind: 'plan', plan: '# Plan\n\nStep 1.' }]);
+    expect(createCalls().map((c) => c.body)).toEqual([{ session_id: HOOK_SID, ticket: 'TCK-12', kind: 'plan', plan: '# Plan\n\nStep 1.', can_talk: true }]);
     const perm = await run(home, { ...askPlan(), hook_event_name: 'PermissionRequest' }, FAST);
     expect(perm.json).toEqual({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: {
       behavior: 'allow',
@@ -3426,6 +3429,404 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
     expect(releaseCalls()).toHaveLength(1);
     expect(fs.existsSync(heldPath(home))).toBe(false);
   }, 30_000);
+
+  // --- TCK-2074: the owner's talk with a held session. ---
+
+  const notePath = (home: string, name: string) => path.join(home, '.claude', 'coord-inbox', `${HOOK_SID}.${name}.json`);
+  const SLOW_POLL = { ...FAST, COORD_HOLD_POLL_MS: '5000', COORD_HOLD_LOST_MS: '15000' };
+  const typeText = (home: string, prompt: string, extra: Record<string, unknown> = {}) => run(home, { hook_event_name: 'UserPromptSubmit', prompt, cwd: '/tmp', ...extra }, FAST);
+  const soon = async (ok: () => boolean, ms = 5000) => {
+    const end = Date.now() + ms;
+    while (!ok() && Date.now() < end) await new Promise((r) => setTimeout(r, 10));
+    return ok();
+  };
+  const heldNow = (home: string) => soon(() => fs.existsSync(notePath(home, 'holding')));
+  const reasonOf = (r: Run) => String(r.json?.hookSpecificOutput?.permissionDecisionReason ?? '');
+
+  it('TCK-2074 AC7: the owner types while a question is held: the hold ends within a second and the session gets the words', async () => {
+    // The hold sleeps 5 s between polls, and in the second round a poll never answers: neither may delay it.
+    for (const waitsOn of ['the sleep', 'a poll']) {
+      const home = boundHome();
+      requests.length = 0;
+      polls = ['hang'];
+      const held = runHold(home, askQ(), waitsOn === 'the sleep' ? SLOW_POLL : { ...SLOW_POLL, COORD_HOLD_POLL_MS: '40' });
+      expect(await heldNow(home)).toBe(true);
+      if (waitsOn === 'a poll') expect(await soon(() => pollCalls().length === 1)).toBe(true);
+      const typed = typeText(home, '  Why not both?\nAnd the tests?  ');
+      expect(await soon(() => fs.existsSync(notePath(home, 'typed')))).toBe(true);
+      const saved = Date.now();
+      expect(await soon(() => releaseCalls().length === 1)).toBe(true);
+      expect(Date.now() - saved, waitsOn).toBeLessThan(1000);
+      expect(releaseCalls()[0].body).toEqual({ session_id: HOOK_SID, typed: true });
+      const r = await held;
+      await typed;
+      expect(r.json.hookSpecificOutput.permissionDecision).toBe('deny');
+      expect(reasonOf(r)).toContain('\nWhy not both?\nAnd the tests?\n');
+      expect(reasonOf(r)).toMatch(/^\[chief\] The owner wrote to you while your question waited/);
+      expect(reasonOf(r)).toMatch(/go on with that answer\. When you still need the answer, ask your question again with AskUserQuestion/);
+      expect(reasonOf(r)).toMatch(/waits for the owner alone, not for the Chief of Staff\.$/);
+      expect([fs.existsSync(notePath(home, 'holding')), fs.existsSync(notePath(home, 'typed')), fs.existsSync(heldPath(home))]).toEqual([false, false, false]);
+      // The next question says so, once.
+      polls = [{ status: 'released' }];
+      requests.length = 0;
+      await runHold(home, askQ(), FAST);
+      await runHold(home, askQ(), FAST);
+      expect(createCalls().map((c) => c.body.talking)).toEqual([true, undefined]);
+    }
+  }, 30_000);
+
+  it('TCK-2074 AC7: a machine message, a slash command or a subagent never ends a hold; nor does a text to another request', async () => {
+    const home = boundHome();
+    const held = runHold(home, askQ(), FAST);
+    expect(await heldNow(home)).toBe(true);
+    for (const prompt of ['<task-notification> <task-id>b7</task-id>', '/cc-loop resume', 'Chief of Staff: rebase', '   ', 'This session is being continued from a previous conversation']) await typeText(home, prompt);
+    await typeText(home, 'a subagent speaks', { agent_id: 'a1', agent_type: 'Explore' });
+    expect(fs.existsSync(notePath(home, 'typed'))).toBe(false);
+    const holdId = JSON.parse(fs.readFileSync(notePath(home, 'holding'), 'utf8')).id as string;
+    expect(holdId).toMatch(/^\d+-\d+$/);
+    fs.writeFileSync(notePath(home, 'typed'), JSON.stringify({ id: '1-1', text: 'to an earlier question' }));
+    await new Promise((r) => setTimeout(r, 600));
+    expect(releaseCalls()).toHaveLength(0);
+    polls = [{ status: 'answered', answered_by: 'owner', answer: { answers: { 'Which file first?': 'UpNext.tsx', 'Which checks?': 'tsc' }, notes: {} } }];
+    const r = await held;
+    expect(r.json.hookSpecificOutput.permissionDecision).toBe('allow');
+    expect(r.ctx).toBe('[chief] The owner answered this question on the Chief of Staff page.');
+    // With no hold, typing leaves nothing behind; an old text is gone before the next hold looks.
+    await typeText(home, 'go on');
+    expect(fs.existsSync(notePath(home, 'typed'))).toBe(false);
+    fs.writeFileSync(notePath(home, 'typed'), JSON.stringify({ id: holdId, text: 'left over' }));
+    polls = [{ status: 'open' }, { status: 'open' }, { status: 'open' }, { status: 'open' }, { status: 'open' }, { status: 'open' }, { status: 'open' }, { status: 'open' }, { status: 'released' }];
+    requests.length = 0;
+    expect((await runHold(home, askQ(), FAST)).json).toBeNull();
+    expect(releaseCalls()).toHaveLength(0);
+  }, 30_000);
+
+  it("TCK-2074 AC7: when the Chief's answer came first, it stands, and the session also reads what the owner typed", async () => {
+    const home = boundHome();
+    const before = respond;
+    respond = (method, url, body) => (url.endsWith('/requests/41/release') ? { status: 200, body: { released: false } } : before(method, url, body));
+    polls = [{ status: 'answered', answered_by: 'chief', decision_id: 9, answer: { answers: { 'Which file first?': 'UpNext.tsx', 'Which checks?': 'tsc' }, notes: {} } }];
+    const held = runHold(home, askQ(), SLOW_POLL);
+    expect(await heldNow(home)).toBe(true);
+    await typeText(home, 'The other one, please.');
+    const r = await held;
+    expect(r.json.hookSpecificOutput.permissionDecision).toBe('allow');
+    expect(r.json.hookSpecificOutput.updatedInput.answers).toEqual({ 'Which file first?': 'UpNext.tsx', 'Which checks?': 'tsc' });
+    expect(r.ctx).toMatch(/^\[chief\] The Chief of Staff answered this question for the owner \(judgment call #9;/);
+    expect(r.ctx).toMatch(/the owner's words win:\nThe other one, please\.$/);
+    respond = before;
+    requests.length = 0;
+    polls = [{ status: 'released' }];
+    await runHold(home, askQ(), FAST);
+    expect(createCalls()[0].body.talking).toBe(true);
+  }, 20_000);
+
+  it("TCK-2074 AC7: the text is saved just before the Chief's answer arrives, or just before the dialog would open: it is never lost", async () => {
+    // The test writes the note itself, inside the poll that ends the request: the hold's own timer has not seen it yet.
+    const typeIn = (home: string) => {
+      const { id } = JSON.parse(fs.readFileSync(notePath(home, 'holding'), 'utf8'));
+      fs.writeFileSync(notePath(home, 'typed'), JSON.stringify({ id, text: 'The other one, please.' }));
+    };
+    const answered = { status: 'answered', answered_by: 'chief', decision_id: 9, answer: { answers: { 'Which file first?': 'UpNext.tsx', 'Which checks?': 'tsc' }, notes: {} } };
+    const ends: Array<[string, Record<string, unknown> | 404, 'allow' | 'deny']> = [['answered', answered, 'allow'], ['released', { status: 'released' }, 'deny'], ['gone', { status: 'gone' }, 'deny'], ['404', 404, 'deny']];
+    for (const [name, last, decision] of ends) {
+      const home = boundHome();
+      const before = respond;
+      respond = (method, url, body) => {
+        if (url.endsWith('/requests/41/poll')) typeIn(home);
+        return before(method, url, body);
+      };
+      polls = [last];
+      const r = await runHold(home, askQ(), FAST);
+      respond = before;
+      expect(r.json.hookSpecificOutput.permissionDecision, name).toBe(decision);
+      expect(decision === 'allow' ? r.ctx : reasonOf(r), name).toContain('The other one, please.');
+      expect(fs.existsSync(heldPath(home)), name).toBe(false);
+      requests.length = 0;
+      polls = [{ status: 'released' }];
+      await runHold(home, askQ(), FAST);
+      expect(createCalls()[0].body.talking, name).toBe(true);
+    }
+  });
+
+  it('TCK-2074 AC7: a text typed while the server has not answered yet ends the hold as soon as there is a request', async () => {
+    const home = boundHome();
+    createDelay = 3000;
+    const started = Date.now();
+    const held = runHold(home, askQ(), SLOW_POLL);
+    expect(await heldNow(home)).toBe(true);
+    expect(Date.now() - started).toBeLessThan(3000); // the note is there before the server's answer
+    await typeText(home, 'Wait, a question first.');
+    const r = await held;
+    expect(reasonOf(r)).toContain('Wait, a question first.');
+    expect(releaseCalls().map((c) => c.body)).toEqual([{ session_id: HOOK_SID, typed: true }]);
+    expect(pollCalls()).toHaveLength(0);
+  });
+
+  it('TCK-2074 AC7: the text is saved before the run asks the server anything, so a slow server does not delay it', async () => {
+    const home = boundHome();
+    const held = runHold(home, askQ(), SLOW_POLL);
+    expect(await heldNow(home)).toBe(true);
+    const before = respond;
+    respond = (method, url, body) => (url.includes('/requests') ? before(method, url, body) : 'hang');
+    let over = false;
+    const typed = typeText(home, 'Quick.').then(() => (over = true));
+    const r = await held;
+    expect(over).toBe(false); // that run still waits for the server
+    expect(reasonOf(r)).toContain('Quick.');
+    await typed;
+  });
+
+  it('TCK-2074 AC7: a release that fails, or a request that had gone, still gives the text to the session and marks its next question', async () => {
+    for (const [name, reply, poll] of [['a failed release', { status: 500, body: {} }, { status: 'open' }], ['a request that had gone', { status: 200, body: { released: false } }, { status: 'gone' }]] as Array<[string, { status: number; body: unknown }, Record<string, unknown>]>) {
+      const home = boundHome();
+      const before = respond;
+      respond = (method, url, body) => (url.endsWith('/requests/41/release') ? reply : before(method, url, body));
+      polls = [poll];
+      const held = runHold(home, askQ(), SLOW_POLL);
+      expect(await heldNow(home)).toBe(true);
+      await typeText(home, 'Not yet.');
+      expect(reasonOf(await held), name).toContain('Not yet.');
+      // The next create fails too: the mark stays for the one after it, and goes only when there is a request.
+      respond = (method, url, body) => (method === 'POST' && url === '/api/mcp/coordination/requests' ? { status: 500, body: {} } : before(method, url, body));
+      requests.length = 0;
+      await runHold(home, askQ(), FAST);
+      respond = before;
+      created = { request: null, why: 'off', chief_running: true };
+      await runHold(home, askQ(), FAST);
+      created = { request: { id: 41, status: 'open', route: 'chief' }, why: null, chief_running: true };
+      polls = [{ status: 'released' }];
+      await runHold(home, askQ(), FAST);
+      await runHold(home, askQ(), FAST);
+      expect(createCalls().map((c) => c.body.talking), name).toEqual([true, true, true, undefined]);
+    }
+  });
+
+  it("TCK-2074 AC7: Esc right after typing: the release is still sent, and the next question is still the owner's", async () => {
+    for (const [name, reply] of [['the Chief answered first', { status: 200, body: { released: false } }], ['the release fails', { status: 500, body: {} }], ['released', { status: 200, body: { released: true } }]] as Array<[string, { status: number; body: unknown }]>) {
+      const home = boundHome();
+      const before = respond;
+      let killedAt = 0;
+      respond = (method, url, body) => {
+        if (!url.endsWith('/requests/41/release')) return before(method, url, body);
+        // The hold's note names its process: Esc comes while the release waits for its answer.
+        const pid = Number(String(JSON.parse(fs.readFileSync(notePath(home, 'holding'), 'utf8')).id).split('-')[0]);
+        killedAt = Date.now();
+        process.kill(pid, 'SIGTERM');
+        return { ...reply, delayMs: 800 };
+      };
+      requests.length = 0;
+      polls = [{ status: 'open' }];
+      const held = runHold(home, askQ(), SLOW_POLL);
+      expect(await heldNow(home)).toBe(true);
+      await typeText(home, 'Stop, a question first.');
+      await held;
+      expect(Date.now() - killedAt, name).toBeGreaterThanOrEqual(750); // it waited for the answer to its release
+      expect(releaseCalls().map((c) => c.body), name).toEqual([{ session_id: HOOK_SID, typed: true }]);
+      respond = before;
+      requests.length = 0;
+      polls = [{ status: 'released' }];
+      await runHold(home, askQ(), FAST);
+      expect(createCalls()[0].body.talking, name).toBe(true);
+    }
+  });
+
+  it("TCK-2074 AC7: a text saved in the last moment before Esc, also before there is a request, still makes the next question the owner's", async () => {
+    for (const early of [false, true]) {
+      const home = boundHome();
+      requests.length = 0;
+      createDelay = early ? 2000 : 0;
+      const held = runHold(home, askQ(), SLOW_POLL);
+      expect(await heldNow(home)).toBe(true);
+      if (!early) expect(await soon(() => createCalls().length === 1)).toBe(true);
+      if (!early) await new Promise((r) => setTimeout(r, 300));
+      const { id } = JSON.parse(fs.readFileSync(notePath(home, 'holding'), 'utf8'));
+      fs.writeFileSync(notePath(home, 'typed'), JSON.stringify({ id, text: 'Wait.' }));
+      process.kill(Number(String(id).split('-')[0]), 'SIGTERM'); // the hold's own timer has not looked yet
+      await held;
+      expect(releaseCalls().map((c) => c.body), String(early)).toEqual(early ? [] : [{ session_id: HOOK_SID, typed: true }]);
+      createDelay = 0;
+      requests.length = 0;
+      polls = [{ status: 'released' }];
+      await runHold(home, askQ(), FAST);
+      expect(createCalls().at(-1)!.body.talking, String(early)).toBe(true);
+    }
+  });
+
+  it('TCK-2074 AC7: a text typed while the next request is made marks the one after it too', async () => {
+    const home = boundHome();
+    fs.mkdirSync(path.dirname(notePath(home, 'talking')), { recursive: true });
+    fs.writeFileSync(notePath(home, 'talking'), JSON.stringify({ id: 'x' })); // from the talk before
+    createDelay = 1500;
+    const held = runHold(home, askQ(), SLOW_POLL);
+    expect(await heldNow(home)).toBe(true);
+    await typeText(home, 'One more thing.');
+    expect(reasonOf(await held)).toContain('One more thing.');
+    createDelay = 0;
+    polls = [{ status: 'released' }];
+    await runHold(home, askQ(), FAST);
+    await runHold(home, askQ(), FAST);
+    expect(createCalls().map((c) => c.body.talking)).toEqual([true, true, undefined]);
+  });
+
+  it('TCK-2074 AC7: a plan that the Chief approved at the same moment is approved, and the session reads the text before it builds', async () => {
+    const home = boundHome();
+    const before = respond;
+    respond = (method, url, body) => (url.endsWith('/requests/41/release') ? { status: 200, body: { released: false } } : before(method, url, body));
+    polls = [{ status: 'answered', answered_by: 'chief', decision_id: 9, answer: { plan: 'approve' } }];
+    const held = runHold(home, askPlan(), SLOW_POLL);
+    expect(await heldNow(home)).toBe(true);
+    await typeText(home, 'Confirm the bug first.');
+    const r = await held;
+    expect(r.json.hookSpecificOutput).toEqual({ hookEventName: 'PreToolUse', additionalContext: expect.stringMatching(/the owner's words win:\nConfirm the bug first\.$/) });
+    respond = before;
+    const d = (await run(home, dialog('ExitPlanMode', { plan: '# Plan\n\nStep 1.' }, { permission_mode: 'plan' }), FAST)).json.hookSpecificOutput.decision;
+    expect(d.behavior).toBe('allow');
+  });
+
+  it('TCK-2074 AC8: words from the page and a text typed at the same moment both reach the session', async () => {
+    const home = boundHome();
+    const before = respond;
+    respond = (method, url, body) => (url.endsWith('/requests/41/release') ? { status: 200, body: { released: false } } : before(method, url, body));
+    polls = [{ status: 'answered', answered_by: 'owner', answer: { talk: 'Why two tables?' } }];
+    const held = runHold(home, askQ(), SLOW_POLL);
+    expect(await heldNow(home)).toBe(true);
+    await typeText(home, 'I expected one.');
+    const r = await held;
+    expect(reasonOf(r)).toMatch(/Why two tables\?\n\n\(At the same moment, in the terminal:\)\nI expected one\./);
+    expect(reasonOf(r)).toMatch(/So do not end your turn/);
+  });
+
+  it('TCK-2074 AC7: a plan: the dialog never opens, the plan is refused with the words, and the mode stays plan mode', async () => {
+    const home = boundHome();
+    const held = runHold(home, askPlan(), SLOW_POLL);
+    expect(await heldNow(home)).toBe(true);
+    await typeText(home, 'Please confirm the bug first.');
+    expect((await held).json).toBeNull(); // the decision comes with the PermissionRequest
+    requests.length = 0;
+    const r = await run(home, dialog('ExitPlanMode', { plan: '# Plan\n\nStep 1.' }, { permission_mode: 'plan' }), FAST);
+    const d = r.json.hookSpecificOutput.decision;
+    expect([d.behavior, d.updatedPermissions]).toEqual(['deny', undefined]);
+    expect(d.message).toContain('\nPlease confirm the bug first.\n');
+    expect(d.message).toMatch(/The plan is not approved: stay in plan mode\./);
+    expect(d.message).toMatch(/call ExitPlanMode again/);
+    expect(waitCalls()).toHaveLength(0);
+    // Once: a later dialog is the owner's again.
+    expect((await run(home, dialog('ExitPlanMode', { plan: 'x' }, { permission_mode: 'plan' }), FAST)).json).toBeNull();
+  }, 20_000);
+
+  it('TCK-2074 AC8: words written on the page reach the session with the instruction to reply and ask again in the same turn', async () => {
+    const home = boundHome();
+    polls = [{ status: 'answered', answered_by: 'owner', answer: { talk: 'Why two tables?\nI expected one.' } }];
+    const r = await runHold(home, askQ(), FAST);
+    expect(r.json.hookSpecificOutput.permissionDecision).toBe('deny');
+    expect(reasonOf(r)).toContain('\nWhy two tables?\nI expected one.\n');
+    expect(reasonOf(r)).toMatch(/reads your reply on the Chief of Staff page, only together with your next question or plan\. So do not end your turn: reply, then ask your question again/);
+    expect((await runHold(home, askPlan(), FAST)).json).toBeNull();
+    const plan = (await run(home, dialog('ExitPlanMode', { plan: '# Plan' }, { permission_mode: 'plan' }), FAST)).json.hookSpecificOutput.decision;
+    expect([plan.behavior, plan.message.includes('Why two tables?'), /So do not end your turn: reply, then call ExitPlanMode again/.test(plan.message)]).toEqual(['deny', true, true]);
+  }, 30_000);
+
+  it('TCK-2074: the request carries what the session said since the last question or the last words of the owner', async () => {
+    const home = boundHome();
+    const file = path.join(home, 't.jsonl');
+    const a = (...content: unknown[]) => ({ type: 'assistant', message: { content } });
+    const text = (t: string) => ({ type: 'text', text: t });
+    const lines = [
+      a(text('Before the first question.'), { type: 'tool_use', id: 'q1', name: 'AskUserQuestion' }),
+      { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'q1', content: 'refused: Why?' }] } },
+      a(text('Because of the lock.')),
+      { type: 'assistant', isSidechain: true, message: { content: [text('a subagent')] } },
+      a({ type: 'tool_use', id: 'r1', name: 'Read' }),
+      { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'r1', content: 'file text' }] } },
+      { type: 'user', message: { content: '<task-notification>done</task-notification>' } },
+      a(text('I checked the file too.'), { type: 'tool_use', id: 'q2', name: 'AskUserQuestion' }),
+    ];
+    const write = (rows: unknown[]) => fs.writeFileSync(file, `${rows.map((l) => JSON.stringify(l)).join('\n')}\n{"broken`);
+    write(lines);
+    polls = [{ status: 'released' }];
+    await runHold(home, askQ({ transcript_path: file }), FAST);
+    expect(createCalls()[0].body).toMatchObject({ can_talk: true, said: 'Because of the lock.\n\nI checked the file too.' });
+    expect(createCalls()[0].body.tail).toContain('Claude: Before the first question.');
+    // The owner typed in between: only the reply to that.
+    write([...lines.slice(0, 3), { type: 'user', message: { content: 'And the tests?' } }, a(text(`${'x'.repeat(5000)}END`))]);
+    requests.length = 0;
+    await runHold(home, askQ({ transcript_path: file }), FAST);
+    const { said } = createCalls()[0].body;
+    expect([said.length, said.endsWith('xEND'), said.includes('lock')]).toEqual([4000, true, false]);
+    // Nothing said, or no transcript: the field is left out.
+    requests.length = 0;
+    write([]);
+    await runHold(home, askQ({ transcript_path: file }), FAST);
+    await runHold(home, askQ({ transcript_path: path.join(home, 'none.jsonl') }), FAST);
+    expect(createCalls().map((c) => 'said' in c.body)).toEqual([false, false]);
+  }, 30_000);
+
+  it('TCK-2074 AC8: after words from the page, a reply that is not in the transcript yet is fetched by asking once more', async () => {
+    const home = boundHome();
+    const file = path.join(home, 't.jsonl');
+    const say = (t: string, id: string) => ({ type: 'assistant', message: { content: [{ type: 'text', text: t }, { type: 'tool_use', id, name: 'AskUserQuestion' }] } });
+    const res = (id: string, content: unknown) => ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content }] } });
+    const rows: unknown[] = [say('Which one?', 'q1')];
+    const save = () => fs.writeFileSync(file, `${rows.map((l) => JSON.stringify(l)).join('\n')}\n`);
+    save();
+    const q = (id: string) => askQ({ transcript_path: file, tool_use_id: id });
+    // With no words from the page, a message that is not written yet changes nothing.
+    polls = [{ status: 'answered', answered_by: 'owner', answer: { talk: 'What is the difference?' } }];
+    const first = await runHold(home, q('q1-late'), FAST);
+    expect(createCalls()).toHaveLength(1);
+    rows.push(res('q1', reasonOf(first)));
+    save();
+    // The reply is in the same message as the next question, so the file does not hold it: asked once more, no request.
+    requests.length = 0;
+    const second = await runHold(home, q('q2'), FAST);
+    expect(second.json.hookSpecificOutput.permissionDecision).toBe('deny');
+    expect(reasonOf(second)).toMatch(/^\[chief\] Ask the same thing once more\. .* call AskUserQuestion again now with the same questions\.$/);
+    expect(createCalls()).toHaveLength(0);
+    // Now the message is written, and the question carries the reply. Claude Code may give the refusal as text or as blocks.
+    for (const content of [reasonOf(second), [{ type: 'text', text: reasonOf(second) }]]) {
+      rows.splice(2, rows.length, say('The second has an index.', 'q2'), res('q2', content));
+      save();
+      requests.length = 0;
+      polls = [{ status: 'released' }];
+      expect((await runHold(home, q('q3'), FAST)).json).toBeNull();
+      expect(createCalls().map((c) => c.body.said)).toEqual(['The second has an index.']);
+    }
+  }, 30_000);
+
+  it('TCK-2074 AC8: a reply that is already in the transcript is not asked for again; a plan is asked for in its own words', async () => {
+    const home = boundHome();
+    const file = path.join(home, 't.jsonl');
+    fs.writeFileSync(file, `${JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Here.' }, { type: 'tool_use', id: 'q9', name: 'AskUserQuestion' }] } })}\n`);
+    const talked = () => fs.writeFileSync(notePath(home, 'replying'), JSON.stringify({ id: 41 }));
+    fs.mkdirSync(path.dirname(notePath(home, 'x')), { recursive: true });
+    polls = [{ status: 'released' }];
+    talked();
+    await runHold(home, askQ({ transcript_path: file, tool_use_id: 'q9' }), FAST);
+    expect(createCalls().map((c) => c.body.said)).toEqual(['Here.']);
+    talked();
+    const plan = await runHold(home, askPlan({ transcript_path: file, tool_use_id: 'p1' }), FAST);
+    expect(reasonOf(plan)).toMatch(/call ExitPlanMode again now with the same plan\.$/);
+    expect(createCalls()).toHaveLength(1);
+    await runHold(home, askPlan({ transcript_path: file, tool_use_id: 'p2' }), FAST);
+    expect(createCalls()).toHaveLength(2); // once only
+  }, 30_000);
+
+  it('TCK-2074: with a server older than this hook, a question is held as before, and typing still ends the hold', async () => {
+    const home = boundHome();
+    const before = respond;
+    respond = (method, url, body) => {
+      const b = body as Record<string, unknown>;
+      return (method === 'POST' && url === '/api/mcp/coordination/requests' && b.can_talk) || (url.endsWith('/release') && b.typed) ? { status: 400, body: { error_code: 'VALIDATION' } } : before(method, url, body);
+    };
+    const held = runHold(home, askQ(), SLOW_POLL);
+    expect(await heldNow(home)).toBe(true);
+    expect(await soon(() => createCalls().length === 2)).toBe(true);
+    expect(createCalls().map((c) => c.body.can_talk)).toEqual([true, undefined]);
+    await typeText(home, 'Hello?');
+    expect(reasonOf(await held)).toContain('Hello?');
+    expect(releaseCalls().map((c) => c.body)).toEqual([{ session_id: HOOK_SID, typed: true }, { session_id: HOOK_SID }]);
+  }, 20_000);
 });
 
 describe('TCK-1907: a ticket of a bt-bartender space', () => {
