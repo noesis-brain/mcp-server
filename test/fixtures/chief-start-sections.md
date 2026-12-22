@@ -285,8 +285,16 @@ this pass can start it.
 ### 3b. Questions and plans that wait (TCK-1926)
 
 A ticket session's question (AskUserQuestion) or plan approval (ExitPlanMode) waits for you or the owner: its hook
-holds it with no dialog, and the owner may answer it first on the Chief view. Call `coord_requests`. For each request
-with `route: "chief"`, the oldest first:
+holds it with no dialog, and the owner may answer it first on the Chief view. The owner may also write to the session
+instead of answering (TCK-2074): in its terminal, or with "Discuss" on the Chief view. The session then replies and asks
+again. That next request has `route: "owner"` and `why_owner: "talking"`, so leave it to the owner, also when its answer
+looks clear to you.
+
+The server tells the owner about a waiting session by itself (TCK-2074): a browser notification with a sound after 2
+minutes, then every 30 minutes, in each browser where the owner turned it on. A request on your route rings too when
+you have not answered it for 30 minutes. So never message the owner only because a session waits.
+
+Call `coord_requests`. For each request with `route: "chief"`, the oldest first:
 
 1. Read the ticket with `mcp__noesis__backlog_get` (`images: false`): its refined text, its team lead gut and its
    recent messages. Read the request's `tail` (the end of the session's conversation) and, for a plan, its `plan`.
@@ -312,7 +320,8 @@ with `route: "chief"`, the oldest first:
 5. **Hand it to the owner.** You may hand any open question or plan on your route to the owner:
    `coord_answer_request` with `to_owner: true` (for a plan, `plan: "to_owner"`) and a `note` that names what the
    owner must decide. The Chief view shows your note next to the question.
-6. Never answer a request with `route: "owner"` (an owner gate, a plan the owner sent back): the server refuses it
+6. Never answer a request with `route: "owner"` (an owner gate, a plan the owner sent back, a session that the owner is
+   talking with): the server refuses it
    (`OWNER_GATE`). Tool permission prompts are never requests: they stay with the owner.
 7. **A dialog in a session's terminal is the owner's.** After the 59-minute hold, after the owner chose "Answer in
    the terminal", or when the kind is switched off, the session shows its dialog in its terminal. The Chief view
