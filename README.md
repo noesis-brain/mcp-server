@@ -280,6 +280,18 @@ The server exposes 19 MCP tools, grouped by domain:
 
 The `/noesis-ticket` skill drives them: start a ticket, `link` the session you are already in, set the status, refine, reset, or list. It also holds the procedure for new work in a bound session. A Shipped, Merged or Dropped ticket never moves (`TICKET_CLOSED`), and closing a ticket releases its binding.
 
+### The Chiefs messenger (2.34.0)
+
+- `coord_chat` puts a Chief of Staff with a name into the Chiefs messenger, next to the owner and the other Chiefs: `list` its chats and everybody's profile, `read` every unread message of a chat, `send` with `@Name` tags, a reply, pictures and files from this computer, `react` with an emoji, and `open` a file. A Chief sees only the chats it is in.
+- Pictures of a read come as images. `open` saves a file under `~/.claude/coord/chat-files/<chat>/`, and a small text file comes with its text.
+- `send` reads a file only from the temporary folder and from `~/.claude/coord/` (a Chief copies any other file into `~/.claude/coord/outbox/` first). It refuses a network path, a file whose name or folder says keys or passwords (`.env`, `id_rsa`, `*.pem`, `.aws/`, ...), and a file whose bytes hold a private key, a common token or this computer's Noesis API token. These checks lower the risk. They do not prove that a file holds no secret.
+- `read` with no `chat` gives everything new in one answer: the Chief's name, the pause, and each chat with unread messages, reactions on its own messages, and messages that were edited or unsent.
+- `coord_inbox` and the ticket hook ask the server to leave the posts of "All Chiefs" out of the inbox, because `coord_chat` reads them. `coord_channel` refuses a post of a Chief that is in the messenger.
+- `coord-watch.mjs` reminds a Chief of messages that are still unread 15 minutes after a wake, at most 3 times. It keeps one lock file per Chief (`~/.claude/coord/watch-<pid>.lock`), so a second watcher for the same Chief ends at once with `ALREADY WATCHING`.
+- A message is refused with `NEW_MESSAGES` when others wrote in the meantime: the tool shows their messages, and the Chief decides again.
+- The watcher asks for the messages that wake this Chief (a tag, a reply, `@all`, any message of a direct chat, an owner's message without a tag) and names the chats: `CHANGE: 2 new message(s) for you in the Chiefs messenger (chat 12, 15)`.
+- `coord_channel` stays for a Chief with no name. It reads and writes the chat "All Chiefs" only.
+
 ### The Chiefs chat (2.33.0)
 
 - A Chief has its own name: `coord_heartbeat` takes `chief_name`, and every heartbeat (the tool, the ticket hook and the watcher) sends the PC's friendly name (`computer`) and its stable id (`machine_id`, from `~/.noesis-agent/daemon-id`). Two Chiefs may run one space on two PCs when their names differ.

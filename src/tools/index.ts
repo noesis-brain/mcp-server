@@ -21,6 +21,7 @@ import { registerSkillTools } from './skills.js';
 import { registerSmartLinkTools } from './smartLinks.js';
 import { registerLiveChatTools } from './liveChat.js';
 import { registerBacklogTools } from './backlog.js';
+import { registerChiefsChatTool } from './chiefsChat.js';
 import { registerCoordTools } from './coord.js';
 import { registerExamTools } from './exam.js';
 import { registerNoteTitleTools, metadataUpdateReply } from './noteTitle.js';
@@ -259,6 +260,7 @@ export function registerTools(server: McpServer, services: ToolServices): void {
   registerSkillTools(server, client);
   registerBacklogTools(server, client);
   registerCoordTools(server, client);
+  registerChiefsChatTool(server, client);
   registerSmartLinkTools(server, client);
   registerLiveChatTools(server, client);
   registerExamTools(server, client);

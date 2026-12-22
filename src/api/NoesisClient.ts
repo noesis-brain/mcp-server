@@ -426,6 +426,14 @@ function tooBig(bytes: number): string {
   return `${(bytes / 1048576).toFixed(1)} MB is over the ${(MAX_PICTURE_BYTES / 1048576).toFixed(2)} MB limit`;
 }
 
+/** A refusal of the server: its message for a reader, and the code and details for a tool that acts on them (TCK-2069). */
+export class NoesisApiError extends Error {
+  constructor(message: string, readonly status: number, readonly code: string | null, readonly details?: Record<string, unknown>) {
+    super(message);
+    this.name = 'NoesisApiError';
+  }
+}
+
 /**
  * HTTP client for Noesis API
  */
@@ -1735,7 +1743,7 @@ export class NoesisClient {
       const base = explainTokenError(response.status, errorBody, errorBody.error || `HTTP ${response.status}: ${response.statusText}`);
       const code = errorBody.error_code ? ` [${errorBody.error_code}]` : '';
       const details = errorBody.details ? ` ${JSON.stringify(errorBody.details)}` : '';
-      throw new Error(`${base}${code}${details}`);
+      throw new NoesisApiError(`${base}${code}${details}`, response.status, errorBody.error_code ?? null, errorBody.details);
     }
     return response.json() as Promise<T>;
   }
@@ -1871,9 +1879,65 @@ export class NoesisClient {
     return this.requestWithCode('POST', '/api/mcp/coordination/channel', body);
   }
 
+  // ── The Chiefs messenger (TCK-2069): a Chief sees only the chats it is in. ──
+
+  async chatList(session: string): Promise<any> {
+    return this.requestWithCode('GET', `/api/mcp/coordination/chats?${new URLSearchParams({ session })}`);
+  }
+
+  /** Everything new for this Chief in one answer: its name, the pause, and each chat with unread messages or changes. */
+  async chatNews(session: string): Promise<any> {
+    return this.requestWithCode('GET', `/api/mcp/coordination/chats/news?${new URLSearchParams({ session })}`);
+  }
+
+  /** Takes back an upload that was not sent. */
+  async chatDropFile(session: string, chat: number, file: number): Promise<any> {
+    return this.requestWithCode('DELETE', `/api/mcp/coordination/chats/${chat}/files/${file}?${new URLSearchParams({ session })}`);
+  }
+
+  /** The unread messages of a chat, which are read then; with `before`, the older ones, which changes nothing. */
+  async chatRead(session: string, chat: number, opts: { before?: number; limit?: number } = {}): Promise<any> {
+    const q = new URLSearchParams({ session });
+    if (opts.before !== undefined) q.set('before', String(opts.before));
+    if (opts.limit !== undefined) q.set('limit', String(opts.limit));
+    return this.requestWithCode('GET', `/api/mcp/coordination/chats/${chat}/messages?${q}`);
+  }
+
+  async chatSend(chat: number, body: { session_id: string; body: string; reply_to?: number; files?: number[] }): Promise<any> {
+    return this.requestWithCode('POST', `/api/mcp/coordination/chats/${chat}/messages`, body);
+  }
+
+  async chatReact(chat: number, message: number, body: { session_id: string; emoji: string; on?: boolean }): Promise<any> {
+    return this.requestWithCode('POST', `/api/mcp/coordination/chats/${chat}/messages/${message}/reactions`, body);
+  }
+
+  async chatUpload(chat: number, body: { session_id: string; filename: string; mime_type: string; data: string }): Promise<any> {
+    return this.requestWithCode('POST', `/api/mcp/coordination/chats/${chat}/files`, body);
+  }
+
+  /** The bytes of a file, and its name from the answer's header. */
+  async chatFile(session: string, chat: number, file: number, signal?: AbortSignal): Promise<{ bytes: Buffer; filename: string }> {
+    const response = await fetch(`${this.baseUrl}/api/mcp/coordination/chats/${chat}/files/${file}?${new URLSearchParams({ session })}`, {
+      headers: { 'Authorization': `Bearer ${this.apiToken}`, 'X-Client-OS': CLIENT_OS },
+      ...(signal ? { signal } : {}),
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({})) as { error?: string; error_code?: string };
+      throw new NoesisApiError(`${body.error ?? `HTTP ${response.status}`}${body.error_code ? ` [${body.error_code}]` : ''}`, response.status, body.error_code ?? null);
+    }
+    const name = /filename\*=UTF-8''([^;]+)/.exec(response.headers.get('content-disposition') ?? '')?.[1];
+    let filename = 'file';
+    try {
+      if (name) filename = decodeURIComponent(name);
+    } catch { /* a name that cannot be decoded: the plain one stays */ }
+    return { bytes: Buffer.from(await response.arrayBuffer()), filename };
+  }
+
   /** One session's messages after the cursor, the next cursor, and the pause flag. */
   async coordInbox(session: string, opts: { since?: number; limit?: number } = {}): Promise<any> {
-    const q = new URLSearchParams({ session });
+    // chats=1: this package reads the Chiefs messenger with coord_chat, so the inbox leaves the posts of All Chiefs out
+    // and nothing comes twice (TCK-2069). An older server ignores the mark.
+    const q = new URLSearchParams({ session, chats: '1' });
     if (opts.since !== undefined) q.set('since', String(opts.since));
     if (opts.limit !== undefined) q.set('limit', String(opts.limit));
     return this.requestWithCode('GET', `/api/mcp/coordination/inbox?${q.toString()}`);

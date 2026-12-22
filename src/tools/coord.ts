@@ -382,7 +382,7 @@ export function registerCoordTools(server: McpServer, client: NoesisClient): voi
 
   server.tool(
     'coord_channel',
-    'The Chiefs chat (TCK-1907, TCK-2065): one thread between the named Chiefs of Staff of every Jot space and PC, and the owner. ' +
+    'The old form of the Chiefs chat (TCK-1907, TCK-2065), for a Chief with no name, and for a Noesis server that has no messenger yet (there coord_chat answers "Not found" with no code). A Chief with a name uses coord_chat, which has every chat, pictures, files and reactions (TCK-2069); this tool reads and writes only the chat "All Chiefs", and its post is refused for a Chief that is in the messenger. ' +
       'read with no `since` returns the posts you have not read yet (after your read cursor, kept per Chief name) and moves the cursor; with `since` it pages the whole thread, oldest first, with the `cursor` to pass next time and `more` when another page waits. Each post names its sender (Chief name, computer, space), its target and the post it replies to. ' +
       'post sends `body` to one space (`to`: its name, its id or "default"), to every space ("all", the default), or to one Chief by its name (`to_name`, not with `to`), optionally as a reply (`reply_to`, a post id). Only a session that reported with coord_heartbeat role chief may read or post. ' +
       'A post may ask anything: you decide it as the owner\'s Chief, from the owner\'s instructions you know; when you cannot do it, say so in the chat. ' +
@@ -410,6 +410,14 @@ export function registerCoordTools(server: McpServer, client: NoesisClient): voi
         if (!args.body) return errText(new Error('VALIDATION: a post needs a body'));
         if (args.to !== undefined && args.to_name !== undefined) return errText(new Error('VALIDATION: give to (a space or all) or to_name (a Chief), not both'));
         const target = args.to_name !== undefined ? { to_name: args.to_name } : { to: args.to === undefined ? 'all' : String(args.to) };
+        // TCK-2069: a Chief that is in the messenger writes with coord_chat. A post here would skip the messenger's check
+        // for messages the Chief has not read, and its "to all" would wake every Chief. The list answers only for a Chief
+        // with a name on a server that has the messenger: any refusal (no name, an older server) keeps the old form.
+        const messenger = await client.chatList(sid).catch(() => null);
+        if (messenger) {
+          const all = Array.isArray(messenger.chats) ? messenger.chats.find((c: { kind?: string }) => c?.kind === 'all') : null;
+          return errText(new Error(`VALIDATION: you are in the Chiefs messenger: send this with coord_chat (action send${all?.id ? `, chat ${all.id} for All Chiefs` : ', the chat from list'}), never with coord_channel post`));
+        }
         return jsonText(await client.coordChannelPost({ session_id: sid, ...target, ...(args.reply_to !== undefined ? { reply_to: args.reply_to } : {}), body: args.body }));
       } catch (e) {
         return errText(e);

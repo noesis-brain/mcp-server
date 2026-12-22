@@ -82,8 +82,8 @@ describe('coordination client methods: method, path and body', () => {
       { req: 'POST https://example.test/api/mcp/coordination/sessions/heartbeat', body: JSON.stringify({ session_id: 's', state: 'running' }) },
       { req: 'GET https://example.test/api/mcp/coordination/sessions', body: undefined },
       { req: 'POST https://example.test/api/mcp/coordination/messages', body: JSON.stringify({ body: 'hi', to_session: 's' }) },
-      { req: 'GET https://example.test/api/mcp/coordination/inbox?session=s+1%2Fx', body: undefined },
-      { req: 'GET https://example.test/api/mcp/coordination/inbox?session=s&since=7&limit=20', body: undefined },
+      { req: 'GET https://example.test/api/mcp/coordination/inbox?session=s+1%2Fx&chats=1', body: undefined },
+      { req: 'GET https://example.test/api/mcp/coordination/inbox?session=s&chats=1&since=7&limit=20', body: undefined },
       { req: 'POST https://example.test/api/mcp/coordination/report', body: JSON.stringify({ conflicts: [{ kind: 'C2' }] }) },
       { req: 'GET https://example.test/api/mcp/coordination/conflicts', body: undefined },
       { req: 'GET https://example.test/api/mcp/coordination/conflicts?all=true', body: undefined },
@@ -160,6 +160,9 @@ describe('coordination tools → client', () => {
   const schemas = new Map<string, Record<string, z.ZodTypeAny>>();
   const descriptions = new Map<string, string>();
   const calls: Array<[string, ...unknown[]]> = [];
+  /** What the server's chat list answers: by default a server from before the messenger (TCK-2069). */
+  const NO_MESSENGER = new Error('Not found');
+  const messenger: { answer: unknown } = { answer: NO_MESSENGER };
   const saved = { sid: process.env.CLAUDE_CODE_SESSION_ID, dir: process.env.CLAUDE_PROJECT_DIR };
   const rubric = { reversible: true, shared: false, userVisible: false, touches: [], confidence: 'high', evidence: 'measured' };
 
@@ -173,11 +176,22 @@ describe('coordination tools → client', () => {
         descriptions.set(name, desc);
       },
     };
-    const client = new Proxy({}, { get: (_t, prop) => async (...args: unknown[]) => (calls.push([String(prop), ...args]), { ok: true }) });
+    const client = new Proxy({}, {
+      get: (_t, prop) => async (...args: unknown[]) => {
+        // The question "is this Chief in the messenger?" is no call of its own in these lists.
+        if (prop === 'chatList') {
+          if (messenger.answer instanceof Error) throw messenger.answer;
+          return messenger.answer;
+        }
+        calls.push([String(prop), ...args]);
+        return { ok: true };
+      },
+    });
     registerCoordTools(server as never, client as never);
   });
   afterEach(() => {
     calls.length = 0;
+    messenger.answer = NO_MESSENGER;
   });
   afterAll(() => {
     for (const [k, v] of [['CLAUDE_CODE_SESSION_ID', saved.sid], ['CLAUDE_PROJECT_DIR', saved.dir]] as const) {
@@ -472,6 +486,21 @@ describe('coordination tools → client', () => {
       const res = await run('coord_channel', args);
       expect([res.isError, res.content[0].text.includes(why)], JSON.stringify(args)).toEqual([true, true]);
     }
+    // TCK-2069: a Chief that is in the messenger posts with coord_chat. Its post here is refused, with the chat to use,
+    // and nothing is sent. A read still works. A Chief with no name (the list refuses it) keeps the old form.
+    messenger.answer = { me: { id: 3, name: 'Jarvis' }, chats: [{ id: 12, kind: 'direct', name: 'Chandler' }, { id: 7, kind: 'all', name: 'All Chiefs' }] };
+    for (const args of [{ action: 'post', body: 'x' }, { action: 'post', body: 'x', to_name: 'WinC' }, { action: 'post', body: 'x', to: 'Loftware', reply_to: 4 }]) {
+      const res = await run('coord_channel', args);
+      expect([res.isError, res.content[0].text], JSON.stringify(args)).toEqual([true, expect.stringContaining('you are in the Chiefs messenger: send this with coord_chat (action send, chat 7 for All Chiefs), never with coord_channel post')]);
+    }
+    messenger.answer = { me: { id: 3, name: 'Jarvis' } };
+    expect((await run('coord_channel', { action: 'post', body: 'x' })).content[0].text).toContain('coord_chat (action send, the chat from list)');
+    expect(calls).toEqual([]);
+    await run('coord_channel', { action: 'read' });
+    messenger.answer = new Error('A Chief needs a name of its own [CHIEF_NAME_NEEDED]');
+    await run('coord_channel', { action: 'post', body: 'still the old form' });
+    expect(calls).toEqual([['coordChannel', SESSION, { since: undefined, limit: undefined }], ['coordChannelPost', { session_id: SESSION, to: 'all', body: 'still the old form' }]]);
+    calls.length = 0;
     delete process.env.CLAUDE_CODE_SESSION_ID;
     for (const args of [{ action: 'read' }, { action: 'post', body: 'x' }]) {
       const res = await run('coord_channel', args);
@@ -889,7 +918,7 @@ describe('the package registers the coordination tools', () => {
     registerTools(server as never, { client } as never);
     const coord = names.filter((n) => n.startsWith('coord_')).sort();
     expect(coord).toEqual([
-      'coord_allocate_mcp_version', 'coord_answer_request', 'coord_channel', 'coord_conflicts', 'coord_decide', 'coord_decision_get', 'coord_decisions', 'coord_heartbeat', 'coord_inbox',
+      'coord_allocate_mcp_version', 'coord_answer_request', 'coord_channel', 'coord_chat', 'coord_conflicts', 'coord_decide', 'coord_decision_get', 'coord_decisions', 'coord_heartbeat', 'coord_inbox',
       'coord_lease', 'coord_leases', 'coord_message', 'coord_policy', 'coord_port', 'coord_report', 'coord_requests', 'coord_sessions',
     ]);
   });
@@ -902,6 +931,8 @@ describe('the /noesis-chief skill ships in this package (TCK-1890)', () => {
     const names = new Set<string>();
     const { registerCoordTools } = await import('../src/tools/coord.js');
     registerCoordTools({ tool: (name: string) => names.add(name) } as never, {} as never);
+    const { registerChiefsChatTool } = await import('../src/tools/chiefsChat.js');
+    registerChiefsChatTool({ tool: (name: string) => names.add(name) } as never, {} as never);
     const used = [...new Set(template.match(/\bcoord_[a-z_]+\b/g) ?? [])];
     expect(used.length).toBeGreaterThan(6);
     for (const n of used) expect([...names], n).toContain(n);

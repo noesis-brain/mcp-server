@@ -1345,7 +1345,9 @@ async function coordCheck(sessionId, cwd, entry, now = Date.now()) {
   // sendBeat records its own result, so only the inbox answers are read here.
   const [, ...boxes] = await Promise.allSettled([
     beat,
-    ...ids.map((id) => api(cfg, 'GET', `/api/mcp/coordination/inbox?session=${encodeURIComponent(id)}&since=${since(id)}`)),
+    // chats=1 (TCK-2069): a Chief reads the Chiefs messenger with coord_chat, so its inbox leaves the posts of All Chiefs
+    // out and no post comes twice. An older server ignores the mark.
+    ...ids.map((id) => api(cfg, 'GET', `/api/mcp/coordination/inbox?session=${encodeURIComponent(id)}&since=${since(id)}&chats=1`)),
   ]);
   const seen = new Map();
   let pause = null;

@@ -1786,7 +1786,7 @@ describe('TCK-1890: the Chief of Staff — inbox, pause flag, heartbeat, warn-on
     expect(r.ctx).toContain('- #7 from the Chief of Staff about TCK-12: Rebase on main: TCK-7 shipped.');
     expect(r.ctx).toContain('- #9 from the owner (to every session): Run /mcp.');
     expect(r.ctx).toMatch(/TCK-12/); // the ticket reminder is still there
-    expect(inboxCalls().map((c) => c.url)).toEqual([`/api/mcp/coordination/inbox?session=${HOOK_SID}&since=0`]);
+    expect(inboxCalls().map((c) => c.url)).toEqual([`/api/mcp/coordination/inbox?session=${HOOK_SID}&since=0&chats=1`]);
     expect(cursorOf(home)).toBe(9);
     // Within the minute: no call, no context from the inbox.
     requests.length = 0;
@@ -1797,7 +1797,7 @@ describe('TCK-1890: the Chief of Staff — inbox, pause flag, heartbeat, warn-on
     writeState(home, { ...readState(home), inboxAt: Date.now() - 61_000 });
     box = { messages: [], cursor: 9, pause: box.pause };
     const later = await run(home, read, ON);
-    expect(inboxCalls().map((c) => c.url)).toEqual([`/api/mcp/coordination/inbox?session=${HOOK_SID}&since=9`]);
+    expect(inboxCalls().map((c) => c.url)).toEqual([`/api/mcp/coordination/inbox?session=${HOOK_SID}&since=9&chats=1`]);
     expect(later.ctx).not.toMatch(/\[coord\]/);
   });
 
@@ -2122,7 +2122,7 @@ describe('TCK-1890: the Chief of Staff — inbox, pause flag, heartbeat, warn-on
     box = { messages: [msg(6, 'Six.')], cursor: '50' as unknown as number, pause: box.pause };
     const r = await run(home, read, ON);
     expect(r.ctx).toContain('- #6 from the Chief of Staff: Six.');
-    expect(inboxCalls().map((c) => c.url)).toEqual([`/api/mcp/coordination/inbox?session=${HOOK_SID}&since=5`]);
+    expect(inboxCalls().map((c) => c.url)).toEqual([`/api/mcp/coordination/inbox?session=${HOOK_SID}&since=5&chats=1`]);
     expect(cursorOf(home)).toBe(5);
   });
 
@@ -2139,8 +2139,8 @@ describe('TCK-1890: the Chief of Staff — inbox, pause flag, heartbeat, warn-on
     box = { messages: [msg(3, 'To everyone.', { broadcast: true }), msg(4, 'For you.')], cursor: 4, pause: box.pause };
     const r = await run(home, read, ON);
     expect(inboxCalls().map((c) => c.url).sort()).toEqual([
-      `/api/mcp/coordination/inbox?session=${BOUND_SID}&since=0`,
-      `/api/mcp/coordination/inbox?session=${HOOK_SID}&since=0`,
+      `/api/mcp/coordination/inbox?session=${BOUND_SID}&since=0&chats=1`,
+      `/api/mcp/coordination/inbox?session=${HOOK_SID}&since=0&chats=1`,
     ].sort());
     expect(r.ctx.split('\n').filter((l) => l.startsWith('- #'))).toEqual(['- #3 from the Chief of Staff (to every session): To everyone.', '- #4 from the Chief of Staff: For you.']);
     expect([cursorOf(home), cursorOf(home, BOUND_SID)]).toEqual([4, 4]);
@@ -2218,8 +2218,8 @@ describe('TCK-1890: the Chief of Staff — inbox, pause flag, heartbeat, warn-on
     respond = byId({ paused: true, since: 'new', message_id: 9, body: 'Stop.' }, { paused: false, since: 'old', message_id: 8, body: 'Go.' });
     expect((await run(home, read, ON)).ctx).toMatch(/PAUSED by the owner since new: Stop\./);
     expect(inboxCalls().map((c) => c.url).sort()).toEqual([
-      `/api/mcp/coordination/inbox?session=${BOUND_SID}&since=2`,
-      `/api/mcp/coordination/inbox?session=${HOOK_SID}&since=5`,
+      `/api/mcp/coordination/inbox?session=${BOUND_SID}&since=2&chats=1`,
+      `/api/mcp/coordination/inbox?session=${HOOK_SID}&since=5&chats=1`,
     ].sort());
   });
 

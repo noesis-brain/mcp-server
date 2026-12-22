@@ -113,7 +113,7 @@ export const chatKey = (name) => (typeof name === 'string' && CHIEF_NAME_RE.test
  * post wakes the Chief once, not on every tick while it stays unread. Unlike the other triggers, the first read is no
  * baseline: posts that waited while no watcher ran (the PC slept) wake the Chief at once. A failed read changes nothing.
  */
-export async function checkChat(deps, state, key = '-') {
+export async function checkChat(deps, state, key = '-', now = Date.now()) {
   if (!deps.chat) return null;
   let r;
   try {
@@ -123,10 +123,54 @@ export async function checkChat(deps, state, key = '-') {
   }
   if (!r || !Number.isInteger(r.count) || !Number.isInteger(r.newest_id) || r.count <= 0) return null;
   const woken = state.chat && Number.isInteger(state.chat[key]) ? state.chat[key] : 0;
-  if (r.newest_id <= woken) return null;
+  const chats = Array.isArray(r.chats) ? r.chats.map((c) => c && c.id).filter(Number.isInteger) : [];
+  const named = chats.length ? { chats } : {};
+  if (r.newest_id <= woken) {
+    // TCK-2069: the Chief was woken for these messages and they are still unread (its turn ended before the read, or the
+    // wake was lost). It is woken again after CHAT_AGAIN_MS, at most CHAT_AGAIN_TIMES times, never on every tick.
+    const mark = state.chatWoke && state.chatWoke[key];
+    if (!mark || mark.id !== woken || mark.times >= CHAT_AGAIN_TIMES || now - mark.at < CHAT_AGAIN_MS) return null;
+    state.chatWoke = { ...state.chatWoke, [key]: { id: woken, at: now, times: mark.times + 1 } };
+    return { count: r.count, newest: r.newest_id, again: mark.times + 1, ...named };
+  }
   state.chat = { ...(state.chat || {}), [key]: r.newest_id };
-  return { count: r.count, newest: r.newest_id };
+  state.chatWoke = { ...(state.chatWoke || {}), [key]: { id: r.newest_id, at: now, times: 0 } };
+  return { count: r.count, newest: r.newest_id, ...named };
 }
+
+/** TCK-2069: a Chief that was woken for a message and did not read it is woken again after this long, this often at most. */
+export const CHAT_AGAIN_MS = 15 * 60_000;
+export const CHAT_AGAIN_TIMES = 3;
+/** TCK-2069: how long the watcher asks only the Chiefs channel after the messenger's route refused it. */
+export const CHAT_FALLBACK_MS = 5 * 60_000;
+
+/**
+ * TCK-2069: the messages that wake this Chief in all its chats, `{ count, newest_id, chats: [{ id, count }] }`. A Chief
+ * with no name is in no chat (409), and an older server has no such route (404): then the count of the Chiefs channel is
+ * asked, which has no `chats`, and for the next CHAT_FALLBACK_MS only that count.
+ */
+export const chatReader = (call, session, now = () => Date.now()) => {
+  let channelUntil = 0;
+  return async () => {
+    const query = `session=${encodeURIComponent(session())}`;
+    if (now() >= channelUntil) {
+      try {
+        return await call('GET', `/api/mcp/coordination/chats/wake?${query}`);
+      } catch (e) {
+        // Only a server with no messenger (404) and a Chief with no name (409) have the channel's count. Any other
+        // failure (the network, a 500) is a failed read: the channel's count knows no direct chat and no group, so it
+        // would say "nothing new" for a message that waits there.
+        if (!/HTTP (404|409)\b/.test(String(e && e.message))) throw e;
+        // Remembered only when the channel answers: a session the server does not know as a Chief yet is refused by
+        // both, and it asks the messenger again at the next tick.
+        const r = await call('GET', `/api/mcp/coordination/channel/unread?${query}`);
+        channelUntil = now() + CHAT_FALLBACK_MS;
+        return r;
+      }
+    }
+    return call('GET', `/api/mcp/coordination/channel/unread?${query}`);
+  };
+};
 
 /**
  * The questions and plans that wait for the Chief (TCK-1926): `state.requests` holds the open ids on its route. A new
@@ -239,7 +283,12 @@ export const decisionsReader = (call) => async () => {
 /** What a tick found that wakes the Chief, one phrase each; empty when nothing changed. */
 export function changesOf(out) {
   const c = [];
-  if (out.chat) c.push(`${out.chat.count} new Chiefs chat post(s) for you`);
+  if (out.chat) {
+    const where = out.chat.chats ? ` (chat ${out.chat.chats.join(', ')})` : '';
+    c.push(out.chat.again
+      ? `${out.chat.count} message(s) for you in the Chiefs messenger are still unread${where}: reminder ${out.chat.again} of ${CHAT_AGAIN_TIMES}`
+      : `${out.chat.count} new message(s) for you in the Chiefs messenger${where}`);
+  }
   if (out.scan && out.scan.changed) c.push(`the scan changed (+${out.scan.added.length} -${out.scan.gone.length})`);
   if (out.requests) c.push(`${out.requests.fresh.length} new question(s) or plan(s) on the Chief's route`);
   if (out.answered) c.push(`${out.answered.fresh.length} card(s) answered by the owner`);
@@ -338,11 +387,66 @@ export async function checkMain(deps, state) {
   return typeof known === 'string' && known !== sha ? sha : null;
 }
 
+/** TCK-2069: the lock of the one watcher of a Chief. A second watcher would wake the Chief twice for each change. */
+export const lockFile = (chiefPid, dir = path.join(os.homedir(), '.claude', 'coord')) => path.join(dir, `watch-${chiefPid}.lock`);
+/** A lock that its watcher has not touched for this long holds nothing: the pid in it may be another program's by now. */
+export const LOCK_STALE_MS = 10 * 60_000;
+
+/**
+ * Takes the lock for this watcher. Returns null when it is taken, or the pid of the watcher that holds it. A watcher holds
+ * the lock while it lives and touched the file in the last LOCK_STALE_MS (it touches it on every tick). When the file
+ * cannot be written at all, the answer is null too: a watcher too many is better than no watcher.
+ */
+export function takeLock(file, io = {}) {
+  const pid = io.pid ?? process.pid;
+  const live = io.alive ?? alive;
+  const now = io.now ?? (() => Date.now());
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+  } catch {
+    return null;
+  }
+  for (let i = 0; i < 2; i++) {
+    try {
+      fs.writeFileSync(file, String(pid), { flag: 'wx' });
+      return null;
+    } catch (e) {
+      if (!e || e.code !== 'EEXIST') return null;
+    }
+    let held = NaN;
+    let age = Infinity;
+    try {
+      held = Number(fs.readFileSync(file, 'utf8').trim());
+      age = now() - fs.statSync(file).mtimeMs;
+    } catch { /* gone in the meantime: the next round takes it */ }
+    if (Number.isInteger(held) && held > 1 && held !== pid && age < LOCK_STALE_MS && live(held)) return held;
+    try {
+      fs.unlinkSync(file);
+    } catch { /* another watcher removed it */ }
+  }
+  return null;
+}
+
+/** Marks the lock as held now. */
+export function touchLock(file, now = Date.now()) {
+  try {
+    const t = new Date(now);
+    fs.utimesSync(file, t, t);
+  } catch { /* the next tick tries again */ }
+}
+
+/** Gives the lock back, when it is this watcher's. */
+export function dropLock(file, pid = process.pid) {
+  try {
+    if (Number(fs.readFileSync(file, 'utf8').trim()) === pid) fs.unlinkSync(file);
+  } catch { /* no lock */ }
+}
+
 /** One 10-second tick: a scan on every `every`-th tick (after a fetch), then the other reads. `changes` lists what wakes the Chief. */
 export async function tick(deps, state, every) {
   const out = {};
   // TCK-2065: the chat first, before the scan, which can take up to 300 s: a post to the Chief wakes it within one tick.
-  const chat = await checkChat(deps, state, deps.chatKey || '-');
+  const chat = await checkChat(deps, state, deps.chatKey || '-', deps.now ? deps.now() : Date.now());
   if (chat) {
     out.chat = chat;
     out.changes = changesOf(out);
@@ -396,6 +500,12 @@ export function startState(saved) {
     const chat = Object.fromEntries(Object.entries(s.chat).filter(([, v]) => Number.isInteger(v)));
     if (Object.keys(chat).length) out.chat = chat;
   }
+  // TCK-2069: when each Chief was last woken for its newest message, and how often it was reminded since.
+  if (s.chatWoke && typeof s.chatWoke === 'object' && !Array.isArray(s.chatWoke)) {
+    const ok = (v) => v && typeof v === 'object' && Number.isInteger(v.id) && Number.isFinite(v.at) && Number.isInteger(v.times) && v.times >= 0;
+    const woke = Object.fromEntries(Object.entries(s.chatWoke).filter(([, v]) => ok(v)).map(([k, v]) => [k, { id: v.id, at: v.at, times: v.times }]));
+    if (Object.keys(woke).length) out.chatWoke = woke;
+  }
   return out;
 }
 
@@ -418,7 +528,7 @@ export function saveState(state, file = stateFile(), now = Date.now()) {
   fs.writeFileSync(tmp, JSON.stringify({
     savedAt: new Date(now).toISOString(), last: state.last, requests: state.requests ?? null, answered: state.answered ?? null,
     pauseId: state.pauseId ?? null, paused: state.paused ?? null, running: state.running ?? null, waits: state.waits ?? null,
-    statuses: state.statuses ?? null, main: state.main ?? null, chat: state.chat ?? null,
+    statuses: state.statuses ?? null, main: state.main ?? null, chat: state.chat ?? null, chatWoke: state.chatWoke ?? null,
   }));
   fs.renameSync(tmp, file);
   return true;
@@ -560,8 +670,8 @@ async function realDeps(args, cfg, io = { fetch: (...a) => fetch(...a), agents: 
     // TCK-2000 (AC16): the pause the Chief's inbox reports, the sessions, origin/main, and a fetch before each scan.
     pause: pauseReader(call, chiefSession),
     sessions: sessionsReader(call),
-    // TCK-2065: the unread posts for this Chief (no time window), and its key in the saved chat state.
-    chat: async () => call('GET', `/api/mcp/coordination/channel/unread?session=${encodeURIComponent(chiefSession())}`),
+    // TCK-2065: the unread messages that wake this Chief (no time window), and its key in the saved chat state.
+    chat: chatReader(call, chiefSession),
     chatKey: chatKey(args.name),
     remoteHead: async () => remoteMain(args.repo),
     fetch: async () => fetchOrigin(args.repo, () => call('GET', '/api/mcp/coordination/leases')),
@@ -642,6 +752,7 @@ export async function watch(args, deps, io = { alive, now: () => Date.now(), sle
       io.out(`GONE: the Chief (pid ${args.chiefPid}) has ended`);
       return 0;
     }
+    if (args.lock) touchLock(args.lock, io.now());
     if (beatAt === null || io.now() - beatAt >= HEARTBEAT_MS) {
       beatAt = io.now();
       try {
@@ -680,7 +791,26 @@ async function main(argv) {
   if (!args.wake) throw new Error('run it with --wake as a background task: it exits on a change and types nothing (TCK-2000)');
   const cfg = await apiConfig();
   if (!cfg) throw new Error('no Noesis API token (set NOESIS_API_TOKEN or configure the noesis MCP server)');
-  return watch(args, await realDeps(args, cfg));
+  return watchLocked(args, () => realDeps(args, cfg));
+}
+
+/**
+ * TCK-2069: watches under the Chief's lock. A second watcher for the same Chief says which one watches already and ends
+ * at once. A dry run and a single scan (`--once`) wait for nothing, so they take no lock.
+ */
+export async function watchLocked(args, makeDeps, io = {}) {
+  const lock = io.lock ?? lockFile(args.chiefPid);
+  const free = Boolean(args.dryRun || args.once);
+  const held = free ? null : takeLock(lock, io);
+  if (held) {
+    (io.out ?? ((l) => console.log(l)))(`ALREADY WATCHING: the watcher with pid ${held} watches this Chief (pid ${args.chiefPid}). Start no second one: its end wakes you.`);
+    return 0;
+  }
+  try {
+    return await (io.watch ?? watch)(free ? args : { ...args, lock }, await makeDeps());
+  } finally {
+    if (!free) dropLock(lock, io.pid ?? process.pid);
+  }
 }
 
 async function selftest() {
@@ -810,7 +940,7 @@ async function selftest() {
     const file = path.join(root, 'coord', 'watch-state.json');
     eq('saved state: none yet is null; the start state then waits for its first reads', [readSaved(file), startState(readSaved(file))], [null, { last: null, ticks: 0 }]);
     const seen = { last: ['TCK-1|implementing'], requests: [5], answered: [194], ticks: 7 };
-    const none = { pauseId: null, paused: null, running: null, waits: null, statuses: null, main: null, chat: null };
+    const none = { pauseId: null, paused: null, running: null, waits: null, statuses: null, main: null, chat: null, chatWoke: null };
     eq('saved state: written whole', [saveState(seen, file, Date.parse('2026-12-10T08:00:00Z')), JSON.parse(fs.readFileSync(file, 'utf8'))], [true, { savedAt: '2026-12-10T08:00:00.000Z', last: ['TCK-1|implementing'], requests: [5], answered: [194], ...none }]);
     eq('saved state: a new watcher starts from it, its ticks at 0', startState(readSaved(file)), { last: ['TCK-1|implementing'], requests: [5], answered: [194], ticks: 0 });
     eq('saved state: odd values are not trusted (they read as no baseline)', [startState({ last: 'x', requests: ['5'], answered: [1.5] }), startState(null), startState([])], [{ last: null, ticks: 0 }, { last: null, ticks: 0 }, { last: null, ticks: 0 }]);
@@ -879,7 +1009,7 @@ async function selftest() {
     eq('chat: nothing unread wakes nothing, and the scan still runs', [(await tick(chatDeps, st, 1)).changes, scans.length], [undefined, 1]);
     unread = { count: 2, newest_id: 41 };
     const woke = await tick(chatDeps, st, 1);
-    eq('chat: an unread post wakes the Chief with one line, before the scan, which does not run in that tick', [woke.changes, woke.chat, scans.length, st.chat], [['2 new Chiefs chat post(s) for you'], { count: 2, newest: 41 }, 1, { mac: 41 }]);
+    eq('chat: an unread post wakes the Chief with one line, before the scan, which does not run in that tick', [woke.changes, woke.chat, scans.length, st.chat], [['2 new message(s) for you in the Chiefs messenger'], { count: 2, newest: 41 }, 1, { mac: 41 }]);
     eq('chat: the same unread posts do not wake it again', [(await tick(chatDeps, st, 1)).chat, scans.length], [undefined, 2]);
     unread = { count: 3, newest_id: 42 };
     eq('chat: a newer post wakes it again', (await tick(chatDeps, st, 1)).chat, { count: 3, newest: 42 });
@@ -891,9 +1021,109 @@ async function selftest() {
     const results = [];
     for (const v of bad) results.push(await checkChat({ chat: async () => v }, { ticks: 0 }, 'mac'));
     eq('chat: an odd answer, or nothing unread, wakes nothing', results, bad.map(() => null));
+    // TCK-2069: the messenger's wake route names the chats; without it, the count of the Chiefs channel.
+    const named = await tick({ ...chatDeps, chat: async () => ({ count: 3, newest_id: 50, chats: [{ id: 12, count: 1 }, null, { id: 'x' }, { id: 15, count: 2 }] }) }, { ticks: 0 }, 1);
+    eq('chat (TCK-2069): the line names the chats to read', [named.changes, named.chat], [['3 new message(s) for you in the Chiefs messenger (chat 12, 15)'], { count: 3, newest: 50, chats: [12, 15] }]);
+    const asks = [];
+    const wakeAnswer = chatReader(async (m, p) => (asks.push(`${m} ${p}`), { count: 1, newest_id: 2 }), () => 's 1');
+    eq('chat (TCK-2069): the messenger is asked, and nothing else when it answers', [await wakeAnswer(), asks], [{ count: 1, newest_id: 2 }, ['GET /api/mcp/coordination/chats/wake?session=s%201']]);
+    const old = [];
+    const older = chatReader(async (m, p) => { old.push(p); if (p.includes('/chats/')) throw new Error('HTTP 409'); return { count: 1, newest_id: 3 }; }, () => 's');
+    eq('chat (TCK-2069): a refusal (no name, an older server) asks the Chiefs channel', [await older(), old], [{ count: 1, newest_id: 3 }, ['/api/mcp/coordination/chats/wake?session=s', '/api/mcp/coordination/channel/unread?session=s']]);
     eq('chat: a failed read, or no chat reader, wakes nothing and keeps the mark', [await checkChat({ chat: async () => { throw new Error('HTTP 404'); } }, st, 'mac'), await checkChat({}, st, 'mac'), st.chat.mac], [null, null, 42]);
     eq('chat: the saved mark survives a new watcher; odd values are dropped', [startState({ chat: { mac: 42, win: 'x', '-': 5 } }).chat, 'chat' in startState({ chat: [1] }), 'chat' in startState({ chat: { a: 'x' } })], [{ mac: 42, '-': 5 }, false, false]);
     eq('chat: the key is the Chief name in lower case, else one key for a Chief with no name', [chatKey('Mac'), chatKey('WIN_2'), chatKey(undefined), chatKey('主管'), chatKey('a')], ['mac', 'win_2', '-', '-', '-']);
+    // TCK-2069: messages that stay unread after a wake.
+    const at = 1_000_000;
+    const still = { count: 2, newest_id: 60 };
+    const again = { ticks: 0, last: null };
+    const ask = (t) => checkChat({ chat: async () => still }, again, 'mac', t);
+    eq('chat again: the first wake keeps its time', [await ask(at), again.chatWoke], [{ count: 2, newest: 60 }, { mac: { id: 60, at, times: 0 } }]);
+    eq('chat again: nothing before 15 minutes', [await ask(at + CHAT_AGAIN_MS - 1), again.chatWoke.mac.times], [null, 0]);
+    eq('chat again: at 15 minutes the Chief is reminded once', [await ask(at + CHAT_AGAIN_MS), await ask(at + CHAT_AGAIN_MS + 1), again.chatWoke.mac], [{ count: 2, newest: 60, again: 1 }, null, { id: 60, at: at + CHAT_AGAIN_MS, times: 1 }]);
+    eq('chat again: three reminders, 15 minutes apart, then silence', [await ask(at + 2 * CHAT_AGAIN_MS), await ask(at + 3 * CHAT_AGAIN_MS), await ask(at + 4 * CHAT_AGAIN_MS), await ask(at + 99 * CHAT_AGAIN_MS)].map((x) => x && x.again), [2, 3, null, null]);
+    eq('chat again: the reminder has its own line, with the chats', changesOf({ chat: { count: 2, newest: 60, again: 2, chats: [12] } }), [`2 message(s) for you in the Chiefs messenger are still unread (chat 12): reminder 2 of ${CHAT_AGAIN_TIMES}`]);
+    // The reminder names the chats that the messenger names then, as the first wake does.
+    const twice = { ticks: 0, chat: { mac: 60 }, chatWoke: { mac: { id: 60, at, times: 0 } } };
+    const reminded = await checkChat({ chat: async () => ({ count: 2, newest_id: 60, chats: [{ id: 12, count: 1 }, { id: 15, count: 1 }] }) }, twice, 'mac', at + CHAT_AGAIN_MS);
+    eq('chat again: the reminder carries the chats to read, and its line names them', [reminded, changesOf({ chat: reminded })], [{ count: 2, newest: 60, again: 1, chats: [12, 15] }, [`2 message(s) for you in the Chiefs messenger are still unread (chat 12, 15): reminder 1 of ${CHAT_AGAIN_TIMES}`]]);
+    still.newest_id = 61;
+    eq('chat again: a newer message is a new wake and starts the count again', [await ask(at + 100 * CHAT_AGAIN_MS), again.chatWoke.mac], [{ count: 2, newest: 61 }, { id: 61, at: at + 100 * CHAT_AGAIN_MS, times: 0 }]);
+    eq('chat again: read messages (count 0) remind nobody', await checkChat({ chat: async () => ({ count: 0, newest_id: 61 }) }, again, 'mac', at + 200 * CHAT_AGAIN_MS), null);
+    eq('chat again: a state from an older watcher has no time, so no reminder', await checkChat({ chat: async () => still }, { ticks: 0, chat: { mac: 61 } }, 'mac', at), null);
+    eq('chat again: a time that belongs to another message reminds nobody', await checkChat({ chat: async () => still }, { ticks: 0, chat: { mac: 61 }, chatWoke: { mac: { id: 50, at: 0, times: 0 } } }, 'mac', at + 500 * CHAT_AGAIN_MS), null);
+    eq('chat again: another Chief on this PC has its own reminders', [await checkChat({ chat: async () => still }, again, 'win', at), again.chatWoke.win.times, again.chatWoke.mac.times], [{ count: 2, newest: 61 }, 0, 0]);
+    // The tick's clock is its deps' clock: one millisecond after the wake is no time for a reminder, 15 minutes are.
+    const tickAt = async (now) => (await tick({ chat: async () => still, now: () => now, listIssues: async () => [], scan: async () => ({ conflicts: [], tickets: [] }), postReport: async () => null, chatKey: 'mac' }, again, 1)).chat;
+    eq('chat again: the tick takes the time from its deps', [await tickAt(at + 100 * CHAT_AGAIN_MS + 1), await tickAt(at + 101 * CHAT_AGAIN_MS)], [undefined, { count: 2, newest: 61, again: 1 }]);
+    eq('chat again: the times survive a new watcher; odd values are dropped', [startState({ chatWoke: { mac: { id: 61, at: 5, times: 2, x: 1 }, win: { id: 'x', at: 5, times: 0 }, a: 3, b: { id: 1, at: 1, times: -1 } } }).chatWoke, 'chatWoke' in startState({ chatWoke: [1] })], [{ mac: { id: 61, at: 5, times: 2 } }, false]);
+    // TCK-2069: only "no messenger" (404) and "no name" (409) ask the Chiefs channel, and for 5 minutes only it.
+    let clock = 0;
+    const seen = [];
+    let fail = 'HTTP 500';
+    const reader = chatReader(async (m, p) => { seen.push(p.includes('/chats/') ? 'wake' : 'channel'); if (p.includes('/chats/') && fail) throw new Error(`GET ${p} -> ${fail}`); return { count: 1, newest_id: 9 }; }, () => 's', () => clock);
+    const fails = async () => reader().then(() => 'answered', (e) => String(e.message).slice(-8));
+    eq('chat reader: a server error or a lost connection is a failed read, never the channel', [await fails(), (fail = 'fetch failed', await fails()), (fail = 'HTTP 4040', await fails()), seen.splice(0)], ['HTTP 500', 'h failed', 'TTP 4040', ['wake', 'wake', 'wake']]);
+    fail = 'HTTP 404';
+    eq('chat reader: an older server (404) asks the channel, and then only the channel for 5 minutes', [await fails(), (clock = CHAT_FALLBACK_MS - 1, await fails()), seen.splice(0)], ['answered', 'answered', ['wake', 'channel', 'channel']]);
+    clock = CHAT_FALLBACK_MS;
+    fail = null;
+    eq('chat reader: after 5 minutes the messenger is asked again', [await fails(), await fails(), seen.splice(0)], ['answered', 'answered', ['wake', 'wake']]);
+    let both = 0;
+    const unknown = chatReader(async () => { both++; throw new Error('GET x -> HTTP 409'); }, () => 's', () => 0);
+    eq('chat reader: when the channel refuses too (no Chief yet), nothing is remembered and the messenger is asked again', [await unknown().catch(() => 'failed'), await unknown().catch(() => 'failed'), both], ['failed', 'failed', 4]);
+    // TCK-2069: one watcher per Chief.
+    const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'coord-watch-lock-'));
+    try {
+      const lock = lockFile(4242, lockDir);
+      let t0 = Date.now();
+      const io = (pid, live = () => true) => ({ pid, alive: live, now: () => t0 });
+      eq('lock: a file per Chief pid', path.basename(lock), 'watch-4242.lock');
+      eq('lock: the first watcher takes it', [takeLock(lock, io(111)), fs.readFileSync(lock, 'utf8')], [null, '111']);
+      eq('lock: a second watcher is told who holds it, and the lock stays', [takeLock(lock, io(222)), fs.readFileSync(lock, 'utf8')], [111, '111']);
+      eq('lock: the same watcher takes its own lock again', takeLock(lock, io(111)), null);
+      eq('lock: a watcher that ended holds nothing', [takeLock(lock, io(222, () => false)), fs.readFileSync(lock, 'utf8')], [null, '222']);
+      // The file's own time is the real clock's, a few milliseconds after t0.
+      t0 += LOCK_STALE_MS + 60_000;
+      eq('lock: a lock that was not touched for 10 minutes holds nothing, whoever has that pid now', [takeLock(lock, io(333)), fs.readFileSync(lock, 'utf8')], [null, '333']);
+      t0 += LOCK_STALE_MS - 1;
+      touchLock(lock, t0);
+      t0 += LOCK_STALE_MS - 1;
+      eq('lock: a touched lock is held', takeLock(lock, io(444)), 333);
+      dropLock(lock, 444);
+      eq('lock: only its own watcher gives it back', [fs.existsSync(lock), (dropLock(lock, 333), fs.existsSync(lock))], [true, false]);
+      fs.writeFileSync(lock, 'not a pid');
+      eq('lock: an unreadable lock is taken', [takeLock(lock, io(555)), fs.readFileSync(lock, 'utf8')], [null, '555']);
+      eq('lock: a folder that cannot be made takes nothing and blocks nothing', takeLock(path.join(lock, 'x', 'y.lock'), io(666)), null);
+      const ticked = [];
+      await watch({ chiefPid: 1, interval: 300, lock }, { heartbeat: async () => null, chat: async () => ({ count: 1, newest_id: 1 }) }, { alive: () => true, now: () => t0 + 5000, sleep: async () => null, save: () => null, read: () => null, log: () => null, out: (l) => ticked.push(l) });
+      eq('lock: the watcher touches its lock on every tick', [Math.round(fs.statSync(lock).mtimeMs), ticked.length], [t0 + 5000, 1]);
+      // The watch under the lock.
+      fs.rmSync(lock, { force: true });
+      const runs = [];
+      const fake = async (a) => { runs.push([a.lock === lock, fs.existsSync(lock) && fs.readFileSync(lock, 'utf8')]); return 7; };
+      const lines = [];
+      const wio = (pid, more = {}) => ({ lock, pid, alive: () => true, now: () => Date.now(), out: (l) => lines.push(l), watch: fake, ...more });
+      eq('watch lock: the watcher runs with the lock, and gives it back at its end', [await watchLocked({ chiefPid: 4242 }, async () => ({}), wio(701)), runs.splice(0), fs.existsSync(lock)], [7, [[true, '701']], false]);
+      takeLock(lock, { pid: 801, alive: () => true });
+      eq('watch lock: a second watcher says who watches, and does not watch', [await watchLocked({ chiefPid: 4242 }, async () => { throw new Error('no deps wanted'); }, wio(702)), runs.length, lines.splice(0), fs.readFileSync(lock, 'utf8')], [0, 0, ['ALREADY WATCHING: the watcher with pid 801 watches this Chief (pid 4242). Start no second one: its end wakes you.'], '801']);
+      // The real start of the watcher (`--wake --chief-pid`) goes through the lock: with a held lock in its home folder it
+      // says who watches and ends, before it asks the server anything.
+      const home = path.join(lockDir, 'home');
+      fs.mkdirSync(path.join(home, '.claude', 'coord'), { recursive: true });
+      fs.writeFileSync(lockFile(4243, path.join(home, '.claude', 'coord')), String(process.pid));
+      const second = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--wake', '--chief-pid', '4243'], {
+        encoding: 'utf8', timeout: 20_000,
+        env: { ...process.env, HOME: home, USERPROFILE: home, NOESIS_API_TOKEN: 'noe_selftest', NOESIS_API_URL: 'http://127.0.0.1:9' },
+      });
+      eq('watch lock: the real watcher, started while another one holds the lock, says so and ends', [second.status, second.stdout.trim()], [0, `ALREADY WATCHING: the watcher with pid ${process.pid} watches this Chief (pid 4243). Start no second one: its end wakes you.`]);
+      eq('watch lock: a dry run and a single scan take no lock and leave the other one', [await watchLocked({ chiefPid: 4242, once: true }, async () => ({}), wio(703)), await watchLocked({ chiefPid: 4242, dryRun: true }, async () => ({}), wio(704)), runs.splice(0), fs.readFileSync(lock, 'utf8')], [7, 7, [[false, '801'], [false, '801']], '801']);
+      fs.rmSync(lock, { force: true });
+      const failed = await watchLocked({ chiefPid: 4242 }, async () => ({}), wio(705, { watch: async () => { throw new Error('watch broke'); } })).catch((e) => e.message);
+      eq('watch lock: a watcher that fails gives the lock back too', [failed, fs.existsSync(lock)], ['watch broke', false]);
+    } finally {
+      fs.rmSync(lockDir, { recursive: true, force: true });
+    }
     void chatReads;
   }
   eq('pc: the heartbeat sends the Chief name of --name; a bad one is left out', [
@@ -1132,8 +1362,8 @@ async function selftest() {
       await d.heartbeat(false);
       const beat = seen.find((x) => x.includes('/sessions/heartbeat'));
       const body = JSON.parse(beat.slice(beat.indexOf('{')));
-      eq('real calls (TCK-2065): the chat reads this Chief\'s unread count; --name and this PC\'s id go into the heartbeat',
-        [seen[0], d.chatKey, body.chief_name, body.machine_id], ['GET https://x.test/api/mcp/coordination/channel/unread?session=chief-sid-1', 'mac', 'Mac', 'selftest-pc']);
+      eq('real calls (TCK-2065): the chat reads the messages that wake this Chief; --name and this PC\'s id go into the heartbeat',
+        [seen[0], d.chatKey, body.chief_name, body.machine_id], ['GET https://x.test/api/mcp/coordination/chats/wake?session=chief-sid-1', 'mac', 'Mac', 'selftest-pc']);
     }
     if (savedAgentId === undefined) delete process.env.NOESIS_AGENT_ID;
     else process.env.NOESIS_AGENT_ID = savedAgentId;
