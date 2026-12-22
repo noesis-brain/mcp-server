@@ -280,6 +280,13 @@ The server exposes 19 MCP tools, grouped by domain:
 
 The `/noesis-ticket` skill drives them: start a ticket, `link` the session you are already in, set the status, refine, reset, or list. It also holds the procedure for new work in a bound session. A Shipped, Merged or Dropped ticket never moves (`TICKET_CLOSED`), and closing a ticket releases its binding.
 
+### A waiting session rings, and you can talk to it (2.35.0)
+
+- While a question, a plan or a dialog of a bound session waits for you, the server sends a notification to each browser in which you turned it on (Chief of Staff page): after 2 minutes, then every 30 minutes. A question that a running Chief of Staff can answer rings first after 30 minutes. The ticket hook is the clock: a held question polls, and a dialog in the terminal is reported by the hook's watcher (`POST .../sessions/<id>/wait/ping`). A session that was closed or killed never rings.
+- You can type in the terminal of a held session. The hold ends within a second, the session replies, and its next question or plan waits for you alone. The status line says so. The Chief of Staff page has "Discuss" for the same.
+- The hook sends `can_talk`, `said`, `talking` and `typed` with its requests, and `request_id` with a wait. An older server refuses these fields (400), and the hook then sends the same request without them.
+- The `/noesis-chief` and `/noesis-ticket` skills describe both. Run `noesis-mcp setup` again to update the hook and its status line.
+
 ### The Chiefs chat (2.33.0)
 
 - A Chief has its own name: `coord_heartbeat` takes `chief_name`, and every heartbeat (the tool, the ticket hook and the watcher) sends the PC's friendly name (`computer`) and its stable id (`machine_id`, from `~/.noesis-agent/daemon-id`). Two Chiefs may run one space on two PCs when their names differ.
