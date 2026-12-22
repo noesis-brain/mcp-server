@@ -1128,11 +1128,12 @@ describe('the /noesis-chief skill ships in this package (TCK-1890)', () => {
     expect(template).not.toContain('A pick is a suggestion: you never start a ticket.');
     // Every other line the starts added or changed, whole, so that text added to it is caught too.
     const lines = template.split('\n');
-    // TCK-2065 changed some of these lines (named Chiefs, the Chiefs chat, a Chief that never stops): pinned as they are now.
+    // TCK-2065 (named Chiefs, a Chief that never stops) and TCK-2069 (the Chiefs messenger) changed some of these lines:
+    // pinned as they are now.
     for (const line of [
-      "description: Run the Chief of Staff (TCK-1890) — the coordinator for parallel Claude Code sessions that build Noesis Jot tickets. It reads the Jot board and the running sessions, scans every ticket worktree for conflicts, applies the mechanical rules itself (messages, MCP versions), records its judgment calls for the owner's review, and sends the decisions that need the owner to the Chief view on the Jot page as Decision Cards checked by cold readers. Use when the user says '/noesis-chief', 'chief of staff', 'run the chief', 'coordinate my sessions', 'check my sessions for conflicts', 'which ticket should ship first', 'what is waiting for me', 'what blocks my sessions', 'what should I start next', or 'chief watch'. It also starts and watches a Claude Code session for each ticket handed to it, by the owner or in the Chiefs chat (TCK-1974, TCK-2065), and talks with the other named Chiefs and the owner in the Chiefs chat (TCK-2065). Use it when the user says '/noesis-chief start TCK-1968 TCK-1969', 'start these tickets' or 'start sessions for TCK-…'. Use it too when the user names tickets in words, such as 'fix the recently found bugs'.",
+      "description: Run the Chief of Staff (TCK-1890) — the coordinator for parallel Claude Code sessions that build Noesis Jot tickets. It reads the Jot board and the running sessions, scans every ticket worktree for conflicts, applies the mechanical rules itself (messages, MCP versions), records its judgment calls for the owner's review, and sends the decisions that need the owner to the Chief view on the Jot page as Decision Cards checked by cold readers. Use when the user says '/noesis-chief', 'chief of staff', 'run the chief', 'coordinate my sessions', 'check my sessions for conflicts', 'which ticket should ship first', 'what is waiting for me', 'what blocks my sessions', 'what should I start next', or 'chief watch'. It also starts and watches a Claude Code session for each ticket handed to it, by the owner or in the Chiefs messenger (TCK-1974, TCK-2065), and writes with the other named Chiefs and the owner in the Chiefs messenger (TCK-2069). Use it when the user says '/noesis-chief start TCK-1968 TCK-1969', 'start these tickets' or 'start sessions for TCK-…'. Use it too when the user names tickets in words, such as 'fix the recently found bugs'.",
       "argument-hint: \"[watch | close | start <ticket keys or words>] [--space <Jot space>] [--name <Chief name>] [--repo <main checkout>]\"",
-      "The Chief view's Up next shows this order. A pick is a suggestion: you start only the tickets handed to you, by the owner or in the Chiefs chat (step 5b).",
+      "The Chief view's Up next shows this order. A pick is a suggestion: you start only the tickets handed to you, by the owner or in the Chiefs messenger (step 5b).",
       "- Start no session (step 5b needs the server's `start` category): list the start queue in the report instead. In this mode the queue does not count as in flight (Watch mode), because nothing starts from it.",
       "After every pass, start the watcher as a background task (the Bash tool's `run_in_background`). You never stop",
       "backup. While nothing is in flight, arm no backup: the watcher has no model, so waiting for the next change costs no",
@@ -1142,7 +1143,15 @@ describe('the /noesis-chief skill ships in this package (TCK-1890)', () => {
       "4. Report only the new and the resolved findings, any new card, the questions and plans you answered or left, and any pull. Also report each session you started, and each one that needs the owner.",
       "- Since TCK-1974, the Chief starts a session for each ticket the owner hands it (`/noesis-chief start`). Before, a pick was only a suggestion.",
       "tokens. Start a new one after every pass. The `ScheduleWakeup` backup wakes you when nothing changes, or when the",
-      "watcher is not running. On a wake:",
+      "watcher is not running.",
+      "When the line names messages and nothing else, somebody waits for an answer in a chat. Call `coord_chat` `read` with",
+      "- `pause`: when it stands, do what step 0 says before anything else, because the line never names a pause that came",
+      "is no whole pass: it needs no `coord_heartbeat` (the watcher reports yours), no `coord_inbox`, no `list` and no report.",
+      "A Chief has one watcher (TCK-2069). A second one prints `ALREADY WATCHING: ...` and ends at once: start no other one",
+      "On every other wake:",
+      // The history line of TCK-2069, under "What changed from version 0".
+      "- Since TCK-2069, the Chiefs chat is the Chiefs messenger, with direct chats, groups, `@Name` tags, pictures, files and",
+      "  reactions. You use `coord_chat` there, and `coord_channel` only in a session that has no `coord_chat` yet.",
     ]) expect(lines, line).toContain(line);
     // What the text says about the script is what the script does.
     const start = await import('../scripts/coord-start.mjs');
@@ -1195,7 +1204,7 @@ describe('the scan watcher ships in this package (TCK-1890)', () => {
     expect(template).toContain("(the Bash tool's `run_in_background`)");
     expect(template).not.toContain('coord-watch.mjs --start');
     // TCK-2065: report-only mode has no watcher and no chat, so it keeps a wake while anything is in flight and stops after.
-    expect(template).toContain('There is no scan watcher and no Chiefs chat in this mode: arm the `ScheduleWakeup` wake of Watch mode while anything is\n  in flight, and stop when nothing is.');
+    expect(template).toContain('There is no scan watcher and no Chiefs messenger in this mode: arm the `ScheduleWakeup` wake of Watch mode while anything is\n  in flight, and stop when nothing is.');
     expect(mod.ACTIVE_STATUSES).toEqual(['planning', 'ready_to_implement', 'implementing', 'iterating', 'ready_to_merge', 'deploying']);
   });
 
@@ -1225,7 +1234,8 @@ describe('the scan watcher ships in this package (TCK-1890)', () => {
     expect(watchMode).toContain([
       '- a ticket at Deploying;', '- an open Ship question;', '- an open request on your route;', '- a pause that stands;',
       '- tickets in the start queue;', '- a held ship lease;', '- a card the owner answered for a loop that stopped;', '- a session waiting at a dialog;',
-      '- an unread post to you in the Chiefs chat (the watcher checks it first in every tick, TCK-2065).',
+      '- a message that waits for you in the Chiefs messenger (the watcher checks it first in every tick, TCK-2065);', '- a watcher that could not start (When it takes time);',
+      '- something you promised to come back with in a chat.',
     ].join('\n'));
     // What the watcher exits on, as AC16 lists it.
     for (const trigger of ['- a pause or a continue, from the owner or from you;', '- a session that starts running while a pause stands;',
@@ -1245,8 +1255,8 @@ describe('the scan watcher ships in this package (TCK-1890)', () => {
     expect(step0).toContain('`coord_decide` with\n   `category: "other"`');
     expect(step0).toContain('Then call `coord_message` with `kind: "continue"`, `as_chief: true`');
     expect(step0).toContain('When `coord_decide` answers `CARD_REQUIRED`, send no continue: name the restarted\n   sessions under Needs you in the report, and the owner presses Continue all.');
-    // TCK-1907: the owner may also ask for a pause or a continue in the Chiefs channel, for this space only.
-    expect(step0).toContain("Send no continue for any other reason\n   than this one or the owner's own post in the Chiefs channel, and send a pause only when the owner asks for one (on\n   the Chief view, or in a Chiefs channel post). Both are for your own space only (TCK-1907).");
+    // TCK-1907: the owner may also ask for a pause or a continue in the Chiefs messenger, for this space only.
+    expect(step0).toContain("Send no continue for any other reason\n   than this one or the owner's own message in the Chiefs messenger, and send a pause only when the owner asks for one\n   (on the Chief view, or in a message there). Both are for your own space only (TCK-1907).");
     expect(step0).toContain('"Chief of Staff: the pause has ended (Continue all). Go on with your\nnext step."');
     // The judgment comes before the continue.
     expect(step0.indexOf('`coord_decide` with')).toBeLessThan(step0.indexOf('`kind: "continue"`'));

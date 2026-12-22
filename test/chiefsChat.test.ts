@@ -275,12 +275,20 @@ describe('coord_chat', () => {
     for (const [name, answers, args] of cases) {
       const started = Date.now();
       const r = await tool({ ...answers, chatFile: hangs }, 60).run(args);
-      // Both pictures share the time of the answer: the second one is not waited for again.
+      // Both pictures share the time of the answer, so the whole answer comes within a second (the check without a
+      // timer is below).
       expect([name, Date.now() - started < 1000, r.content.filter((b) => b.type === 'image').length, r.content.at(-1)!.text]).toEqual([name, true, 0, `${late(5)}\n${late(6)}`]);
       expect([name, r.content.some((b) => (b.text ?? '').includes('"body": "look"'))]).toEqual([name, true]);
     }
-    // The request that was waited for is ended, so no connection stays open behind the answer.
-    expect(signals.map((s) => s.aborted)).toEqual([true, true, true]);
+    // Every request that was waited for is ended, so no connection stays open behind the answer. One for each case, or
+    // one more: a timer may fire a millisecond before the time of the answer is over, and the second picture is then
+    // asked for with that millisecond.
+    expect([signals.length >= 3 && signals.length <= 6, signals.every((s) => s.aborted)]).toEqual([true, true]);
+    // The time of an answer is one time for all its pictures. When it is over, no picture is asked for any more: each
+    // one is named at once. This check uses no timer: the time of this budget ended a second ago.
+    let asked = 0;
+    const over = await withPictures({ chatFile: () => { asked++; return new Promise(() => {}); } } as never, SESSION, 7, [], [m], pictureBudget(60, Date.now() - 1000));
+    expect([asked, over.at(-1)!.text]).toEqual([0, `${late(5)}\n${late(6)}`]);
     // A picture that comes in time is shown, and the late one after it is named.
     const mixed = await withPictures({ chatFile: (_s: string, _c: number, f: number) => (f === 5 ? Promise.resolve({ bytes: PNG, filename: 'x' }) : new Promise(() => {})) } as never, SESSION, 7, [], [m], pictureBudget(40));
     expect(mixed.map((b) => (b.type === 'image' ? 'image' : b.text))).toEqual(['Picture "p5.png" (file 5) from Laura, message 50:', 'image', late(6)]);
