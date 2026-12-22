@@ -3204,6 +3204,7 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
     expect(r.json).toBeNull();
     expect(pollCalls().length).toBeGreaterThan(0);
     expect(releaseCalls().map((c) => c.url)).toEqual(['/api/mcp/coordination/requests/41/release']);
+    expect(fs.existsSync(notePath(home, 'talking'))).toBe(false); // nobody typed: the next question is not the owner's alone (TCK-2074)
   });
 
   it('Esc while held (SIGTERM): the request is released and nothing is printed', async () => {
@@ -3212,6 +3213,7 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
     expect(r.json).toBeNull();
     expect(r.code).toBe(0);
     expect(releaseCalls().map((c) => c.body)).toEqual([{ session_id: HOOK_SID }]);
+    expect(fs.existsSync(notePath(home, 'talking'))).toBe(false); // nobody typed: the next question is not the owner's alone (TCK-2074)
   });
 
   it('Esc while a poll is in flight: the release is still sent before the process exits', async () => {
@@ -3491,6 +3493,7 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
     const r = await held;
     expect(r.json.hookSpecificOutput.permissionDecision).toBe('allow');
     expect(r.ctx).toBe('[chief] The owner answered this question on the Chief of Staff page.');
+    expect(fs.existsSync(notePath(home, 'talking'))).toBe(false); // no talk: the next question may go to the Chief
     // With no hold, typing leaves nothing behind; an old text is gone before the next hold looks.
     await typeText(home, 'go on');
     expect(fs.existsSync(notePath(home, 'typed'))).toBe(false);

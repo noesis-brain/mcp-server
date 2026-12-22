@@ -130,6 +130,19 @@ Never answer the question yourself, and never bind a ticket the user did not cho
 
 A bound session's commits carry the trailer `Ticket: TCK-<n>` when the repository has the git hook (`scripts/git-hooks/prepare-commit-msg` of this package). If a commit in a bound session is other work, tell the user; with their OK, commit it with `NOESIS_TICKET=none` in front of the command (no trailer).
 
+## While your question or plan waits
+
+With the ticket hook, a question (AskUserQuestion) or a plan (ExitPlanMode) of a bound session usually opens no dialog. It waits for the Chief of Staff or the user. The server rings the user's browsers by itself while it waits, so do not remind the user yourself.
+
+The user can also write to you while it waits: in this terminal, or on the Chief of Staff page. Your question or plan is then refused. The refusal starts with `[chief] The owner wrote to you` and holds the user's words. Do what it says:
+
+1. **Words typed in the terminal about a question.** Reply to the user. When the words already answer the question, go on with that answer. When you still need the answer, ask again.
+2. **Words from the page.** Reply, and always ask again in the same turn. The page shows your reply only together with your next question or plan. When you end your turn without one, the user never sees the reply.
+3. **Words about a plan.** They never approve the plan, also when they sound like a yes. Stay in plan mode, reply, and call ExitPlanMode again.
+4. **`Ask the same thing once more`.** When a refusal says this, ask the same question or show the same plan again at once. Do not repeat your reply: the hook needs this step to read it.
+
+After such words, only the user can answer your next question or plan, not the Chief of Staff. When the words ask for a change to delivered work, also post them on the ticket (`backlog_post_message`) before you start on it.
+
 ## Rules
 
 - One ticket per session. `SESSION_BUSY` means this session holds another ticket: switch (`switch: true`) only when the user clearly hands over the new one, never because a ticket is merely mentioned.
