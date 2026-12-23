@@ -281,6 +281,13 @@ The server exposes 19 MCP tools, grouped by domain:
 
 The `/noesis-ticket` skill drives them: start a ticket, `link` the session you are already in, set the status, refine, reset, or list. It also holds the procedure for new work in a bound session. A Shipped, Merged or Dropped ticket never moves (`TICKET_CLOSED`), and closing a ticket releases its binding.
 
+### Pictures from your computer in a note (2.36.0)
+
+- `upload_note_image` takes 1 to 20 absolute paths and returns one Markdown line per picture, `![name](/api/note-images/<token>)`. Put the line in a note and run `sync_notes`: the note then shows the picture on every computer. A local path does not, and a link to a site that needs a login (a Jira attachment) shows only in a browser signed in to that site.
+- It takes PNG, JPEG, GIF and WebP, at most 4.4 MB each, and checks each file by its first bytes before it sends anything. A file it refuses gets a reason, and the others are still uploaded.
+- The same picture uploaded again returns the same link. Whoever has the link can open the picture without signing in.
+- The tool needs a Noesis server with `POST /api/mcp/note-images`. With an older server, the tool gives an error for each picture.
+
 ### A waiting session rings, and you can talk to it (2.35.0)
 
 - While a question, a plan or a dialog of a bound session waits for you, the server sends a notification to each browser in which you turned it on (Chief of Staff page): after 2 minutes, then every 30 minutes. A question that a running Chief of Staff can answer rings first after 30 minutes. The ticket hook is the clock: a held question polls, and a dialog in the terminal is reported by the hook's watcher (`POST .../sessions/<id>/wait/ping`). A session that was closed or killed never rings.
