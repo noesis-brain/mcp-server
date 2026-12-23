@@ -256,6 +256,7 @@ The server exposes 19 MCP tools, grouped by domain:
 - `sync_notes` — bidirectional sync between local disk and Noesis cloud: when both sides changed a note it merges by lines and then by sentences, and `resolved: true` pushes a conflict you resolved by hand
 - `enhance_note_metadata` — regenerate AI title / description / keywords for a note
 - `set_note_title` — rename a note: the title, the frontmatter `title:` and the first H1, so the next `sync_notes` keeps it
+- `upload_note_image` — upload picture files from this computer (PNG, JPEG, GIF, WebP, at most 4.4 MB each) and get the Markdown line that shows each one in a note on every computer; whoever has the link can open the picture without signing in
 - `move_note` — move a note's file path
 - `trash_note` — soft-delete (recoverable)
 - `set_note_catalogs` — assign catalog tags
@@ -287,6 +288,13 @@ A ticket can have custom tags, such as a customer or the assignee of its Jira is
 - `backlog_tags` — list the tags in use with their ticket counts, or add and remove tags on one or many tickets. Other tags of a ticket stay, and a call changes every named ticket or none.
 - `backlog_get` takes `tag` and lists only the tickets with that tag, and every ticket carries `tags`. `backlog_upsert_issue` can create a ticket with `tags`.
 - `/noesis-ticket list <tag>` shows the open tickets with a tag, and `/noesis-chief start the tickets tagged <tag>` starts the waiting ones. Run `noesis-mcp setup` again to update both skills.
+
+### Pictures from your computer in a note (2.36.0)
+
+- `upload_note_image` takes 1 to 20 absolute paths and returns one Markdown line per picture, `![name](/api/note-images/<token>)`. Put the line in a note and run `sync_notes`: the note then shows the picture on every computer. A local path does not, and a link to a site that needs a login (a Jira attachment) shows only in a browser signed in to that site.
+- It takes PNG, JPEG, GIF and WebP, at most 4.4 MB each, and checks each file by its first bytes before it sends anything. A file it refuses gets a reason, and the others are still uploaded.
+- The same picture uploaded again returns the same link. Whoever has the link can open the picture without signing in.
+- The tool needs a Noesis server with `POST /api/mcp/note-images`. With an older server, the tool gives an error for each picture.
 
 ### A waiting session rings, and you can talk to it (2.35.0)
 

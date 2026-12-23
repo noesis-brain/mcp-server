@@ -1729,16 +1729,38 @@ export class NoesisClient {
       },
       body: body ? JSON.stringify(body) : undefined,
     });
-    if (!response.ok) {
-      const errorBody = await response.json().catch(() => ({ error: 'Request failed' })) as {
-        error?: string; error_code?: string; details?: Record<string, unknown>;
-      };
-      const base = explainTokenError(response.status, errorBody, errorBody.error || `HTTP ${response.status}: ${response.statusText}`);
-      const code = errorBody.error_code ? ` [${errorBody.error_code}]` : '';
-      const details = errorBody.details ? ` ${JSON.stringify(errorBody.details)}` : '';
-      throw new Error(`${base}${code}${details}`);
-    }
+    if (!response.ok) throw await this.errorWithCode(response);
     return response.json() as Promise<T>;
+  }
+
+  /** The error of a refused request: the server's message, its error_code and its details. */
+  private async errorWithCode(response: Response): Promise<Error> {
+    const errorBody = await response.json().catch(() => ({})) as {
+      error?: string; error_code?: string; details?: Record<string, unknown>;
+    };
+    const base = explainTokenError(response.status, errorBody, errorBody.error || `HTTP ${response.status}: ${response.statusText}`);
+    const code = errorBody.error_code ? ` [${errorBody.error_code}]` : '';
+    const details = errorBody.details ? ` ${JSON.stringify(errorBody.details)}` : '';
+    return new Error(`${base}${code}${details}`);
+  }
+
+  /**
+   * Upload one picture for a note (POST /api/mcp/note-images, TCK-1936), as multipart bytes. The
+   * name travels as a text field too: a multipart file name is not reliably UTF-8. Throws with the
+   * server's message.
+   */
+  async uploadNoteImage(bytes: Buffer, filename: string, mimeType: string): Promise<{ url: string; reused: boolean }> {
+    const form = new FormData();
+    form.append('filename', filename);
+    form.append('file', new Blob([new Uint8Array(bytes)], { type: mimeType }), 'image');
+    const response = await fetch(`${this.baseUrl}/api/mcp/note-images`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${this.apiToken}`, 'X-Client-OS': CLIENT_OS },
+      body: form,
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!response.ok) throw await this.errorWithCode(response);
+    return response.json() as Promise<{ url: string; reused: boolean }>;
   }
 
   async backlogBind(key: string, body: Record<string, unknown>): Promise<any> {
