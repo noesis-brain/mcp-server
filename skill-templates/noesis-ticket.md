@@ -1,11 +1,11 @@
 ---
 description: Work a Noesis Jot ticket (TCK-<n>) from this Claude Code session — bind it, link the running session to it, keep its status current, refine its text within the word limit, ship it, reset the binding, or list your tickets.
-argument-hint: TCK-<n> | link TCK-<n> [status] [--force] | status [<status>] | refine | ship | reset | list
+argument-hint: TCK-<n> | link TCK-<n> [status] [--force] | status [<status>] | refine | ship | reset | list [<tag>]
 ---
 
 The Noesis Jot page is the user's quick-note board. Each ticket (TCK-<n>) shows a work status and which Claude Code session, on which computer, is working on it. This skill keeps that page true while you work.
 
-The ticket tools (`mcp__noesis__backlog_bind`, `backlog_set_status`, `backlog_ship`, `backlog_merge`, `backlog_unbind`, `backlog_refine`, `backlog_get`) are bookkeeping on the user's own ticket, which the user asked for. Calling them in plan mode is expected.
+The ticket tools (`mcp__noesis__backlog_bind`, `backlog_set_status`, `backlog_ship`, `backlog_merge`, `backlog_unbind`, `backlog_refine`, `backlog_tags`, `backlog_get`) are bookkeeping on the user's own ticket, which the user asked for. Calling them in plan mode is expected.
 
 ## Arguments
 
@@ -91,9 +91,13 @@ It starts when the user says "ship it", "merge to main", "push it" or "verify th
 
 `backlog_unbind(key)` for this session's ticket. The status stays as it is.
 
-### `list`
+### `list [<tag>]`
 
 Call `backlog_get` with no filter, and keep the tickets whose status is in progress (`planning` to `deploying`). Show key, status, computer and the first line of each.
+
+With a tag (`list Customer A`), or when the user asks for the tickets with a tag, call `backlog_get` with `tag`, and keep every ticket that is not Shipped, Merged or Dropped, the ones at `created` too. The server compares the whole tag and ignores case. When no ticket has the tag, show the tags in use (`backlog_tags` with `action: "list"`).
+
+When the user asks to tag tickets, call `backlog_tags` with `action: "add"` or `"remove"`, the `keys` and the `tags`. It adds and removes only the tags you name, so a ticket's other tags stay. Reuse a tag that is in use before you make a new one.
 
 ## New work in a bound session
 

@@ -280,6 +280,14 @@ The server exposes 19 MCP tools, grouped by domain:
 
 The `/noesis-ticket` skill drives them: start a ticket, `link` the session you are already in, set the status, refine, reset, or list. It also holds the procedure for new work in a bound session. A Shipped, Merged or Dropped ticket never moves (`TICKET_CLOSED`), and closing a ticket releases its binding.
 
+### Tags on Jot tickets (2.37.0)
+
+A ticket can have custom tags, such as a customer or the assignee of its Jira issue, so you can say "start the tickets tagged Customer A".
+
+- `backlog_tags` — list the tags in use with their ticket counts, or add and remove tags on one or many tickets. Other tags of a ticket stay, and a call changes every named ticket or none.
+- `backlog_get` takes `tag` and lists only the tickets with that tag, and every ticket carries `tags`. `backlog_upsert_issue` can create a ticket with `tags`.
+- `/noesis-ticket list <tag>` shows the open tickets with a tag, and `/noesis-chief start the tickets tagged <tag>` starts the waiting ones. Run `noesis-mcp setup` again to update both skills.
+
 ### A waiting session rings, and you can talk to it (2.35.0)
 
 - While a question, a plan or a dialog of a bound session waits for you, the server sends a notification to each browser in which you turned it on (Chief of Staff page): after 2 minutes, then every 30 minutes. A question that a running Chief of Staff can answer rings first after 30 minutes. The ticket hook is the clock: a held question polls, and a dialog in the terminal is reported by the hook's watcher (`POST .../sessions/<id>/wait/ping`). A session that was closed or killed never rings.

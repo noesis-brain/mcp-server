@@ -1606,12 +1606,13 @@ export class NoesisClient {
 
   // ── Backlog v2 (loop surface /api/mcp/backlog) — thin passthroughs; semantics live server-side ──
 
-  async backlogList(params: { stage?: string; status?: string; q?: string; space?: string } = {}): Promise<any> {
+  async backlogList(params: { stage?: string; status?: string; q?: string; space?: string; tag?: string } = {}): Promise<any> {
     const qs = new URLSearchParams();
     if (params.stage) qs.set('stage', params.stage);
     if (params.status) qs.set('status', params.status);
     if (params.q) qs.set('q', params.q);
     if (params.space) qs.set('space', params.space);
+    if (params.tag !== undefined) qs.set('tag', params.tag);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return this.request('GET', `/api/mcp/backlog/issues${suffix}`);
   }
@@ -1773,6 +1774,16 @@ export class NoesisClient {
   /** TCK-1866: a ticket's components, the full list (any stage; no session needed). */
   async backlogSetComponents(key: string, components: string[]): Promise<any> {
     return this.requestWithCode('PUT', `/api/mcp/backlog/issues/${encodeURIComponent(key)}/components`, { components });
+  }
+
+  /** TCK-2095: every tag in use with its number of tickets; with `space`, only that Jot space. */
+  async backlogTags(space?: string): Promise<any> {
+    return this.requestWithCode('GET', `/api/mcp/backlog/tags${space === undefined ? '' : `?space=${encodeURIComponent(space)}`}`);
+  }
+
+  /** TCK-2095: adds tags to, and removes tags from, one or many tickets, all of them or none. */
+  async backlogChangeTags(body: { keys: string[]; add?: string[]; remove?: string[] }): Promise<any> {
+    return this.requestWithCode('POST', '/api/mcp/backlog/tags', body);
   }
 
   /** TCK-1866: links two of the user's tickets, both ways. TCK-1890: `first` names the ticket of the two that

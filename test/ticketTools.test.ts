@@ -278,6 +278,68 @@ describe('ticket tools → client', () => {
     expect(comps.safeParse({ key: 'TCK-5', components: ['x'.repeat(40)] }).success).toBe(true);
   });
 
+  it('TCK-2095: backlog_tags lists, adds and removes, needs no session, and sends only what was asked', async () => {
+    delete process.env.CLAUDE_CODE_SESSION_ID;
+    reply = { tags: [{ name: 'Customer A', count: 2 }], spaces: [{ id: 3, name: 'Loftware' }] };
+    const listed = await run('backlog_tags', { action: 'list' });
+    expect(JSON.parse(listed.content[0].text).tags).toEqual([{ name: 'Customer A', count: 2 }]);
+    await run('backlog_tags', { action: 'list', space: 'Loftware' });
+    await run('backlog_tags', { action: 'list', space: 3 });
+    await run('backlog_tags', { action: 'add', keys: ['TCK-5', 'TCK-9'], tags: ['Customer A'] });
+    await run('backlog_tags', { action: 'remove', keys: ['TCK-5'], tags: ['Customer A', 'late'] });
+    expect(calls).toEqual([
+      ['backlogTags', undefined],
+      ['backlogTags', 'Loftware'],
+      ['backlogSpaces'],
+      ['backlogTags', 'Loftware'],
+      ['backlogChangeTags', { keys: ['TCK-5', 'TCK-9'], add: ['Customer A'] }],
+      ['backlogChangeTags', { keys: ['TCK-5'], remove: ['Customer A', 'late'] }],
+    ]);
+  });
+
+  it('TCK-2095: backlog_tags refuses a call that does not say what to do, and sends nothing', async () => {
+    for (const [args, why] of [
+      [{ action: 'add', keys: ['TCK-5'] }, 'add needs keys and tags'],
+      [{ action: 'remove', tags: ['x'] }, 'remove needs keys and tags'],
+      [{ action: 'add', keys: ['TCK-5'], tags: ['x'], space: 'Loftware' }, 'space goes with list only'],
+      [{ action: 'list', tags: ['x'] }, 'use backlog_get with tag'],
+      [{ action: 'list', keys: ['TCK-5'] }, 'use backlog_get with tag'],
+    ] as const) {
+      const out = await run('backlog_tags', args);
+      expect(out.isError, why).toBe(true);
+      expect(out.content[0].text).toContain(why);
+    }
+    expect(calls).toEqual([]);
+    const schema = z.object(schemas.get('backlog_tags')!);
+    const ok = (tags: unknown) => schema.safeParse({ action: 'add', keys: ['TCK-5'], tags }).success;
+    expect([ok(['x'.repeat(40)]), ok(['😀'.repeat(40)]), ok([` ${'語'.repeat(40)} `]), ok(Array.from({ length: 10 }, (_, i) => `t${i}`))]).toEqual([true, true, true, true]);
+    expect([ok(['x'.repeat(41)]), ok(['😀'.repeat(41)]), ok([' ']), ok([]), ok(Array.from({ length: 11 }, (_, i) => `t${i}`)), ok('x')]).toEqual([false, false, false, false, false, false]);
+    expect(schema.safeParse({ action: 'add', keys: Array.from({ length: 501 }, () => 'TCK-1'), tags: ['x'] }).success).toBe(false);
+    expect(schema.safeParse({ action: 'set', keys: ['TCK-1'], tags: ['x'] }).success).toBe(false);
+    expect(schema.safeParse({ action: 'add', keys: [], tags: ['x'] }).success).toBe(false);
+  });
+
+  it('TCK-2095: backlog_get lists one tag; backlog_upsert_issue creates with tags and refuses them on an update', async () => {
+    await run('backlog_get', { tag: 'Customer A', status: 'created' });
+    await run('backlog_get', {});
+    await run('backlog_upsert_issue', { title: 'A ticket', tags: ['Customer A'] });
+    const refused = await run('backlog_upsert_issue', { key: 'TCK-5', title: 'New title', tags: ['Customer A'] });
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0].text).toContain('change the tags of a ticket with backlog_tags');
+    expect(calls).toEqual([
+      ['backlogList', { stage: undefined, status: 'created', q: undefined, space: undefined, tag: 'Customer A' }],
+      ['backlogList', { stage: undefined, status: undefined, q: undefined, space: undefined, tag: undefined }],
+      ['backlogCreate', { title: 'A ticket', tags: ['Customer A'] }],
+    ]);
+    // An empty tag is refused before a request: it must never list every ticket.
+    const get = z.object(schemas.get('backlog_get')!);
+    expect([get.safeParse({ tag: '' }).success, get.safeParse({ tag: '  ' }).success, get.safeParse({ tag: 'x' }).success]).toEqual([false, false, true]);
+    // A create has the same limits, checked before a request: a blank tag would make the ticket and lose the tag.
+    const upsert = z.object(schemas.get('backlog_upsert_issue')!);
+    const creates = (tags: unknown) => upsert.safeParse({ title: 't', tags }).success;
+    expect([creates(['Customer A']), creates([' ']), creates([]), creates(['x'.repeat(41)]), creates(Array.from({ length: 11 }, (_, i) => `t${i}`))]).toEqual([true, false, false, false, false]);
+  });
+
   it('TCK-1907: backlog_refs adds and removes Jira and note links, needs no session, and sends what the server needs', async () => {
     delete process.env.CLAUDE_CODE_SESSION_ID;
     reply = { refs: { jira: [{ key: 'BPLAT-1', title: 'A', url: null, status: null, fix_versions: [] }], notes: [] } };
@@ -484,6 +546,29 @@ describe('a refusal keeps its error_code and details', () => {
       'PUT https://example.test/api/mcp/backlog/issues/TCK-1/refined',
       'POST https://example.test/api/mcp/backlog/issues/TCK-1/shipped',
       'GET https://example.test/api/mcp/backlog/issues?status=shipped',
+    ]);
+  });
+
+  it('TCK-2095: the tag requests — method, path and body; a tag with special characters stays one value', async () => {
+    const seen: Array<{ req: string; body: string | undefined }> = [];
+    globalThis.fetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      seen.push({ req: `${init?.method} ${String(url)}`, body: typeof init?.body === 'string' ? init.body : undefined });
+      return new Response('{"tags":[]}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+    const { NoesisClient } = await import('../src/api/NoesisClient.js');
+    const c = new NoesisClient('https://example.test', 'noe_x');
+    await c.backlogTags();
+    await c.backlogTags('My space');
+    await c.backlogChangeTags({ keys: ['TCK-1'], add: ['Customer A'] });
+    await c.backlogList({ tag: 'R&D #1' });
+    await c.backlogList({ tag: '' });
+    expect(seen).toEqual([
+      { req: 'GET https://example.test/api/mcp/backlog/tags', body: undefined },
+      { req: 'GET https://example.test/api/mcp/backlog/tags?space=My%20space', body: undefined },
+      { req: 'POST https://example.test/api/mcp/backlog/tags', body: JSON.stringify({ keys: ['TCK-1'], add: ['Customer A'] }) },
+      { req: 'GET https://example.test/api/mcp/backlog/issues?tag=R%26D+%231', body: undefined },
+      // The server answers 400 to an empty tag, so it is sent, never dropped.
+      { req: 'GET https://example.test/api/mcp/backlog/issues?tag=', body: undefined },
     ]);
   });
 

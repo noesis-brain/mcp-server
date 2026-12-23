@@ -124,7 +124,7 @@ this step and record no pick. The server refuses one then (409 `PICKS_OFF`), and
 When a ticket waits to start (Created or Planning, with no session bound) and there is no current
 pick, or the current pick's ticket has started, record a pick:
 
-1. Read `coord_policy` and take the `pick` category's written rules. The owner adds a rule each time they disagree with a pick.
+1. Read `coord_policy` and take the `pick` category's written rules. The owner adds a rule each time they disagree with a pick. A rule may name a tag ("start the tickets tagged Customer A first"): compare it with each ticket's `tags`, ignoring case (TCK-2095).
 2. Rank the waiting tickets. Apply the written rules first. Then use the default order: not a Draft first, then marked up next (pinned), then priority, then the newest. On the owner's 14 real picks in the 14 days before 2026-11-09 (tickets that waited, among 85 to 103 waiting ones), this order had the pick in its top 3 for 5, and the old order (then the oldest) for 3 (`$S/coord-pick-replay.mjs`). The facts alone predict a pick poorly: the `pick` rules the owner writes when they disagree with a pick are what can make it better.
 3. A Draft (Created, no refined text, not kept by the owner) is never the first pick.
 4. Decide how the first ticket can start:
@@ -216,6 +216,9 @@ tab next to your own tab.
    - "bug" or "bugs" means `kind` bug, and "feature" means `kind` feature.
    - "recent", "recently found" or "new" means created in the last 7 days, unless the words give another time.
    - "high priority" means `priority` high or urgent.
+   - "tagged Customer A" or "with the tag Customer A" means the tickets with that tag (TCK-2095): add `tag: "Customer A"` to
+     both reads. The server compares the whole tag and ignores case. When no waiting ticket has it, name the tags in
+     use (`mcp__noesis__backlog_tags` with `action: "list"`), and start nothing.
    - The name of a feature or an area means that word in the title, the refined text or the `components`.
    - A Draft that the words match is included: the owner named it.
    - When nothing matches, start nothing, and say which words matched no ticket.

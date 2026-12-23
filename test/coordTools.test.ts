@@ -1183,6 +1183,11 @@ describe('the scan watcher ships in this package (TCK-1890)', () => {
       "The watcher types nothing into any terminal (TCK-2000).",
       "It saves what it saw in `~/.claude/coord/watch-state.json`, so the watcher you start after each pass wakes you at\nonce for a change made while none ran.",
       "`priority`, `size`, `created_at`, `refined_text`, `refined_at`, `open_question_count`,",
+      // TCK-2095: a start request and a written pick rule may name a tag.
+      '`tags`, `components`. A Planning ticket with no session bound',
+      'A rule may name a tag ("start the tickets tagged Customer A first"): compare it with each ticket\'s `tags`, ignoring case (TCK-2095).',
+      'means the tickets with that tag (TCK-2095): add `tag: "Customer A"` to\n     both reads.',
+      'When no waiting ticket has it, name the tags in\n     use (`mcp__noesis__backlog_tags` with `action: "list"`), and start nothing.',
     ]) expect(template).toContain(sentence);
   });
 
