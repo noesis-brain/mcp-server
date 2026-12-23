@@ -257,6 +257,8 @@ The server exposes 19 MCP tools, grouped by domain:
 - `enhance_note_metadata` — regenerate AI title / description / keywords for a note
 - `set_note_title` — rename a note: the title, the frontmatter `title:` and the first H1, so the next `sync_notes` keeps it
 - `upload_note_image` — upload picture files from this computer (PNG, JPEG, GIF, WebP, at most 4.4 MB each) and get the Markdown line that shows each one in a note on every computer; whoever has the link can open the picture without signing in
+- `get_section_markers` — list a note's TOC headings with their ids and markers
+- `set_check_markers` — add, tick, untick or remove check markers (tick boxes) on TOC headings; every other marker stays as it is
 - `move_note` — move a note's file path
 - `trash_note` — soft-delete (recoverable)
 - `set_note_catalogs` — assign catalog tags
@@ -280,6 +282,13 @@ The server exposes 19 MCP tools, grouped by domain:
 - `backlog_refine` — store a refinement of the ticket text, within 70%–120% of the draft's words
 
 The `/noesis-ticket` skill drives them: start a ticket, `link` the session you are already in, set the status, refine, reset, or list. It also holds the procedure for new work in a bound session. A Shipped, Merged or Dropped ticket never moves (`TICKET_CLOSED`), and closing a ticket releases its binding.
+
+### Check markers on TOC headings (2.38.0)
+
+- `get_section_markers` lists the headings of a note's table of contents, each with its id and its markers. `under` limits the list to one heading and the headings below it. Markers whose heading was renamed or removed are listed at the end.
+- `set_check_markers` takes those heading ids and an action: `add`, `tick`, `untick` or `remove`. `add` gives each heading one unticked box in the color, size and shape you give, and leaves a heading that has a box as it is. Every other marker stays as it is.
+- An id that is not in the note is an error, and then nothing is changed. An open note page shows the change after a reload.
+- The tools need a Noesis server with `POST /api/mcp/notes/:id/check-markers`. With an older server, each call gives an error.
 
 ### Pictures from your computer in a note (2.36.0)
 

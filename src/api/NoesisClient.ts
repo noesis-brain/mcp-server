@@ -168,6 +168,50 @@ export interface NoteTitleChange {
   unchanged: boolean;
 }
 
+/** A marker of a heading (TCK-1913). size, shape and checked are there for a check marker (kind checkbox) only. */
+export interface SectionMarker {
+  id: number;
+  kind: string;
+  color: string;
+  size?: string;
+  shape?: string;
+  checked?: boolean;
+}
+
+/** A heading of a note's table of contents, with its id and its markers. */
+export interface MarkedSection {
+  id: string;
+  level: number;
+  text: string;
+  markers: SectionMarker[];
+}
+
+/** The answer of GET /api/mcp/notes/:id/section-markers. */
+export interface SectionMarkersResult {
+  note: { id: number; title: string | null };
+  sections: MarkedSection[];
+  orphans: Array<{ id: string; markers: SectionMarker[] }>;
+}
+
+export type CheckMarkerAction = 'add' | 'tick' | 'untick' | 'remove';
+
+/** The body of POST /api/mcp/notes/:id/check-markers. */
+export interface CheckMarkersChange {
+  action: CheckMarkerAction;
+  sections: string[];
+  color?: string;
+  size?: string;
+  shape?: string;
+}
+
+/** The answer of POST /api/mcp/notes/:id/check-markers. */
+export interface CheckMarkersResult {
+  note_id: number;
+  action: CheckMarkerAction;
+  changed: Array<{ id: string; text: string | null }>;
+  unchanged: Array<{ id: string; text: string | null; reason: string }>;
+}
+
 /** What updateNoteMetadata reports: the server's error, or whether a suggested title was skipped. */
 export type MetadataUpdateResult =
   | { ok: true; titleSkipped: 'frontmatter' | null }
@@ -1109,6 +1153,16 @@ export class NoesisClient {
    */
   async setNoteTitle(id: number, title: string): Promise<{ note: NoteTitleChange }> {
     return this.requestWithCode<{ note: NoteTitleChange }>('PUT', `/api/mcp/notes/${id}/title`, { title });
+  }
+
+  /** The headings of a note with their ids and markers (TCK-1913). */
+  async getSectionMarkers(id: number): Promise<SectionMarkersResult> {
+    return this.requestWithCode<SectionMarkersResult>('GET', `/api/mcp/notes/${id}/section-markers`);
+  }
+
+  /** Add, tick, untick or remove the check markers of the named headings (TCK-1913). */
+  async setCheckMarkers(id: number, change: CheckMarkersChange): Promise<CheckMarkersResult> {
+    return this.requestWithCode<CheckMarkersResult>('POST', `/api/mcp/notes/${id}/check-markers`, change);
   }
 
   /**

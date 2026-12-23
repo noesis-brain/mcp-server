@@ -24,6 +24,7 @@ import { registerBacklogTools } from './backlog.js';
 import { registerCoordTools } from './coord.js';
 import { registerExamTools } from './exam.js';
 import { registerNoteTitleTools, metadataUpdateReply } from './noteTitle.js';
+import { registerSectionMarkerTools } from './sectionMarkers.js';
 import { registerNoteImageTools } from './noteImages.js';
 import { suggestOtherOsPath } from '../utils/suggestPath.js';
 import { diff3Merge, diffPatch } from 'node-diff3';
@@ -264,6 +265,7 @@ export function registerTools(server: McpServer, services: ToolServices): void {
   registerLiveChatTools(server, client);
   registerExamTools(server, client);
   registerNoteTitleTools(server, client);
+  registerSectionMarkerTools(server, client);
   registerNoteImageTools(server, client);
 
   // Register search_notes tool
