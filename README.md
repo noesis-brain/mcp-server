@@ -257,6 +257,8 @@ The server exposes 19 MCP tools, grouped by domain:
 - `enhance_note_metadata` — regenerate AI title / description / keywords for a note
 - `set_note_title` — rename a note: the title, the frontmatter `title:` and the first H1, so the next `sync_notes` keeps it
 - `upload_note_image` — upload picture files from this computer (PNG, JPEG, GIF, WebP, at most 4.4 MB each) and get the Markdown line that shows each one in a note on every computer; whoever has the link can open the picture without signing in
+- `get_section_markers` — list a note's TOC headings with their ids and markers
+- `set_check_markers` — add, tick, untick or remove check markers (tick boxes) on TOC headings; every other marker stays as it is
 - `move_note` — move a note's file path
 - `trash_note` — soft-delete (recoverable)
 - `set_note_catalogs` — assign catalog tags
@@ -281,13 +283,20 @@ The server exposes 19 MCP tools, grouped by domain:
 
 The `/noesis-ticket` skill drives them: start a ticket, `link` the session you are already in, set the status, refine, reset, or list. It also holds the procedure for new work in a bound session. A Shipped, Merged or Dropped ticket never moves (`TICKET_CLOSED`), and closing a ticket releases its binding.
 
-### Tags on Jot tickets (2.37.0)
+### Tags on Jot tickets (2.39.0)
 
 A ticket can have custom tags, such as a customer or the assignee of its Jira issue, so you can say "start the tickets tagged Customer A".
 
 - `backlog_tags` — list the tags in use with their ticket counts, or add and remove tags on one or many tickets. Other tags of a ticket stay, and a call changes every named ticket or none.
 - `backlog_get` takes `tag` and lists only the tickets with that tag, and every ticket carries `tags`. `backlog_upsert_issue` can create a ticket with `tags`.
 - `/noesis-ticket list <tag>` shows the open tickets with a tag, and `/noesis-chief start the tickets tagged <tag>` starts the waiting ones. Run `noesis-mcp setup` again to update both skills.
+
+### Check markers on TOC headings (2.38.0)
+
+- `get_section_markers` lists the headings of a note's table of contents, each with its id and its markers. `under` limits the list to one heading and the headings below it. Markers whose heading was renamed or removed are listed at the end.
+- `set_check_markers` takes those heading ids and an action: `add`, `tick`, `untick` or `remove`. `add` gives each heading one unticked box in the color, size and shape you give, and leaves a heading that has a box as it is. Every other marker stays as it is.
+- An id that is not in the note is an error, and then nothing is changed. An open note page shows the change after a reload.
+- The tools need a Noesis server with `POST /api/mcp/notes/:id/check-markers`. With an older server, each call gives an error.
 
 ### Pictures from your computer in a note (2.36.0)
 
