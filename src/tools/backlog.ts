@@ -19,6 +19,8 @@
  * backlog_move_tickets moves tickets, backlog_get lists one space, and backlog_upsert_issue
  * creates a ticket in a space. A space is named by its id, its name (case does not matter)
  * or "default"; a list with no space shows every space, as before.
+ * Custom tags (TCK-2095): backlog_tags lists the tags in use and adds or removes tags on one or many tickets,
+ * backlog_get lists only the tickets with one tag, and backlog_upsert_issue creates a ticket with tags.
  */
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -70,6 +72,12 @@ const JIRA_REF = z
     fix_versions: z.array(z.string().max(60)).max(MAX_REFS).optional(),
   })
   .strict();
+/** A tag as a tool takes it (TCK-2095): the server's limits, 40 characters after the trim (an emoji is one) and 10 tags. */
+const TAG = z
+  .string()
+  .refine((v) => v.trim().length > 0, 'a tag cannot be empty')
+  .refine((v) => Array.from(v.trim()).length <= 40, 'a tag has at most 40 characters');
+const TAGS = z.array(TAG).min(1).max(10);
 const NOTE_ID = z.number().int().min(1).max(2147483647);
 
 /** A Jot space as a tool names it (2.22.0): its id, its name (case does not matter) or "default". */
@@ -161,13 +169,14 @@ function errText(e: unknown): { content: Array<{ type: 'text'; text: string }>; 
 export function registerBacklogTools(server: McpServer, client: NoesisClient): void {
   server.tool(
     'backlog_get',
-    'Read the Backlog: without a key, list issues (+ per-stage counts and open_question_count, optionally filtered by stage, status, Jot space or a text query; each issue carries space_id and space, the name of its Jot space, and refs, its Jira and note links: refs.jira [{ key, title, url, status, fix_versions }] with the primary Jira key first, refs.notes [{ id, title }]; with no space filter every space is listed); with a key (TCK-<n>), the full issue including its refs, its components, the tickets linked to it (links: key, title, headline, work_status), increments, open owner questions, and the bounded message thread (questions + answers linked via answered_by_message_id — what RESOLVE reads). A ticket\'s pictures (screenshots the owner pasted or attached) follow the JSON as images, each after a line saying where it appears; look at them, they are part of the request.',
+    'Read the Backlog: without a key, list issues (+ per-stage counts and open_question_count, optionally filtered by stage, status, Jot space, tag or a text query; each issue carries space_id and space, the name of its Jot space, tags, its custom tags, and refs, its Jira and note links: refs.jira [{ key, title, url, status, fix_versions }] with the primary Jira key first, refs.notes [{ id, title }]; with no space filter every space is listed); with a key (TCK-<n>), the full issue including its refs, its components, the tickets linked to it (links: key, title, headline, work_status), increments, open owner questions, and the bounded message thread (questions + answers linked via answered_by_message_id — what RESOLVE reads). A ticket\'s pictures (screenshots the owner pasted or attached) follow the JSON as images, each after a line saying where it appears; look at them, they are part of the request.',
     {
       key: z.string().optional().describe('Issue key like TCK-7 (omit to list)'),
       stage: STAGE_ENUM.optional().describe('List filter: only this stage'),
       status: WORK_STATUS_ENUM.optional().describe('List filter: only this work status (the Jot page status)'),
       query: z.string().optional().describe('List filter: title/body text search'),
       space: SPACE_REF.optional().describe('List filter: only this Jot space (its id, its name, or "default"); omit for every space'),
+      tag: TAG.optional().describe('List filter: only the tickets with this tag, the whole tag, ignoring case (backlog_tags lists the tags in use)'),
       images: z.boolean().optional().describe("With a key: false returns the ticket's text only, without downloading its pictures (default true)"),
     },
     async (args) => {
@@ -181,6 +190,7 @@ export function registerBacklogTools(server: McpServer, client: NoesisClient): v
           status: args.status,
           q: args.query,
           space: args.space === undefined ? undefined : await spaceRefText(client, args.space),
+          tag: args.tag,
         });
         return jsonText(data);
       } catch (e) {
@@ -191,7 +201,7 @@ export function registerBacklogTools(server: McpServer, client: NoesisClient): v
 
   server.tool(
     'backlog_upsert_issue',
-    'Create a Backlog issue (no key; groom may create in jot/refined/materialized; `space` puts it in a Jot space, else it goes to the default space) or update an existing one (with key; content fields only before approval, bookkeeping fields until terminal; to move a ticket to another space use backlog_move_tickets).',
+    'Create a Backlog issue (no key; groom may create in jot/refined/materialized; `space` puts it in a Jot space, else it goes to the default space; `tags` gives it tags) or update an existing one (with key; content fields only before approval, bookkeeping fields until terminal; to move a ticket to another space use backlog_move_tickets, to change its tags backlog_tags).',
     {
       key: z.string().optional().describe('Existing issue key to update; omit to create'),
       title: z.string().optional(),
@@ -204,12 +214,16 @@ export function registerBacklogTools(server: McpServer, client: NoesisClient): v
       worktree: z.string().optional(),
       pr_number: z.number().int().optional(),
       space: SPACE_REF.optional().describe('Create-only: the Jot space of the new ticket (omit for the default space)'),
+      tags: TAGS.optional().describe('Create-only: the tags of the new ticket'),
     },
     async (args) => {
       try {
         if (args.key) {
           if (args.space !== undefined) {
             return errText(new Error('space is create-only: move a ticket with backlog_move_tickets'));
+          }
+          if (args.tags !== undefined) {
+            return errText(new Error('tags is create-only: change the tags of a ticket with backlog_tags'));
           }
           const { key, stage: _ignored, ...patch } = args;
           const body = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
@@ -574,6 +588,32 @@ export function registerBacklogTools(server: McpServer, client: NoesisClient): v
         const body: Record<string, unknown> = { ...who, text: args.text, kind: args.kind };
         if (args.difficulty !== undefined) body.difficulty = args.difficulty;
         return jsonText(await client.backlogSetGut(args.key, body));
+      } catch (e) {
+        return errText(e);
+      }
+    }
+  );
+
+  // TCK-2095: custom tags. Bookkeeping like components: any stage, no binding. Add and remove only, never the whole
+  // list, so a change here never undoes one that the user or the Jira intake made.
+  server.tool(
+    'backlog_tags',
+    "Custom tags of the user's Jot tickets, such as the assignee of a Jira issue. action list: every tag in use with its number of tickets, the most used first (with space, only that Jot space). action add or remove: puts tags on, or takes them off, the tickets in keys; their other tags stay. It works in every stage, a shipped ticket too, and needs no binding. A ticket holds at most 10 tags of at most 40 characters; a tag that is in use keeps its spelling, ignoring case, so reuse the tags in use. All or nothing: when one key is not the user's or one ticket would hold more than 10 tags, no ticket changes. Answers { changed, tickets: [{ key, tags }] }. To list the tickets with a tag, use backlog_get with tag. Errors: VALIDATION, TAG_LIMIT (the details name the ticket), NOT_FOUND.",
+    {
+      action: z.enum(['list', 'add', 'remove']),
+      keys: z.array(z.string()).min(1).max(500).optional().describe('With add or remove: ticket keys like TCK-7'),
+      tags: TAGS.optional().describe('With add or remove: the tags, e.g. ["Customer A"]'),
+      space: SPACE_REF.optional().describe('With list: only this Jot space (its id, its name, or "default"); omit for every space'),
+    },
+    async (args) => {
+      try {
+        if (args.action === 'list') {
+          if (args.keys || args.tags) return errText(new Error('list takes no keys and no tags: to list the tickets with a tag, use backlog_get with tag'));
+          return jsonText(await client.backlogTags(args.space === undefined ? undefined : await spaceRefText(client, args.space)));
+        }
+        if (!args.keys || !args.tags) return errText(new Error(`${args.action} needs keys and tags`));
+        if (args.space !== undefined) return errText(new Error('space goes with list only: name the tickets in keys'));
+        return jsonText(await client.backlogChangeTags({ keys: args.keys, [args.action]: args.tags }));
       } catch (e) {
         return errText(e);
       }

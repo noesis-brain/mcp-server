@@ -476,5 +476,11 @@ describe('the client', () => {
     globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ error: 'no', error_code: 'NEW_MESSAGES', details: { more: true } }), { status: 409 })) as typeof fetch;
     await expect(c.chatSend(7, { session_id: 's', body: 'x' })).rejects.toMatchObject({ status: 409, code: 'NEW_MESSAGES', details: { more: true }, message: 'no [NEW_MESSAGES] {"more":true}' });
     await expect(c.chatFile('s', 7, 5)).rejects.toMatchObject({ code: 'NEW_MESSAGES', message: 'no [NEW_MESSAGES]' });
+    // A refusal without a code has the code null, never undefined: `coord_chat` tells a server without the messenger by
+    // a 404 whose code is null. An older server answers so, and so does an answer that is not JSON.
+    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ error: 'Not found' }), { status: 404 })) as typeof fetch;
+    await expect(c.chatList('s')).rejects.toMatchObject({ status: 404, code: null, message: 'Not found' });
+    globalThis.fetch = vi.fn(async () => new Response('<html>Not Found</html>', { status: 404, statusText: 'Not Found' })) as typeof fetch;
+    await expect(c.chatList('s')).rejects.toMatchObject({ status: 404, code: null });
   });
 });

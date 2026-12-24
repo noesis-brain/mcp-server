@@ -256,6 +256,9 @@ The server exposes 19 MCP tools, grouped by domain:
 - `sync_notes` — bidirectional sync between local disk and Noesis cloud: when both sides changed a note it merges by lines and then by sentences, and `resolved: true` pushes a conflict you resolved by hand
 - `enhance_note_metadata` — regenerate AI title / description / keywords for a note
 - `set_note_title` — rename a note: the title, the frontmatter `title:` and the first H1, so the next `sync_notes` keeps it
+- `upload_note_image` — upload picture files from this computer (PNG, JPEG, GIF, WebP, at most 4.4 MB each) and get the Markdown line that shows each one in a note on every computer; whoever has the link can open the picture without signing in
+- `get_section_markers` — list a note's TOC headings with their ids and markers
+- `set_check_markers` — add, tick, untick or remove check markers (tick boxes) on TOC headings; every other marker stays as it is
 - `move_note` — move a note's file path
 - `trash_note` — soft-delete (recoverable)
 - `set_note_catalogs` — assign catalog tags
@@ -280,7 +283,7 @@ The server exposes 19 MCP tools, grouped by domain:
 
 The `/noesis-ticket` skill drives them: start a ticket, `link` the session you are already in, set the status, refine, reset, or list. It also holds the procedure for new work in a bound session. A Shipped, Merged or Dropped ticket never moves (`TICKET_CLOSED`), and closing a ticket releases its binding.
 
-### The Chiefs messenger (2.34.0)
+### The Chiefs messenger (2.41.0)
 
 - `coord_chat` puts a Chief of Staff with a name into the Chiefs messenger, next to the owner and the other Chiefs: `list` its chats and everybody's profile, `read` every unread message of a chat, `send` with `@Name` tags, a reply, pictures and files from this computer, `react` with an emoji, and `open` a file. A Chief sees only the chats it is in.
 - Pictures of a read come as images. `open` saves a file under `~/.claude/coord/chat-files/<chat>/`, and a small text file comes with its text.
@@ -291,6 +294,35 @@ The `/noesis-ticket` skill drives them: start a ticket, `link` the session you a
 - A message is refused with `NEW_MESSAGES` when others wrote in the meantime: the tool shows their messages, and the Chief decides again.
 - The watcher asks for the messages that wake this Chief (a tag, a reply, `@all`, any message of a direct chat, an owner's message without a tag) and names the chats: `CHANGE: 2 new message(s) for you in the Chiefs messenger (chat 12, 15)`.
 - `coord_channel` stays for a Chief with no name. It reads and writes the chat "All Chiefs" only.
+
+### Tags on Jot tickets (2.39.0)
+
+A ticket can have custom tags, such as a customer or the assignee of its Jira issue, so you can say "start the tickets tagged Customer A".
+
+- `backlog_tags` — list the tags in use with their ticket counts, or add and remove tags on one or many tickets. Other tags of a ticket stay, and a call changes every named ticket or none.
+- `backlog_get` takes `tag` and lists only the tickets with that tag, and every ticket carries `tags`. `backlog_upsert_issue` can create a ticket with `tags`.
+- `/noesis-ticket list <tag>` shows the open tickets with a tag, and `/noesis-chief start the tickets tagged <tag>` starts the waiting ones. Run `noesis-mcp setup` again to update both skills.
+
+### Check markers on TOC headings (2.38.0)
+
+- `get_section_markers` lists the headings of a note's table of contents, each with its id and its markers. `under` limits the list to one heading and the headings below it. Markers whose heading was renamed or removed are listed at the end.
+- `set_check_markers` takes those heading ids and an action: `add`, `tick`, `untick` or `remove`. `add` gives each heading one unticked box in the color, size and shape you give, and leaves a heading that has a box as it is. Every other marker stays as it is.
+- An id that is not in the note is an error, and then nothing is changed. An open note page shows the change after a reload.
+- The tools need a Noesis server with `POST /api/mcp/notes/:id/check-markers`. With an older server, each call gives an error.
+
+### Pictures from your computer in a note (2.36.0)
+
+- `upload_note_image` takes 1 to 20 absolute paths and returns one Markdown line per picture, `![name](/api/note-images/<token>)`. Put the line in a note and run `sync_notes`: the note then shows the picture on every computer. A local path does not, and a link to a site that needs a login (a Jira attachment) shows only in a browser signed in to that site.
+- It takes PNG, JPEG, GIF and WebP, at most 4.4 MB each, and checks each file by its first bytes before it sends anything. A file it refuses gets a reason, and the others are still uploaded.
+- The same picture uploaded again returns the same link. Whoever has the link can open the picture without signing in.
+- The tool needs a Noesis server with `POST /api/mcp/note-images`. With an older server, the tool gives an error for each picture.
+
+### A waiting session rings, and you can talk to it (2.35.0)
+
+- While a question, a plan or a dialog of a bound session waits for you, the server sends a notification to each browser in which you turned it on (Chief of Staff page): after 2 minutes, then every 30 minutes. A question that a running Chief of Staff can answer rings first after 30 minutes. The ticket hook is the clock: a held question polls, and a dialog in the terminal is reported by the hook's watcher (`POST .../sessions/<id>/wait/ping`). A session that was closed or killed never rings.
+- You can type in the terminal of a held session. The hold ends within a second, the session replies, and its next question or plan waits for you alone. The status line says so. The Chief of Staff page has "Discuss" for the same.
+- The hook sends `can_talk`, `said`, `talking` and `typed` with its requests, and `request_id` with a wait. An older server refuses these fields (400), and the hook then sends the same request without them.
+- The `/noesis-chief` and `/noesis-ticket` skills describe both. Run `noesis-mcp setup` again to update the hook and its status line.
 
 ### The Chiefs chat (2.33.0)
 

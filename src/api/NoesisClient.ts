@@ -168,6 +168,50 @@ export interface NoteTitleChange {
   unchanged: boolean;
 }
 
+/** A marker of a heading (TCK-1913). size, shape and checked are there for a check marker (kind checkbox) only. */
+export interface SectionMarker {
+  id: number;
+  kind: string;
+  color: string;
+  size?: string;
+  shape?: string;
+  checked?: boolean;
+}
+
+/** A heading of a note's table of contents, with its id and its markers. */
+export interface MarkedSection {
+  id: string;
+  level: number;
+  text: string;
+  markers: SectionMarker[];
+}
+
+/** The answer of GET /api/mcp/notes/:id/section-markers. */
+export interface SectionMarkersResult {
+  note: { id: number; title: string | null };
+  sections: MarkedSection[];
+  orphans: Array<{ id: string; markers: SectionMarker[] }>;
+}
+
+export type CheckMarkerAction = 'add' | 'tick' | 'untick' | 'remove';
+
+/** The body of POST /api/mcp/notes/:id/check-markers. */
+export interface CheckMarkersChange {
+  action: CheckMarkerAction;
+  sections: string[];
+  color?: string;
+  size?: string;
+  shape?: string;
+}
+
+/** The answer of POST /api/mcp/notes/:id/check-markers. */
+export interface CheckMarkersResult {
+  note_id: number;
+  action: CheckMarkerAction;
+  changed: Array<{ id: string; text: string | null }>;
+  unchanged: Array<{ id: string; text: string | null; reason: string }>;
+}
+
 /** What updateNoteMetadata reports: the server's error, or whether a suggested title was skipped. */
 export type MetadataUpdateResult =
   | { ok: true; titleSkipped: 'frontmatter' | null }
@@ -1119,6 +1163,16 @@ export class NoesisClient {
     return this.requestWithCode<{ note: NoteTitleChange }>('PUT', `/api/mcp/notes/${id}/title`, { title });
   }
 
+  /** The headings of a note with their ids and markers (TCK-1913). */
+  async getSectionMarkers(id: number): Promise<SectionMarkersResult> {
+    return this.requestWithCode<SectionMarkersResult>('GET', `/api/mcp/notes/${id}/section-markers`);
+  }
+
+  /** Add, tick, untick or remove the check markers of the named headings (TCK-1913). */
+  async setCheckMarkers(id: number, change: CheckMarkersChange): Promise<CheckMarkersResult> {
+    return this.requestWithCode<CheckMarkersResult>('POST', `/api/mcp/notes/${id}/check-markers`, change);
+  }
+
   /**
    * Update file metadata (file_size, hash) after pulling from cloud.
    * Phase32: prefer (root_id, relative_path); falls back to legacy file_path
@@ -1614,12 +1668,13 @@ export class NoesisClient {
 
   // ── Backlog v2 (loop surface /api/mcp/backlog) — thin passthroughs; semantics live server-side ──
 
-  async backlogList(params: { stage?: string; status?: string; q?: string; space?: string } = {}): Promise<any> {
+  async backlogList(params: { stage?: string; status?: string; q?: string; space?: string; tag?: string } = {}): Promise<any> {
     const qs = new URLSearchParams();
     if (params.stage) qs.set('stage', params.stage);
     if (params.status) qs.set('status', params.status);
     if (params.q) qs.set('q', params.q);
     if (params.space) qs.set('space', params.space);
+    if (params.tag !== undefined) qs.set('tag', params.tag);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return this.request('GET', `/api/mcp/backlog/issues${suffix}`);
   }
@@ -1736,16 +1791,38 @@ export class NoesisClient {
       },
       body: body ? JSON.stringify(body) : undefined,
     });
-    if (!response.ok) {
-      const errorBody = await response.json().catch(() => ({ error: 'Request failed' })) as {
-        error?: string; error_code?: string; details?: Record<string, unknown>;
-      };
-      const base = explainTokenError(response.status, errorBody, errorBody.error || `HTTP ${response.status}: ${response.statusText}`);
-      const code = errorBody.error_code ? ` [${errorBody.error_code}]` : '';
-      const details = errorBody.details ? ` ${JSON.stringify(errorBody.details)}` : '';
-      throw new NoesisApiError(`${base}${code}${details}`, response.status, errorBody.error_code ?? null, errorBody.details);
-    }
+    if (!response.ok) throw await this.errorWithCode(response);
     return response.json() as Promise<T>;
+  }
+
+  /** The error of a refused request: the server's message, its error_code and its details. */
+  private async errorWithCode(response: Response): Promise<NoesisApiError> {
+    const errorBody = await response.json().catch(() => ({})) as {
+      error?: string; error_code?: string; details?: Record<string, unknown>;
+    };
+    const base = explainTokenError(response.status, errorBody, errorBody.error || `HTTP ${response.status}: ${response.statusText}`);
+    const code = errorBody.error_code ? ` [${errorBody.error_code}]` : '';
+    const details = errorBody.details ? ` ${JSON.stringify(errorBody.details)}` : '';
+    return new NoesisApiError(`${base}${code}${details}`, response.status, errorBody.error_code ?? null, errorBody.details);
+  }
+
+  /**
+   * Upload one picture for a note (POST /api/mcp/note-images, TCK-1936), as multipart bytes. The
+   * name travels as a text field too: a multipart file name is not reliably UTF-8. Throws with the
+   * server's message.
+   */
+  async uploadNoteImage(bytes: Buffer, filename: string, mimeType: string): Promise<{ url: string; reused: boolean }> {
+    const form = new FormData();
+    form.append('filename', filename);
+    form.append('file', new Blob([new Uint8Array(bytes)], { type: mimeType }), 'image');
+    const response = await fetch(`${this.baseUrl}/api/mcp/note-images`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${this.apiToken}`, 'X-Client-OS': CLIENT_OS },
+      body: form,
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!response.ok) throw await this.errorWithCode(response);
+    return response.json() as Promise<{ url: string; reused: boolean }>;
   }
 
   async backlogBind(key: string, body: Record<string, unknown>): Promise<any> {
@@ -1781,6 +1858,16 @@ export class NoesisClient {
   /** TCK-1866: a ticket's components, the full list (any stage; no session needed). */
   async backlogSetComponents(key: string, components: string[]): Promise<any> {
     return this.requestWithCode('PUT', `/api/mcp/backlog/issues/${encodeURIComponent(key)}/components`, { components });
+  }
+
+  /** TCK-2095: every tag in use with its number of tickets; with `space`, only that Jot space. */
+  async backlogTags(space?: string): Promise<any> {
+    return this.requestWithCode('GET', `/api/mcp/backlog/tags${space === undefined ? '' : `?space=${encodeURIComponent(space)}`}`);
+  }
+
+  /** TCK-2095: adds tags to, and removes tags from, one or many tickets, all of them or none. */
+  async backlogChangeTags(body: { keys: string[]; add?: string[]; remove?: string[] }): Promise<any> {
+    return this.requestWithCode('POST', '/api/mcp/backlog/tags', body);
   }
 
   /** TCK-1866: links two of the user's tickets, both ways. TCK-1890: `first` names the ticket of the two that

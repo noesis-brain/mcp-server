@@ -998,7 +998,10 @@ describe('the /noesis-chief skill ships in this package (TCK-1890)', () => {
     expect(at('### 3b. Questions and plans that wait (TCK-1926)')).toBeLessThan(at('### 3c. After a ship: pull the main checkout (TCK-1926)'));
     expect(at('### 3c. After a ship: pull the main checkout (TCK-1926)')).toBeLessThan(at('### 4. Check each card before it is sent'));
     for (const rule of [
-      'For each request\nwith `route: "chief"`',
+      'For each request with `route: "chief"`, the oldest first:',
+      // TCK-2074: a session that the owner is talking with is the owner's, and the server rings the owner by itself.
+      'That next request has `route: "owner"` and `why_owner: "talking"`, so leave it to the owner',
+      'So never message the owner only because a session waits.',
       'You never send a plan back: only the owner does.',
       'Never answer a request with `route: "owner"`',
       'Tool permission prompts are never requests: they stay with the owner.',
@@ -1220,6 +1223,11 @@ describe('the scan watcher ships in this package (TCK-1890)', () => {
       "The watcher types nothing into any terminal (TCK-2000).",
       "It saves what it saw in `~/.claude/coord/watch-state.json`, so the watcher you start after each pass wakes you at\nonce for a change made while none ran.",
       "`priority`, `size`, `created_at`, `refined_text`, `refined_at`, `open_question_count`,",
+      // TCK-2095: a start request and a written pick rule may name a tag.
+      '`tags`, `components`. A Planning ticket with no session bound',
+      'A rule may name a tag ("start the tickets tagged Customer A first"): compare it with each ticket\'s `tags`, ignoring case (TCK-2095).',
+      'means the tickets with that tag (TCK-2095): add `tag: "Customer A"` to\n     both reads.',
+      'When no waiting ticket has it, name the tags in\n     use (`mcp__noesis__backlog_tags` with `action: "list"`), and start nothing.',
     ]) expect(template).toContain(sentence);
   });
 

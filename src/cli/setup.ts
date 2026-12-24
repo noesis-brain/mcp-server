@@ -468,7 +468,7 @@ const TICKET_HOOK_EVENTS: ReadonlyArray<{ event: string; matcher: string; hold?:
 ];
 const HOLD_ARG = '--hold';
 const HOLD_TIMEOUT_S = 3600;
-const HOLD_STATUS = 'Waiting for the Chief of Staff or the owner…';
+const HOLD_STATUS = 'Waiting for the Chief of Staff or you. Type here to talk to this session first…';
 /** The hook's per-computer switch. Missing means the hook does nothing at all; setup writes this
  *  default so an installed hook keeps working, and the owner lists repos in it for the checkpoint. */
 const TICKET_SWITCH_PATH = path.join(CLAUDE_DIR, 'noesis-ticket.json');

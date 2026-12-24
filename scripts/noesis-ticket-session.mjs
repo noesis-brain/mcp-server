@@ -83,11 +83,14 @@
 //     guard), COORD_INBOX=off (the inbox and the heartbeat).
 //   - the waits (TCK-1926): PermissionRequest reports what the session (or a subagent) waits for, with no decision,
 //     and the next event of the same actor, Stop, SessionEnd or a detached watcher of `claude agents --json` ends
-//     it, so the Chief view's "Needs you" lists it. Kill switch: COORD_WAITS=off.
+//     it, so the Chief view's "Needs you" lists it. While the dialog is open and the session's process lives, the
+//     watcher tells the server so, and the server rings the owner's browsers (TCK-2074). Kill switch: COORD_WAITS=off.
 //   - the requests (TCK-1926): `--hold`, from its own PreToolUse entry, holds a bound session's question or plan
 //     approval with no dialog until the Chief of Staff or the owner answers it on the Chief view, then applies the
 //     answer (a plan's through the PermissionRequest that follows). With no ticket bound, it holds only the hook's own
-//     Ticket question at plan approval or a commit (TCK-2000 AC12). Kill switch: COORD_REQUESTS=off.
+//     Ticket question at plan approval or a commit (TCK-2000 AC12). TCK-2074: the owner can also talk to a held
+//     session: text typed in its terminal, or written on the Chief view, ends the hold and goes to the session, which
+//     replies and asks again. Kill switch: COORD_REQUESTS=off.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1831,6 +1834,15 @@ const WAIT_POLL_MS = Number(process.env.COORD_WAIT_POLL_MS) || 2000;
 const WAIT_GRACE_MS = Number(process.env.COORD_WAIT_GRACE_MS) || 20 * 1000;
 // A dialog has no time limit: past this the watcher stops WITHOUT ending the wait (the next event or Stop does).
 const WAIT_MAX_MS = Number(process.env.COORD_WAIT_MAX_MS) || 12 * 60 * 60 * 1000;
+// TCK-2074: the watcher also tells the server that the session still waits, so the owner's browsers can ring. Every 15 s
+// while the first notification (at 2 minutes) is near, then once a minute.
+const WAIT_PING_MS = Number(process.env.COORD_WAIT_PING_MS) || 15 * 1000;
+const WAIT_PING_SLOW_MS = Number(process.env.COORD_WAIT_PING_MS) || 60 * 1000;
+const WAIT_PING_NEAR_MS = 3 * 60 * 1000;
+/** The watcher's timings, for the tests: the first notification, at 2 minutes, comes at most 15 s late. */
+export const PING_TIMES = { nearMs: WAIT_PING_NEAR_MS, fastMs: WAIT_PING_MS, slowMs: WAIT_PING_SLOW_MS };
+/** A dialog that opens this soon after a hold ended without an answer is that same question or plan. */
+const HELD_NOTE_MS = 60 * 1000;
 /** The characters the server refuses in a line (UNSAFE_TEXT_RE), removed rather than sent. */
 const UNSAFE_TEXT_ALL = new RegExp(UNSAFE_TEXT_RE.source, 'gu');
 const clean = (v, max) => oneLine(String(v ?? '').replace(/\s+/g, ' ').replace(UNSAFE_TEXT_ALL, ''), max);
@@ -1866,6 +1878,51 @@ function dropWait(sessionId) {
   }
 }
 
+/**
+ * The Claude Code process this hook runs for: CLAUDE_PID, which Claude Code sets for its hooks, else the parent
+ * (TCK-2074). The parent serves a hold, which it outlives. The detached watcher takes 0 (unknown) instead: on Windows its
+ * parent may be a shell that ends with the hook, and a live wait would look like a dead session's.
+ */
+export function claudePid(env = process.env, ppid = process.ppid) {
+  const raw = String(env.CLAUDE_PID ?? '');
+  return /^[1-9]\d{0,9}$/.test(raw) ? Number(raw) : ppid;
+}
+
+/** Whether a process still runs. One that may not be signalled does run. */
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return !e || e.code !== 'ESRCH';
+  }
+}
+
+/** The held question or plan that went back to the terminal (TCK-2074): its dialog, which opens at once, is the same wait. */
+const heldFile = (sessionId) => path.join(coordDir(), `${String(sessionId).replace(/[^A-Za-z0-9_-]/g, '')}.held.json`);
+
+function noteHeld(sessionId, id, kind) {
+  try {
+    fs.mkdirSync(coordDir(), { recursive: true });
+    fs.writeFileSync(heldFile(sessionId), JSON.stringify({ id, kind, at: Date.now() }));
+  } catch {
+    /* a read-only home: the dialog counts as a new wait */
+  }
+}
+
+/** The request that a dialog of this kind continues, read once; null when there is none. */
+function takeHeld(sessionId, kind) {
+  let h = null;
+  try {
+    h = JSON.parse(fs.readFileSync(heldFile(sessionId), 'utf8'));
+    fs.unlinkSync(heldFile(sessionId));
+  } catch {
+    if (!h) return null;
+  }
+  const age = Date.now() - (h && h.at);
+  return h && Number.isInteger(h.id) && h.kind === kind && age >= 0 && age < HELD_NOTE_MS ? h.id : null;
+}
+
 /** What the session waits for, as one line the owner reads. */
 export function waitOf(p) {
   const ti = p.tool_input && typeof p.tool_input === 'object' ? p.tool_input : {};
@@ -1886,7 +1943,7 @@ export function waitOf(p) {
 /** The watcher: this script again, detached, so the hook answers at once. */
 function spawnWatcher(sessionId, since, cwd) {
   try {
-    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--watch-wait', sessionId, since, cwd || ''], {
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--watch-wait', sessionId, since, cwd || '', String(claudePid(process.env, 0))], {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
@@ -1906,10 +1963,16 @@ async function reportWait(p, sw) {
   const cfg = loadConfig(p.cwd);
   if (!cfg) return;
   const agent = p.agent_id ? clean(p.agent_type || 'subagent', 100) || 'subagent' : null;
-  const res = await api(cfg, 'POST', `/api/mcp/coordination/sessions/${encodeURIComponent(sid)}/wait`, {
-    ...waitOf(p),
-    ...(agent ? { agent } : {}),
-  });
+  const report = { ...waitOf(p), ...(agent ? { agent } : {}) };
+  const send = (body) => api(cfg, 'POST', `/api/mcp/coordination/sessions/${encodeURIComponent(sid)}/wait`, body);
+  const held = agent ? null : takeHeld(sid, report.kind);
+  let res;
+  try {
+    res = await send(held ? { ...report, request_id: held } : report);
+  } catch (e) {
+    if (!held || !e || e.status !== 400) throw e;
+    res = await send(report); // a server older than TCK-2074 refuses the field: the wait is reported without it
+  }
   const since = res && res.session && res.session.waiting && res.session.waiting.since;
   if (typeof since !== 'string') return;
   writeWait(sid, { since, agent_id: p.agent_id ? String(p.agent_id) : null });
@@ -1933,15 +1996,21 @@ async function endWait(p) {
   if (event === 'Stop' || event === 'SessionEnd' || sameActor) await clearWait(p.session_id, w.since, p.cwd);
 }
 
+/** The call that lists the sessions. On Windows `claude` may be a .cmd shim, which only a shell starts (TCK-2074); its words are fixed. */
+export const agentsCommand = (platform = process.platform) =>
+  platform === 'win32' ? ['claude agents --json', [], true] : ['claude', ['agents', '--json'], false];
+
 /** This session in `claude agents --json`: { status, name }, null when it is not listed, undefined when unknown. */
 function agentOf(sessionId) {
   try {
     const custom = process.env.COORD_AGENTS_CMD; // tests: an executable that prints the list
-    const out = execFileSync(custom || 'claude', custom ? [] : ['agents', '--json'], {
+    const [cmd, args, shell] = agentsCommand();
+    const out = execFileSync(custom || cmd, custom ? [] : args, {
       encoding: 'utf8',
       timeout: 5000,
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
+      shell: custom ? false : shell,
     });
     const list = JSON.parse(out);
     if (!Array.isArray(list)) return undefined;
@@ -1954,41 +2023,61 @@ function agentOf(sessionId) {
 }
 
 /**
- * `--watch-wait <session> <since> [cwd]`: ends the wait when the session stops waiting. It has to see the session
- * listed; a session listed once and then gone has closed. It never ends a wait it cannot see (never listed, or
- * `claude agents` failing past the grace: the next event does), and past WAIT_MAX_MS it stops without ending it. It
- * also keeps the session's name for the heartbeat.
+ * Tells the server that this wait still stands (TCK-2074): a notification that is due rings now. 'ended' when the server
+ * has ended the wait, 'unknown' when it has no such route or session, else null.
  */
-async function watchWait(sessionId, since, cwd) {
+async function pingWait(cfg, sessionId, since) {
+  try {
+    const r = await api(cfg, 'POST', `/api/mcp/coordination/sessions/${encodeURIComponent(sessionId)}/wait/ping`, { since }, HOLD_CALL_MS);
+    return r && r.waiting === false ? 'ended' : null;
+  } catch (e) {
+    return e && e.status === 404 ? 'unknown' : null; // no answer: the next ping tries again
+  }
+}
+
+/**
+ * `--watch-wait <session> <since> [cwd] [pid]`: ends the wait when the session stops waiting, and rings the owner while
+ * it waits (TCK-2074). It has to see the session listed; a session listed once and then gone has closed, and so has one
+ * whose Claude Code process (`pid`) no longer runs. When it cannot see the session (never listed, or `claude agents`
+ * failing), it never ends the wait: it watches the process alone, and the next event ends the wait. Past WAIT_MAX_MS it
+ * stops without ending it. It also keeps the session's name for the heartbeat.
+ */
+async function watchWait(sessionId, since, cwd, pid) {
+  const cfg = loadConfig(cwd || undefined);
   const started = Date.now();
   let seenWaiting = false;
   let listed = false;
+  let pings = !!cfg;
+  let pingAt = 0; // the first one at once: a wait that continues a held question may be due now
   for (;;) {
     await sleep(WAIT_POLL_MS);
     const w = readWait(sessionId);
     if (!w || w.since !== since) return; // ended or replaced by the hook
     const elapsed = Date.now() - started;
     if (elapsed > WAIT_MAX_MS) return; // still waiting, or unknown: never ended by the clock
+    if (pid && !alive(pid)) break; // the session was closed or killed
     const me = agentOf(sessionId);
-    if (me === undefined) {
-      if (!listed && elapsed > WAIT_GRACE_MS) return; // `claude agents` keeps failing: it cannot tell
-      continue;
-    }
-    if (me === null) {
-      if (listed) break; // the session closed
-      if (elapsed > WAIT_GRACE_MS) return; // never listed: it cannot tell
-      continue;
-    }
-    listed = true;
-    if (me.name && fits(me.name, 100)) {
-      const st = readCoord(sessionId);
-      if (st.name !== me.name) writeCoord(sessionId, { ...st, name: me.name });
-    }
-    if (me.status === 'waiting') {
+    if (me) {
+      listed = true;
+      if (me.name && fits(me.name, 100)) {
+        const st = readCoord(sessionId);
+        if (st.name !== me.name) writeCoord(sessionId, { ...st, name: me.name });
+      }
+      if (me.status !== 'waiting') {
+        if (seenWaiting || elapsed > WAIT_GRACE_MS) break;
+        continue;
+      }
       seenWaiting = true;
-      continue;
+    } else {
+      if (me === null && listed) break; // the session closed
+      if (elapsed <= WAIT_GRACE_MS) continue; // it may be listed in a moment
+      if (!listed && !pid) return; // it cannot tell
     }
-    if (seenWaiting || elapsed > WAIT_GRACE_MS) break;
+    if (!pings || Date.now() < pingAt) continue;
+    const told = await pingWait(cfg, sessionId, since);
+    if (told === 'ended') return;
+    if (told === 'unknown') pings = false;
+    pingAt = Date.now() + (elapsed < WAIT_PING_NEAR_MS ? WAIT_PING_MS : WAIT_PING_SLOW_MS);
   }
   const w = readWait(sessionId);
   if (w && w.since === since) await clearWait(sessionId, since, cwd || undefined);
@@ -2045,7 +2134,7 @@ function takePlan(sessionId) {
   }
   dropPlan(sessionId);
   const age = Date.now() - (d && d.at);
-  return d && (d.plan === 'approve' || d.plan === 'send_back') && age >= 0 && age < PLAN_DECISION_MS ? d : null;
+  return d && (d.plan === 'approve' || d.plan === 'send_back' || d.plan === 'talk') && age >= 0 && age < PLAN_DECISION_MS ? d : null;
 }
 
 /** The session's mode outside plan mode, kept for an approved plan to return to. */
@@ -2061,9 +2150,9 @@ const buildMode = (sessionId) => {
   return BUILD_MODES.has(m) ? m : 'acceptEdits';
 };
 
-/** The end of the session's conversation, for the Chief: the owner's and Claude's text, never a tool's input or output. */
-export function transcriptTail(file) {
-  if (!file) return '';
+/** The last entries of a session's transcript, the oldest first; none when it cannot be read. */
+function transcriptEnd(file) {
+  if (!file) return [];
   let fd;
   try {
     const size = fs.statSync(file).size;
@@ -2073,28 +2162,15 @@ export function transcriptTail(file) {
     fs.readSync(fd, buf, 0, len, size - len);
     const lines = buf.toString('utf8').split('\n');
     if (size > len) lines.shift(); // cut in the middle
-    const parts = [];
-    for (const line of lines) {
-      let e;
+    return lines.flatMap((line) => {
       try {
-        e = JSON.parse(line);
+        return [JSON.parse(line)];
       } catch {
-        continue;
+        return [];
       }
-      const who = e && e.type === 'user' ? 'Owner' : e && e.type === 'assistant' ? 'Claude' : null;
-      if (!who || e.isMeta || e.isSidechain) continue;
-      const c = e.message && e.message.content;
-      const text =
-        typeof c === 'string'
-          ? c
-          : Array.isArray(c)
-            ? c.filter((b) => b && b.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n')
-            : '';
-      if (text.trim()) parts.push(`${who}: ${text.trim()}`);
-    }
-    return Array.from(parts.join('\n\n')).slice(-TAIL_MAX).join('');
+    });
   } catch {
-    return '';
+    return [];
   } finally {
     if (fd !== undefined) {
       try {
@@ -2106,16 +2182,202 @@ export function transcriptTail(file) {
   }
 }
 
+/** The end of the session's conversation, for the Chief: the owner's and Claude's text, never a tool's input or output. */
+export function transcriptTail(file) {
+  const parts = [];
+  for (const e of transcriptEnd(file)) {
+    const who = e && e.type === 'user' ? 'Owner' : e && e.type === 'assistant' ? 'Claude' : null;
+    if (!who || e.isMeta || e.isSidechain) continue;
+    const c = e.message && e.message.content;
+    const text =
+      typeof c === 'string'
+        ? c
+        : Array.isArray(c)
+          ? c.filter((b) => b && b.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n')
+          : '';
+    if (text.trim()) parts.push(`${who}: ${text.trim()}`);
+  }
+  return Array.from(parts.join('\n\n')).slice(-TAIL_MAX).join('');
+}
+
+// The owner's talk with a held session (TCK-2074). While `--hold` waits, Claude Code still runs this hook's
+// UserPromptSubmit when the owner types, but the session itself reads the text only after the hold. So the hold leaves a
+// note with an id of its own from its first moment (the status line invites the owner to type before the server has
+// answered), the UserPromptSubmit run answers it with the owner's text, and the hold ends at once.
+
+/** How often a hold looks for the owner's text. */
+const TYPED_POLL_MS = 200;
+/** After a hold took its note away, a UserPromptSubmit run that had read the note may still write its text for this long. */
+const TYPED_LAST_MS = 60;
+const OWNER_WORDS_MAX = 4000;
+const SAID_MAX = 4000;
+const talkFile = (sessionId, name) => path.join(coordDir(), `${String(sessionId).replace(/[^A-Za-z0-9_-]/g, '')}.${name}.json`);
+
+function writeNote(sessionId, name, note) {
+  try {
+    fs.mkdirSync(coordDir(), { recursive: true });
+    const file = talkFile(sessionId, name);
+    // Written beside and renamed: the other process never reads half a note.
+    fs.writeFileSync(`${file}.${process.pid}`, JSON.stringify(note));
+    fs.renameSync(`${file}.${process.pid}`, file);
+  } catch {
+    /* a read-only home: the owner's text is read after the hold, as before */
+  }
+}
+
+function readNote(sessionId, name) {
+  try {
+    return JSON.parse(fs.readFileSync(talkFile(sessionId, name), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function dropNote(sessionId, name) {
+  try {
+    fs.unlinkSync(talkFile(sessionId, name));
+  } catch {
+    /* none */
+  }
+}
+
+/** UserPromptSubmit: the owner typed to a session that is held. Files only, so it is done before any network call. */
+function noteOwnerWords(p) {
+  if (p.agent_id || !ownerTyped(p.prompt)) return;
+  const live = readNote(p.session_id, 'holding');
+  if (!live || typeof live.id !== 'string') return;
+  writeNote(p.session_id, 'typed', { id: live.id, text: Array.from(String(p.prompt).trim()).slice(0, OWNER_WORDS_MAX).join('') });
+}
+
+/**
+ * Watches for the owner's text to this hold: `found` resolves with it, `text` holds it, `look` reads now, `stop` ends the
+ * watch. From the moment the text is seen, the session's next request is the owner's, whatever ends this one (an answer,
+ * a failed release, Esc): the mark is written here, and it goes when the server has made a request with it.
+ */
+function ownerWords(sessionId, id) {
+  const w = { text: null, found: null, look: null, stop: null };
+  w.look = () => {
+    const note = w.text === null ? readNote(sessionId, 'typed') : null;
+    if (note && note.id === id && typeof note.text === 'string') { // else none, or the text to an earlier hold
+      w.text = note.text;
+      writeNote(sessionId, 'talking', { id });
+    }
+    return w.text;
+  };
+  w.found = new Promise((done) => {
+    const timer = setInterval(() => {
+      if (w.look() === null) return;
+      clearInterval(timer);
+      done(w.text);
+    }, TYPED_POLL_MS);
+    w.stop = () => clearInterval(timer);
+  });
+  return w;
+}
+
+/** The start of the refusal that only makes Claude Code write the reply down (askOnceMore). */
+const ONCE_MORE = '[chief] Ask the same thing once more.';
+
+/**
+ * Claude Code writes a message to the transcript only when its tool call ends (2.1.354; its documentation says that the
+ * file may lag). So the reply that a session writes to the owner in the same message as its next question is not there
+ * while this hook holds that question, and the owner on the Chief view would not see it. This refusal ends the call, the
+ * message is written, and the question that follows at once carries the reply. Only after words from the Chief view, only
+ * once, and never when the message is already there.
+ */
+function askOnceMore(p, kind) {
+  const talked = readNote(p.session_id, 'replying');
+  dropNote(p.session_id, 'replying');
+  if (!talked || typeof p.tool_use_id !== 'string') return null;
+  const written = transcriptEnd(p.transcript_path).some(
+    (e) => e && e.type === 'assistant' && Array.isArray(e.message && e.message.content) && e.message.content.some((b) => b && b.type === 'tool_use' && b.id === p.tool_use_id),
+  );
+  if (written) return null;
+  return pre({
+    permissionDecision: 'deny',
+    permissionDecisionReason: `${ONCE_MORE} Your reply to the owner is saved now, and the page shows it with your next ${kind === 'plan' ? 'plan' : 'question'}. Do not write the reply again: ${kind === 'plan' ? 'call ExitPlanMode again now with the same plan' : 'call AskUserQuestion again now with the same questions'}.`,
+  });
+}
+
+/** What the session wrote since the owner's last words or its last question or plan, for the owner on the Chief view. */
+export function saidSince(file) {
+  let said = [];
+  const asks = new Set();
+  const onceMore = (b) => (typeof b.content === 'string' ? b.content : JSON.stringify(b.content ?? '')).includes(ONCE_MORE);
+  for (const e of transcriptEnd(file)) {
+    if (!e || e.isMeta || e.isSidechain) continue;
+    const c = e.message && e.message.content;
+    const blocks = Array.isArray(c) ? c : [];
+    if (e.type === 'assistant') {
+      for (const b of blocks) {
+        if (b && b.type === 'text' && typeof b.text === 'string' && b.text.trim()) said.push(b.text.trim());
+        if (b && b.type === 'tool_use' && (b.name === 'AskUserQuestion' || b.name === 'ExitPlanMode')) asks.add(b.id);
+      }
+    } else if (e.type === 'user') {
+      const typed = typeof c === 'string' ? c : blocks.filter((b) => b && b.type === 'text').map((b) => b.text).join('\n');
+      if (ownerTyped(typed) || blocks.some((b) => b && b.type === 'tool_result' && asks.has(b.tool_use_id) && !onceMore(b))) said = [];
+    }
+  }
+  return Array.from(said.join('\n\n')).slice(-SAID_MAX).join('');
+}
+
+/** What the session reads when the owner writes to it instead of answering. `where`: 'terminal' or 'page'. */
+function talkReason(kind, where, text) {
+  const what = kind === 'plan' ? 'your plan' : 'your question';
+  const again = kind === 'plan' ? 'call ExitPlanMode again (with a changed plan when the talk changes it)' : 'ask your question again with AskUserQuestion (changed when the talk changes it)';
+  return [
+    `[chief] The owner wrote to you while ${what} waited, instead of answering it. ${kind === 'plan' ? 'The plan is not approved: stay in plan mode.' : 'The question has no answer yet.'} The owner wrote:`,
+    text,
+    where === 'page'
+      ? `Reply to the owner first, as normal text. The owner reads your reply on the Chief of Staff page, only together with your next question or plan. So do not end your turn: reply, then ${again} in the same turn.`
+      : `The same text also reaches you as the owner's next message: it is one message. Reply to it first, in this terminal. ${kind === 'plan' ? '' : 'When it already answers the question, go on with that answer. '}When you still need the answer, ${again}.`,
+    'That next question or plan waits for the owner alone, not for the Chief of Staff.',
+  ].join('\n');
+}
+
+/** The session does not get an answer but the owner's words: a question now, a plan by the PermissionRequest that follows. */
+function applyTalk(p, kind, id, where, text) {
+  const reason = talkReason(kind, where, text);
+  if (kind === 'question') return pre({ permissionDecision: 'deny', permissionDecisionReason: reason });
+  notePlan(p.session_id, { id, plan: 'talk', note: reason, by: 'owner' });
+  return null;
+}
+
 /** The request this process holds: released on Esc (SIGTERM). */
 let holding = null;
+/** The watch for the owner's text to this process's hold (TCK-2074). */
+let watching = null;
 /** The release in flight: the process waits for it before it exits, whichever path gets there first. */
 let releasing = null;
 
 function releaseHeld() {
   const h = holding;
   holding = null;
-  if (h) releasing = api(h.cfg, 'POST', `/api/mcp/coordination/requests/${h.id}/release`, { session_id: h.sid }).catch(() => null);
+  // A last look, also without a request yet: the owner may have typed just before Esc or the time limit.
+  const typed = watching !== null && watching.look() !== null;
+  if (h) {
+    dropNote(h.sid, 'holding');
+    if (typed) releaseTyped(h);
+    else releasing = api(h.cfg, 'POST', `/api/mcp/coordination/requests/${h.id}/release`, { session_id: h.sid }).catch(() => null);
+  }
   return releasing || Promise.resolve(null);
+}
+
+/** Releases the request because the owner typed (TCK-2074). False when it had already ended, else true. */
+async function releaseTyped(h) {
+  const send = (body) => api(h.cfg, 'POST', `/api/mcp/coordination/requests/${h.id}/release`, body, HOLD_CALL_MS);
+  const release = async () => {
+    try {
+      const r = await send({ session_id: h.sid, typed: true });
+      return !(r && r.released === false);
+    } catch (e) {
+      // A server older than TCK-2074 refuses the field.
+      if (e && e.status === 400) await send({ session_id: h.sid }).catch(() => null);
+      return true;
+    }
+  };
+  releasing = release(); // Esc right after typing: the process still sends it before it exits
+  return releasing;
 }
 
 /** Who answered, for the session. */
@@ -2126,9 +2388,17 @@ function answeredBy(kind, cur) {
   return `[chief] The Chief of Staff answered ${what} for the owner${call}.`;
 }
 
-/** An answered request, applied: a question now; a plan by the PermissionRequest that follows. */
-function applyAnswer(p, kind, cur) {
+/**
+ * An answered request, applied: a question now; a plan by the PermissionRequest that follows. TCK-2074: or the owner's
+ * words from the Chief view. `typed`: what the owner typed at the same moment; the answer stands, and the session reads
+ * the words too.
+ */
+function applyAnswer(p, kind, cur, typed = null) {
   const a = cur.answer && typeof cur.answer === 'object' ? cur.answer : {};
+  if (typeof a.talk === 'string') {
+    writeNote(p.session_id, 'replying', { id: cur.id });
+    return applyTalk(p, kind, cur.id, 'page', typed ? `${a.talk}\n\n(At the same moment, in the terminal:)\n${typed}` : a.talk);
+  }
   const ti = p.tool_input && typeof p.tool_input === 'object' ? p.tool_input : {};
   if (kind === 'question') {
     if (!a.answers || typeof a.answers !== 'object') return null;
@@ -2138,20 +2408,30 @@ function applyAnswer(p, kind, cur) {
     return pre({
       permissionDecision: 'allow',
       updatedInput: { ...ti, answers: a.answers, ...(notes.length ? { annotations } : {}) },
-      additionalContext: [answeredBy(kind, cur), ...notes.map(([q, n]) => `Note on "${oneLine(q, 120)}": ${n}`)].join('\n'),
+      additionalContext: [
+        answeredBy(kind, cur),
+        ...notes.map(([q, n]) => `Note on "${oneLine(q, 120)}": ${n}`),
+        ...(typed ? [typedToo(typed)] : []),
+      ].join('\n'),
     });
   }
   if (a.plan !== 'approve' && a.plan !== 'send_back') return null;
+  notePlan(p.session_id, { id: cur.id, plan: a.plan, note: typeof a.note === 'string' ? a.note : '', by: cur.answered_by });
+  return typed ? pre({ additionalContext: typedToo(typed) }) : null; // no decision here: it comes with the PermissionRequest
+}
+
+/** The owner's typed text beside an answer that came first. */
+const typedToo = (typed) =>
+  `At the same moment the owner typed to you in this terminal. Read it before you act on the answer; when the two differ, the owner's words win:\n${typed}`;
+
+/** A held plan's decision, for the PermissionRequest that follows at once. */
+function notePlan(sessionId, decision) {
   try {
     fs.mkdirSync(coordDir(), { recursive: true });
-    fs.writeFileSync(
-      planFile(p.session_id),
-      JSON.stringify({ id: cur.id, plan: a.plan, note: typeof a.note === 'string' ? a.note : '', by: cur.answered_by, at: Date.now() }),
-    );
+    fs.writeFileSync(planFile(sessionId), JSON.stringify({ ...decision, at: Date.now() }));
   } catch {
     /* no file: the dialog shows, and the owner answers in the terminal */
   }
-  return null;
 }
 
 /** PermissionRequest on ExitPlanMode right after a held plan was answered. */
@@ -2160,7 +2440,7 @@ function planDecision(p, d) {
   const decision =
     d.plan === 'approve'
       ? { behavior: 'allow', updatedInput: ti, updatedPermissions: [{ type: 'setMode', mode: buildMode(p.session_id), destination: 'session' }] }
-      : { behavior: 'deny', message: `The owner sent this plan back on the Chief of Staff page: ${d.note || 'revise it'}` };
+      : { behavior: 'deny', message: d.plan === 'talk' ? d.note : `The owner sent this plan back on the Chief of Staff page: ${d.note || 'revise it'}` };
   return { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision } };
 }
 
@@ -2179,52 +2459,117 @@ export async function hold(p) {
   if (!openEntry(entry) && !ticketMoment) return null;
   const cfg = loadConfig(p.cwd);
   if (!cfg) return null;
+  const again = askOnceMore(p, kind);
+  if (again) return again;
   if (kind === 'plan') dropPlan(sid); // an older decision never applies to this plan
   const tail = transcriptTail(p.transcript_path);
+  const ask = {
+    session_id: sid,
+    ...(ticketMoment ? { ticket_moment: ticketMoment } : { ticket: entry.key }),
+    kind,
+    ...(kind === 'question' ? { questions: ti.questions } : { plan: String(ti.plan || '') }),
+    ...(tail ? { tail } : {}),
+  };
+  // TCK-2074: this hook can hand over the owner's words; what the session said; and whether the owner typed to it during
+  // its last question or plan, which the server may not know (its release failed, or the Chief's answer came first).
+  const said = saidSince(p.transcript_path);
+  const talking = readNote(sid, 'talking') !== null;
+  const talk = { can_talk: true, ...(said ? { said } : {}), ...(talking ? { talking: true } : {}) };
+  const holdId = `${process.pid}-${Date.now()}`; // its own, so a text left over from an earlier hold is never taken
+  writeNote(sid, 'holding', { id: holdId });
+  const words = ownerWords(sid, holdId);
+  watching = words;
+  try {
+    return await holdRequest({ p, kind, sid, cfg, ask, talk, words });
+  } finally {
+    watching = null;
+    words.stop();
+    dropNote(sid, 'holding');
+    dropNote(sid, 'typed');
+  }
+}
+
+/** Creates the request and waits for its end: an answer, the owner's words, the terminal's dialog or a dead session. */
+async function holdRequest({ p, kind, sid, cfg, ask, talk, words }) {
   let created = null;
   try {
-    created = await api(cfg, 'POST', '/api/mcp/coordination/requests', {
-      session_id: sid,
-      ...(ticketMoment ? { ticket_moment: ticketMoment } : { ticket: entry.key }),
-      kind,
-      ...(kind === 'question' ? { questions: ti.questions } : { plan: String(ti.plan || '') }),
-      ...(tail ? { tail } : {}),
-    }, HOLD_CALL_MS);
+    const send = (body) => api(cfg, 'POST', '/api/mcp/coordination/requests', body, HOLD_CALL_MS);
+    created = await send({ ...ask, ...talk }).catch((e) => {
+      if (e && e.status === 400) return send(ask); // a server older than TCK-2074 refuses the fields
+      throw e;
+    });
   } catch {
     return null;
   }
   const id = created && created.request && created.request.id;
   if (!Number.isInteger(id)) return null; // no request: the dialog, as before
+  if (talk.talking && words.look() === null) dropNote(sid, 'talking'); // the server has it now; a text typed since then marks the next one
   holding = { cfg, id, sid };
+  const session = claudePid();
+  const poll = () => api(cfg, 'POST', `/api/mcp/coordination/requests/${id}/poll`, { session_id: sid }, HOLD_CALL_MS).then((r) => r.request);
+  /** The session gets the owner's typed text. */
+  const talked = () => applyTalk(p, kind, id, 'terminal', words.text);
+  /** With no answer the dialog opens now, and it is the same wait. A text typed in the last moment comes first. */
+  const toTerminal = () => {
+    if (words.look() !== null) return talked();
+    noteHeld(sid, id, kind);
+    return null;
+  };
+  /** The request has ended. The answer stands, also when the owner typed at the same moment: the session reads both. */
+  const ended = async (cur) => {
+    // The owner may be typing now: take the note away, then look once more. So the text is either here, or it is a
+    // normal message after the hold.
+    dropNote(sid, 'holding');
+    await sleep(TYPED_LAST_MS);
+    if (cur.status !== 'answered') return toTerminal();
+    return applyAnswer(p, kind, cur, words.look());
+  };
+
   const started = Date.now();
   let lastReply = started;
   while (holding) {
-    await sleep(HOLD_POLL_MS);
+    await Promise.race([sleep(HOLD_POLL_MS), words.found]);
     if (!holding) return null;
-    if (Date.now() - started > HOLD_MAX_MS) {
+    if (words.text !== null) {
+      const h = holding;
+      holding = null;
+      if (await releaseTyped(h)) return talked();
+      const cur = await poll().catch(() => null); // it had ended already
+      return cur && cur.status === 'answered' ? ended(cur) : talked();
+    }
+    // A session that was killed waits for nothing. Its hold is a process of its own: it would keep polling, and ring the
+    // owner for up to an hour.
+    if (!alive(session)) {
       await releaseHeld();
       return null;
     }
+    if (Date.now() - started > HOLD_MAX_MS) {
+      await releaseHeld();
+      return toTerminal();
+    }
     let cur = null;
     try {
-      cur = (await api(cfg, 'POST', `/api/mcp/coordination/requests/${id}/poll`, { session_id: sid }, HOLD_CALL_MS)).request;
+      const reply = poll();
+      reply.catch(() => null); // left behind when the owner types first
+      cur = await Promise.race([reply, words.found.then(() => null)]);
     } catch (e) {
       if (e && e.status === 404) {
         holding = null;
-        return null;
+        return toTerminal();
       }
     }
+    if (!holding) return null;
     if (!cur || typeof cur.status !== 'string') {
-      if (Date.now() - lastReply > HOLD_LOST_MS) {
+      if (words.text === null && Date.now() - lastReply > HOLD_LOST_MS) {
         await releaseHeld();
-        return null;
+        return toTerminal();
       }
-      continue;
+      continue; // the owner's words end the hold at the top of the loop
     }
     lastReply = Date.now();
     if (cur.status === 'open') continue;
     holding = null;
-    return cur.status === 'answered' ? applyAnswer(p, kind, cur) : null;
+    return ended(cur);
   }
   return null;
 }
@@ -2235,6 +2580,8 @@ export async function decide(p) {
   const sw = loadSwitch();
   if (!sw) return null; // off on this computer
   const event = p.hook_event_name;
+  // TCK-2074: before anything that takes time, because a hold waits for these words.
+  if (event === 'UserPromptSubmit') noteOwnerWords(p);
   // The waits (TCK-1926) cover subagents too; everything below is the session's own.
   if (event === 'PermissionRequest') {
     // A held plan that was just answered: approve it in its build mode, or send it back.
@@ -2536,7 +2883,7 @@ if (isMain && process.argv.includes('--trailer-key')) {
     process.exit(0);
   });
 } else if (isMain && process.argv[2] === '--watch-wait') {
-  watchWait(String(process.argv[3] || ''), String(process.argv[4] || ''), process.argv[5] || '')
+  watchWait(String(process.argv[3] || ''), String(process.argv[4] || ''), process.argv[5] || '', Number(process.argv[6]) || 0)
     .catch(() => null)
     .finally(() => process.exit(0));
 } else if (isMain) {
