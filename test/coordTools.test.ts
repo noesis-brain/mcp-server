@@ -851,8 +851,8 @@ describe('the incident replay ships in this package', () => {
 describe('the scanner moved into this package', () => {
   // The selftest builds throwaway git repos and runs about 22 scans. Each scan calls lsof once for every process of
   // this computer that listens on a port, so the time grows with the dev stacks that run here, and with the load.
-  // Measured on 2026-12-24 (TCK-2069): the selftest alone took 127 s and 128 s with 63 listening processes, and this
-  // whole file took 119 s and 173 s with 65 and 64. The two limits guard against a hang. They are no speed check.
+  // Measured on 2026-12-24 (TCK-2069): the selftest alone took 127 s and 128 s, and this whole file took 119 s and
+  // 173 s with 65 and 64 listening processes. The two limits guard against a hang. They are no speed check.
   it('scripts/coord-scan.mjs passes its own selftest from here', { timeout: 630_000 }, () => {
     const r = spawnSync(process.execPath, [path.join(__dirname, '..', 'scripts', 'coord-scan.mjs'), '--selftest'], { encoding: 'utf8', timeout: 600_000 });
     expect(r.status, `${r.stdout}\n${r.stderr}`.slice(-2000)).toBe(0);
