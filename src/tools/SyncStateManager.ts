@@ -18,6 +18,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { safeNotePath } from './safeNotePath.js';
 
 interface SyncEntryV2 {
   hash: string;
@@ -109,6 +110,19 @@ export class SyncStateManager {
       normalized = normalized[0].toLowerCase() + normalized.slice(1);
     }
     return normalized;
+  }
+
+  /**
+   * The file of a baseline or conflict copy, or undefined for a key that the path rule refuses
+   * (TCK-2073). A key comes from a note path of the server or from the state file on disk, so a
+   * refused key is never written, read or removed.
+   */
+  private copyPath(dir: string, key: string): string | undefined {
+    try {
+      return safeNotePath(dir, key);
+    } catch {
+      return undefined;
+    }
   }
 
   constructor(rootPath: string) {
@@ -229,7 +243,8 @@ export class SyncStateManager {
   setConflictCloud(relativePath: string, hash: string, content: string): void {
     if (!this.state) this.state = { version: 2, entries: {} };
     const key = this.normalizeKey(relativePath);
-    const filePath = path.join(this.conflictDir, key);
+    const filePath = this.copyPath(this.conflictDir, key);
+    if (!filePath) return;
     try {
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
       fs.writeFileSync(filePath, content, 'utf-8');
@@ -248,7 +263,9 @@ export class SyncStateManager {
     const hash = this.state?.conflicts?.[key];
     if (hash === undefined) return undefined;
     try {
-      return { hash, content: fs.readFileSync(path.join(this.conflictDir, key), 'utf-8') };
+      const filePath = this.copyPath(this.conflictDir, key);
+      if (!filePath) return undefined;
+      return { hash, content: fs.readFileSync(filePath, 'utf-8') };
     } catch {
       return undefined;
     }
@@ -263,8 +280,8 @@ export class SyncStateManager {
       this.dirty = true;
     }
     try {
-      const filePath = path.join(this.conflictDir, key);
-      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      const filePath = this.copyPath(this.conflictDir, key);
+      if (filePath && fs.existsSync(filePath)) fs.unlinkSync(filePath);
     } catch {
       // Best-effort cleanup
     }
@@ -273,9 +290,9 @@ export class SyncStateManager {
   /** Read baseline content from disk. Returns undefined for v1-upgraded entries (no file). */
   getBaselineContent(relativePath: string): string | undefined {
     const key = this.normalizeKey(relativePath);
-    const filePath = path.join(this.baselineDir, key);
+    const filePath = this.copyPath(this.baselineDir, key);
     try {
-      if (fs.existsSync(filePath)) return fs.readFileSync(filePath, 'utf-8');
+      if (filePath && fs.existsSync(filePath)) return fs.readFileSync(filePath, 'utf-8');
     } catch {
       // Baseline content is best-effort; tier C will fall back to two-way merge.
     }
@@ -289,7 +306,8 @@ export class SyncStateManager {
 
   private writeBaselineContent(relativePath: string, content: string): void {
     const key = this.normalizeKey(relativePath);
-    const filePath = path.join(this.baselineDir, key);
+    const filePath = this.copyPath(this.baselineDir, key);
+    if (!filePath) return;
     try {
       const dir = path.dirname(filePath);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -302,9 +320,9 @@ export class SyncStateManager {
 
   private removeBaselineContent(relativePath: string): void {
     const key = this.normalizeKey(relativePath);
-    const filePath = path.join(this.baselineDir, key);
+    const filePath = this.copyPath(this.baselineDir, key);
     try {
-      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      if (filePath && fs.existsSync(filePath)) fs.unlinkSync(filePath);
     } catch {
       // Best-effort cleanup
     }

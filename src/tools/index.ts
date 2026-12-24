@@ -14,6 +14,7 @@ import { formatRootsList } from '../resolve/rootsFormat.js';
 import type { SyncResult, SyncStatus, BidirectionalSyncResult } from '../types/index.js';
 import { initEmbeddingService, generateEmbedding, generateEmbeddingsBatch } from '../services/embedding.js';
 import { SyncStateManager, determineSyncDirection, type BaselineMeta } from './SyncStateManager.js';
+import { safeNotePath, unsafeNotePathReason, notePathProblemBelow } from './safeNotePath.js';
 import { currentSessionRef, upsertSessionFrontmatter, type ClaudeSessionRef } from './claudeSessions.js';
 import { buildIndex, matchSessions } from './sessionIndex.js';
 import { registerNaviTools } from './navis.js';
@@ -46,6 +47,12 @@ function normalizePath(p: string): string {
     normalized = normalized[0].toLowerCase() + normalized.slice(1);
   }
   return normalized;
+}
+
+/** The summary line for the notes whose path was refused (TCK-2073), or nothing. */
+function unsafeSkippedLine(details: Array<{ action: string }>): string {
+  const count = details.filter(d => d.action === 'skipped_unsafe').length;
+  return count > 0 ? `- ⏭️ Skipped (unsafe path): ${count}\n` : '';
 }
 
 // ============================================
@@ -1057,7 +1064,16 @@ export function registerTools(server: McpServer, services: ToolServices): void {
         for (const [rootName, rootNotes] of notesByRoot) {
           report += `**${rootName}** (${rootNotes.length} notes):\n`;
           for (const note of rootNotes.slice(0, 10)) {
-            const filePath = path.join(destPath, note.relative_path);
+            // TCK-2073: a path that would leave the destination is named, and no file is checked for it.
+            let filePath: string;
+            try {
+              filePath = safeNotePath(destPath, note.relative_path);
+            } catch (err) {
+              const reason = unsafeNotePathReason(err);
+              if (reason === undefined) throw err;
+              report += `  ⏭️ SKIP (unsafe path: ${reason}): ${note.relative_path}\n`;
+              continue;
+            }
             const exists = fs.existsSync(filePath);
             const action = exists ? (overwrite ? '⚠️ OVERWRITE' : '⏭️ SKIP') : '✅ CREATE';
             report += `  ${action}: ${note.relative_path}\n`;
@@ -1086,12 +1102,22 @@ export function registerTools(server: McpServer, services: ToolServices): void {
         created: 0,
         skipped: 0,
         overwritten: 0,
+        unsafe: [] as string[],
         errors: [] as string[]
       };
 
       for (const note of notes) {
         try {
-          const filePath = path.join(destPath, note.relative_path);
+          // TCK-2073: the one join of the destination with the note's path.
+          let filePath: string;
+          try {
+            filePath = safeNotePath(destPath, note.relative_path);
+          } catch (err) {
+            const reason = unsafeNotePathReason(err);
+            if (reason === undefined) throw err;
+            results.unsafe.push(`${note.relative_path} (unsafe path: ${reason})`);
+            continue;
+          }
           const fileDir = path.dirname(filePath);
 
           // Check if file exists
@@ -1130,6 +1156,16 @@ export function registerTools(server: McpServer, services: ToolServices): void {
 
       if (results.skipped > 0) {
         message += `⏭️ Skipped: ${results.skipped} existing files\n`;
+      }
+
+      if (results.unsafe.length > 0) {
+        message += `⏭️ Skipped (unsafe path): ${results.unsafe.length}\n`;
+        for (const line of results.unsafe.slice(0, 20)) {
+          message += `  - ${line}\n`;
+        }
+        if (results.unsafe.length > 20) {
+          message += `  ... and ${results.unsafe.length - 20} more\n`;
+        }
       }
 
       if (results.errors.length > 0) {
@@ -1266,14 +1302,30 @@ export function registerTools(server: McpServer, services: ToolServices): void {
       }
 
       const rows: string[] = [];
+      const row = (note: EditedOnlineNote, local: string) =>
+        `- **${note.title || note.relative_path}** [ID: ${note.id}]\n` +
+        `  File: ${note.relative_path}\n` +
+        `  Edited online: ${new Date(note.edited_online_at).toLocaleString()}\n` +
+        `  Local: ${local}`;
       let safeToPull = 0;
+      let unsafeCount = 0;
       for (const [rootPath, notes] of byRoot) {
         // Load baseline state once for this root
         const syncManager = new SyncStateManager(rootPath);
         syncManager.load();
 
         for (const note of notes) {
-          const localFilePath = path.join(rootPath, note.relative_path);
+          // TCK-2073: a path that would leave the notes folder is listed, and no file is read for it.
+          let localFilePath: string;
+          try {
+            localFilePath = safeNotePath(rootPath, note.relative_path);
+          } catch (err) {
+            const reason = unsafeNotePathReason(err);
+            if (reason === undefined) throw err;
+            unsafeCount++;
+            rows.push(row(note, `skipped: unsafe path (${reason})`));
+            continue;
+          }
 
           let localStatus: 'unchanged' | 'also_modified' | 'not_on_disk';
           if (!fs.existsSync(localFilePath)) {
@@ -1297,14 +1349,7 @@ export function registerTools(server: McpServer, services: ToolServices): void {
                             : localStatus === 'also_modified' ? '⚡ will conflict-cascade'
                             : '? not on disk';
 
-          const editedAt = new Date(note.edited_online_at).toLocaleString();
-          const title = note.title || note.relative_path;
-          rows.push(
-            `- **${title}** [ID: ${note.id}]\n` +
-            `  File: ${note.relative_path}\n` +
-            `  Edited online: ${editedAt}\n` +
-            `  Local: ${statusLabel}`
-          );
+          rows.push(row(note, statusLabel));
         }
       }
 
@@ -1314,7 +1359,7 @@ export function registerTools(server: McpServer, services: ToolServices): void {
       return {
         content: [{
           type: 'text',
-          text: `**${count} ${noun} with pending online edits** (${safeToPull} safe to pull, ${count - safeToPull} will conflict-cascade):\n\n` +
+          text: `**${count} ${noun} with pending online edits** (${safeToPull} safe to pull, ${count - safeToPull - unsafeCount} will conflict-cascade${unsafeCount > 0 ? `, ${unsafeCount} skipped: unsafe path` : ''}):\n\n` +
                 rows.join('\n\n') +
                 '\n\n**Next step:** Run `sync_notes` with the file paths (absolute) to pull. Safe notes pull automatically; others run the conflict cascade (Tier A → B → C).'
         }]
@@ -1609,6 +1654,18 @@ export function registerTools(server: McpServer, services: ToolServices): void {
           const localFile = localMap.get(relativePath);
           const cloudNote = cloudMap.get(relativePath);
 
+          // TCK-2073: the one join of this root with the note's path. A path that would leave the
+          // folder is listed as skipped with its reason, and the other notes continue.
+          let localPath: string;
+          try {
+            localPath = safeNotePath(syncRoot.path, relativePath);
+          } catch (err) {
+            const reason = unsafeNotePathReason(err);
+            if (reason === undefined) throw err;
+            result.details.push({ file: relativePath, action: 'skipped_unsafe', reason: `unsafe path: ${reason}` });
+            continue;
+          }
+
           try {
             if (localFile && !cloudNote) {
               // LOCAL ONLY: Push to cloud (create)
@@ -1618,7 +1675,7 @@ export function registerTools(server: McpServer, services: ToolServices): void {
               } else {
                 const metadata = parseYamlFrontmatter(localFile.content);
                 const s = stampForPush(
-                  localFile.path || path.join(syncRoot.path, relativePath),
+                  localFile.path || localPath,
                   localFile.content, localFile.hash || '', localFile.size, localFile.mtime,
                   sessionRef, dryRun
                 );
@@ -1637,7 +1694,6 @@ export function registerTools(server: McpServer, services: ToolServices): void {
               // absent from localMap while a file DOES exist on disk. H4 (F4):
               // never blind-overwrite such a file. Check the real disk state
               // first; only a genuinely-absent file is a pure cloud-create.
-              const localPath = path.join(syncRoot.path, relativePath);
               const existsOnDisk = fs.existsSync(localPath);
               const diskContent = existsOnDisk ? fs.readFileSync(localPath, 'utf-8') : null;
               const diskDiffers = diskContent != null && NoesisClient.computeHash(diskContent) !== cloudNote.hash;
@@ -1700,7 +1756,6 @@ export function registerTools(server: McpServer, services: ToolServices): void {
                     (cloudKw.length > 0 && JSON.stringify(cloudKw.sort()) !== JSON.stringify((localMetadata.keywords || []).sort()));
 
                   if (metadataDiffers) {
-                    const localPath = path.join(syncRoot.path, relativePath);
                     const updatedContent = updateFrontmatter(localFile.content, {
                       title: cloudNote.title || undefined,
                       description: cloudNote.description || undefined,
@@ -1715,7 +1770,6 @@ export function registerTools(server: McpServer, services: ToolServices): void {
 
                 // Hashes match but cloud still has edited_online_at set — clear the stale flag
                 if (!dryRun && cloudNote.edited_online_at) {
-                  const localPath = path.join(syncRoot.path, relativePath);
                   const stats = fs.statSync(localPath);
                   await client.updateFileMetadata(normalizePath(localPath), stats.size, localFile.hash!);
                 }
@@ -1746,7 +1800,7 @@ export function registerTools(server: McpServer, services: ToolServices): void {
                 if (direction === 'conflict') {
                   await runConflictCascade({
                     relativePath,
-                    localPath: path.join(syncRoot.path, relativePath),
+                    localPath,
                     localContent: localFile.content,
                     cloudNote: {
                       id: cloudNote.id,
@@ -1792,7 +1846,6 @@ export function registerTools(server: McpServer, services: ToolServices): void {
                       result.errors.push(`Skipped push for ${relativePath}: merge would drop ${lost}% of content (${localFile.content.length}->${enrichedContent.length} bytes). Left unchanged to avoid data loss.`);
                     } else {
                       const enrichedHash = NoesisClient.computeHash(enrichedContent);
-                      const localPath = path.join(syncRoot.path, relativePath);
                       // Stamp AFTER updateFrontmatter — see the per-file branch for why.
                       const s = stampForPush(localPath, enrichedContent, enrichedHash, localFile.size, localFile.mtime, sessionRef, dryRun);
                       const mergedFile: LocalFile = {
@@ -1821,7 +1874,6 @@ export function registerTools(server: McpServer, services: ToolServices): void {
                     result.details.push({ file: relativePath, action: 'pulled_update' });
                     result.pulled.updated++;
                   } else {
-                    const localPath = path.join(syncRoot.path, relativePath);
                     fs.writeFileSync(localPath, cloudNote.content, 'utf-8');
                     // Update DB file_size to match actual written file (may differ due to line endings)
                     const stats = fs.statSync(localPath);
@@ -1885,6 +1937,7 @@ export function registerTools(server: McpServer, services: ToolServices): void {
       message += `- ⬆️ Pushed to cloud: ${totalPushed} (${result.pushed.created} new, ${result.pushed.updated} updated)\n`;
       message += `- ⬇️ Pulled from cloud: ${totalPulled} (${result.pulled.created} new, ${result.pulled.updated} updated)\n`;
       message += `- ⏭️ Skipped: ${result.skipped} (unchanged)\n`;
+      message += unsafeSkippedLine(result.details);
 
       if (result.conflicts.length > 0) {
         message += `- ⚠️ Conflicts: ${result.conflicts.length} (manual resolution needed)\n`;
@@ -2525,6 +2578,22 @@ export function registerTools(server: McpServer, services: ToolServices): void {
         oldRootName = oldRoot?.name;
       }
 
+      // TCK-2073: move_file renames a file on disk. The current path comes from the server, so both
+      // paths must be note files below a notes folder of this computer. The check runs before the
+      // server is changed, so a refusal changes nothing.
+      if (move_file) {
+        const noteFolders = (await client.getRootsForSync()).map(r => normalizePath(expandHome(r.path)));
+        for (const [label, candidate] of [['current', oldPath], ['new', new_path]] as const) {
+          const problem = notePathProblemBelow(noteFolders, normalizePath(expandHome(candidate)));
+          if (problem) {
+            return {
+              content: [{ type: 'text', text: `Refused to move the file on disk: the ${label} path "${candidate}" is unsafe (${problem}). Nothing was changed.` }],
+              isError: true
+            };
+          }
+        }
+      }
+
       // 2. Update DB first — if this fails, no filesystem changes were made
       const moveResult = await client.moveNote(note_id, new_path, { newRootName: new_root_name });
       if (!moveResult) {
@@ -2597,7 +2666,9 @@ export function registerTools(server: McpServer, services: ToolServices): void {
           newMgr.load();
           // Compute hash from file content if available (expandHome for the vault tilde path — H5)
           const filePath = normalizePath(expandHome(new_path));
-          if (fs.existsSync(filePath)) {
+          // TCK-2073: the file is read only when it is a note file below a notes folder.
+          const isNoteFile = notePathProblemBelow(roots.map(r => normalizePath(expandHome(r.path))), filePath) === null;
+          if (isNoteFile && fs.existsSync(filePath)) {
             if (keptMeta) {
               newMgr.setBaseline(moveResult.relative_path, keptMeta, keptContent);
             } else {
@@ -3607,12 +3678,23 @@ export async function syncSpecificFiles(
     }
     const rootHashes = rootHashCache.get(matchingRoot.id)!;
     const relativePath = candidates.find(c => rootHashes.has(c)) ?? candidates[0];
-    const normalizedPath = `${matchingRoot.path}/${relativePath}`;
 
     // Markdown-only (before existence check so cloud-only pulls also validate)
     if (!relativePath.endsWith('.md')) {
       result.errors.push(`Not a markdown file: ${filePath}`);
       result.details.push({ file: filePath, action: 'error', reason: 'Not a markdown file' });
+      continue;
+    }
+
+    // TCK-2073: the one join of this root with the note's path. For a note that is named by its
+    // id, the path comes from the server. A path that would leave the folder is skipped.
+    let normalizedPath: string;
+    try {
+      normalizedPath = normalizePath(safeNotePath(matchingRoot.path, relativePath));
+    } catch (err) {
+      const reason = unsafeNotePathReason(err);
+      if (reason === undefined) throw err;
+      result.details.push({ file: relativePath, action: 'skipped_unsafe', reason: `unsafe path: ${reason}` });
       continue;
     }
 
@@ -4033,6 +4115,7 @@ export async function syncSpecificFiles(
   message += `- ⬆️ Pushed to cloud: ${totalPushed} (${result.pushed.created} new, ${result.pushed.updated} updated)\n`;
   message += `- ⬇️ Pulled from cloud: ${totalPulled} (${result.pulled.created} new, ${result.pulled.updated} updated)\n`;
   message += `- ⏭️ Skipped: ${result.skipped} (unchanged)\n`;
+  message += unsafeSkippedLine(result.details);
 
   if (result.conflicts.length > 0) {
     message += `- ⚠️ Conflicts: ${result.conflicts.length} (manual resolution needed)\n`;
