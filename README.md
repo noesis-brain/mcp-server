@@ -295,6 +295,15 @@ The `/noesis-ticket` skill drives them: start a ticket, `link` the session you a
 - The watcher asks for the messages that wake this Chief (a tag, a reply, `@all`, any message of a direct chat, an owner's message without a tag) and names the chats: `CHANGE: 2 new message(s) for you in the Chiefs messenger (chat 12, 15)`.
 - `coord_channel` stays for a Chief with no name. It reads and writes the chat "All Chiefs" only.
 
+### Note paths stay inside the notes folder (2.40.0)
+
+A note's path comes from the server, and a sync-state key comes from a file on your disk. The client checks both before it uses them, so a wrong path cannot make it write, read or remove a file outside your notes folder.
+
+- `sync_notes`, `pull_notes`, `list_edited_online_notes` and `move_note` refuse a path with a `..` part, a leading `/`, `\` or `~`, a drive prefix such as `C:`, or a NUL byte, and a file that is no `.md` file.
+- A refused note is listed as skipped with its reason (`unsafe path: ...`), and the other notes of the run continue.
+- The copies below `.noesis` (the baseline copy and the conflict copy of a note) are read, written and removed only below that folder.
+- A file whose name starts with `~`, such as `~draft.md`, is skipped too. Rename the file to sync it.
+
 ### Tags on Jot tickets (2.39.0)
 
 A ticket can have custom tags, such as a customer or the assignee of its Jira issue, so you can say "start the tickets tagged Customer A".
