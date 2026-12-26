@@ -13,7 +13,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 const SCRIPT = path.resolve(__dirname, '..', 'scripts', 'noesis-ticket-session.mjs');
-const POST_MATCHER = 'ExitPlanMode|Bash|AskUserQuestion|mcp__noesis__backlog_(bind|set_status|unbind|refine|ship|merge)';
+const POST_MATCHER = 'ExitPlanMode|Bash|AskUserQuestion|mcp__noesis__backlog_(bind|set_status|unbind|refine|ship|merge)|mcp__noesis__coord_heartbeat';
 const START_MATCHER = 'startup|resume|clear';
 /** The 2.6.0 registration, for the upgrade test. */
 const POST_MATCHER_260 = 'ExitPlanMode|mcp__noesis__backlog_(bind|set_status|unbind|refine)';
@@ -166,6 +166,21 @@ describe('--with-ticket-hook', () => {
     expect(s.hooks.PostToolUse).toEqual([{ matcher: POST_MATCHER, hooks: [{ type: 'command', command: cmd }] }]);
     expect(POST_MATCHER).toContain('|merge)');
     expect(s.permissions.allow).toContain('mcp__noesis__backlog_merge');
+    expect(await setup('--with-ticket-hook')).toMatch(/settings unchanged/);
+  });
+
+  it('TCK-2136: upgrades a 2.41.0 install — the PostToolUse matcher gains coord_heartbeat, once, and matches that tool alone of its family', async () => {
+    const cmd = canonical();
+    const POST_MATCHER_2410 = 'ExitPlanMode|Bash|AskUserQuestion|mcp__noesis__backlog_(bind|set_status|unbind|refine|ship|merge)';
+    await setup('--with-ticket-hook');
+    const s0 = readSettings();
+    s0.hooks.PostToolUse = [{ matcher: POST_MATCHER_2410, hooks: [{ type: 'command', command: cmd }] }];
+    writeSettings(s0);
+    expect(await setup('--with-ticket-hook')).toMatch(/settings upgraded/);
+    const s = readSettings();
+    expect(s.hooks.PostToolUse).toEqual([{ matcher: POST_MATCHER, hooks: [{ type: 'command', command: cmd }] }]);
+    const re = new RegExp(`^(?:${s.hooks.PostToolUse[0].matcher})$`);
+    expect(['mcp__noesis__coord_heartbeat', 'mcp__noesis__backlog_merge', 'mcp__noesis__coord_sessions', 'mcp__noesis__coord_heartbeat_x'].map((t) => re.test(t))).toEqual([true, true, false, false]);
     expect(await setup('--with-ticket-hook')).toMatch(/settings unchanged/);
   });
 

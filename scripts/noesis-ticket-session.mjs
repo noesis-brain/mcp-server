@@ -1,7 +1,7 @@
 // noesis-ticket-session — the Noesis Jot ticket <-> this Claude Code session.
 // Hook version 2 (@noesis-brain/mcp-server 2.7.0). `noesis-mcp setup --with-ticket-hook`
 // copies this file to ~/.claude/hooks/ and runs it from UserPromptSubmit, PreToolUse (every
-// tool), PostToolUse (ExitPlanMode, Bash, AskUserQuestion + the ticket tools) and SessionStart.
+// tool), PostToolUse (ExitPlanMode, Bash, AskUserQuestion, coord_heartbeat + the ticket tools) and SessionStart.
 //
 // The per-computer switch is ~/.claude/noesis-ticket.json, re-read on every event. When it is
 // missing, or says "enabled": false, the hook does nothing at all: no output, no network.
@@ -23,12 +23,15 @@
 //     remote-tracking branch was, PostToolUse compares): tickets whose "Ticket:" trailers or
 //     recorded branches are in the new range are reported. The bound one moves to deploying by
 //     itself; the others are listed for the owner to confirm, then backlog_ship.
-//   - SessionStart (startup, resume, clear — never compact), in a listed repo, at most once every
-//     6 hours: bindings of other sessions idle for 24 hours are reported (never released), and
-//     tickets at ready_to_merge / deploying whose branch is already in the deploy branch are
-//     listed for the owner (the reconcile). At most once a day: every ticket at ready_to_merge
-//     for a day or more, bound or not, is put to the owner with a "Waiting" question (TCK-1858).
-//     After /clear: the tickets bound to this folder.
+//   - SessionStart after /clear, in a listed repo: the tickets bound to this folder. No other session
+//     start says anything (TCK-2136).
+//   - a Chief of Staff's heartbeat (PostToolUse of coord_heartbeat, TCK-2136): when the server's answer says
+//     that this session is a Chief at work, it gets the lists of other sessions' tickets, of ITS Jot space
+//     only, for its report. At most once every 6 hours: bindings idle for 24 hours (never released), and, in
+//     a listed repo, tickets at ready_to_merge / deploying whose branch is already in the deploy branch (the
+//     reconcile). At most once a day: every ticket at ready_to_merge for a day or more, bound or not
+//     (TCK-1858). Until TCK-2136 the first session that started each day got these lists, of every space: on
+//     2026-12-26 an ordinary Noesis session asked the owner about four Loftware tickets.
 //   - a ticket tool that leaves this session's ticket at ready_to_merge gets one line: end the
 //     turn with a "Ship" question. The answer "Ship it now" (to "Ship" or "Waiting") counts as
 //     the owner's "ship it" and adds the ship steps (TCK-1858).
@@ -151,6 +154,8 @@ const TIMEOUT_MS = 2500;
 export const RECHECK_MS = 60 * 1000;
 const PRUNE_MS = 14 * 24 * 60 * 60 * 1000;
 const TICKET_TOOL = /^mcp__noesis__backlog_(bind|set_status|unbind|refine|ship|merge)$/;
+/** The tool a Chief of Staff reports in with; its answer says who is a Chief, and of which Jot space (TCK-2136). */
+const CHIEF_TOOL = 'mcp__noesis__coord_heartbeat';
 const CLOSED = ['shipped', 'merged', 'dropped'];
 /** Past Planning: a new plan in plan mode may be new work, not this ticket's. */
 const PAST_PLANNING = ['implementing', 'iterating', 'ready_to_merge', 'deploying'];
@@ -179,9 +184,9 @@ const NEW_TICKET = 'Create a new ticket from my words';
 const OPEN = ['created', 'planning', 'ready_to_implement', 'implementing', 'iterating', 'ready_to_merge', 'deploying'];
 // The owner's words for "start the ship step".
 const SHIP_PHRASE = /\b(?:ship it|merge (?:it |this )?(?:in)?to main|push it|verify the deploy(?:ment)?)\b/i;
-// The two questions that put a ready_to_merge ticket to the owner (TCK-1858): "Ship" when a
-// session sets it, "Waiting" at a session start for one that has waited a day. The answer
-// SHIP_NOW counts as the owner saying "ship it".
+// The question that puts a ready_to_merge ticket to the owner (TCK-1858): "Ship", when a session sets it. Until
+// TCK-2136 a session start also asked "Waiting" about tickets that had waited a day; the Chief of Staff names them in
+// its report now. The answer SHIP_NOW counts as the owner saying "ship it".
 const SHIP_HEADER = 'Ship';
 const WAIT_HEADER = 'Waiting';
 const SHIP_NOW = 'Ship it now';
@@ -548,30 +553,39 @@ function notePush(sessionId, hit, toolUseId, command) {
   }
 }
 
-/** The open tickets at one status, asked once per status for the life of this process (one hook
- *  event), so a session start's reconcile and waiting list share one request. null = the server
- *  did not answer. */
+/**
+ * Whether a ticket is in a Jot space: null is the default space, a number is another one, and undefined asks for every
+ * space. A ticket that names no space at all (`space_id` missing) is in none, so a list never shows a ticket whose space
+ * is unknown (TCK-2136).
+ */
+const inSpace = (issue, space) => space === undefined || (!!issue && issue.space_id !== undefined && issue.space_id === space);
+
+/** The open tickets at one status, of one Jot space (undefined: every space), asked once for the life of this process
+ *  (one hook event), so the reconcile and the waiting list share one request. The server filters by space, and each row
+ *  is checked again here. null = the server did not answer. */
 const listed = new Map();
-function listByStatus(cfg, status) {
-  if (!listed.has(status)) {
+function listByStatus(cfg, status, space) {
+  const query = `status=${status}${space === undefined ? '' : `&space=${space === null ? 'default' : space}`}`;
+  if (!listed.has(query)) {
     listed.set(
-      status,
-      api(cfg, 'GET', `/api/mcp/backlog/issues?status=${status}`).then(
-        (data) => (data && Array.isArray(data.issues) ? data.issues : []),
+      query,
+      api(cfg, 'GET', `/api/mcp/backlog/issues?${query}`).then(
+        (data) => (data && Array.isArray(data.issues) ? data.issues : []).filter((i) => inSpace(i, space)),
         () => null,
       ),
     );
   }
-  return listed.get(status);
+  return listed.get(query);
 }
 
 /** Open tickets at ready_to_merge / deploying whose recorded branch is contained in `tip` (the
  *  reconcile). `fresh` = this push brought it in: it was not already in `before`. Only a fresh
- *  branch is evidence that moves the bound ticket; every merged one is listed for the owner. */
-async function mergedTickets(cfg, dir, remote, deployBranch, tip, before) {
+ *  branch is evidence that moves the bound ticket; every merged one is listed for the owner. A push asks for every
+ *  space (its own commits are the evidence); a Chief's list is of its space. */
+async function mergedTickets(cfg, dir, remote, deployBranch, tip, before, space) {
   const found = [];
   for (const status of ['ready_to_merge', 'deploying']) {
-    const issues = await listByStatus(cfg, status);
+    const issues = await listByStatus(cfg, status, space);
     if (!issues) continue;
     for (const i of issues) {
       if (!i || !i.key || typeof i.branch !== 'string' || !i.branch || i.branch === deployBranch) continue;
@@ -864,7 +878,7 @@ function shipNowNote(key, entry) {
 
 /** A ticket just set to ready_to_merge: the owner is asked now, with a question, not in a sentence. */
 const handOffNote = (key, bt = false) =>
-  `[tck-session] ${key} is now ready_to_merge: only the owner's "ship it" is left. End this turn with AskUserQuestion, header "${SHIP_HEADER}", question "Ship ${key} now?", options "${SHIP_NOW}" (description "${bt ? 'set it to shipped after your review of the team member\'s pull request: no merge and no push' : 'merge to main, push and verify the deploy'}") and "Not yet" (description "keep it at Ready to merge");${bt ? ' it is a ticket of a bt-bartender space, so its ship never merges and never pushes;' : ''} never write the word "ticket" or another ticket key into it, so the Chief of Staff may answer it under the ship rule (TCK-2000) — a sentence at the end of a reply is easy to miss, and nothing asks again until the waiting list a day later. If the owner must still do something first (create a store, set a key, answer a question), it is not ready_to_merge: set it to iterating and post that step on the ticket (mcp__noesis__backlog_post_message, kind "question").`;
+  `[tck-session] ${key} is now ready_to_merge: only the owner's "ship it" is left. End this turn with AskUserQuestion, header "${SHIP_HEADER}", question "Ship ${key} now?", options "${SHIP_NOW}" (description "${bt ? 'set it to shipped after your review of the team member\'s pull request: no merge and no push' : 'merge to main, push and verify the deploy'}") and "Not yet" (description "keep it at Ready to merge");${bt ? ' it is a ticket of a bt-bartender space, so its ship never merges and never pushes;' : ''} never write the word "ticket" or another ticket key into it, so the Chief of Staff may answer it under the ship rule (TCK-2000) — a sentence at the end of a reply is easy to miss, and nothing asks again until the Chief of Staff names it in a report, a day later or more. If the owner must still do something first (create a store, set a key, answer a question), it is not ready_to_merge: set it to iterating and post that step on the ticket (mcp__noesis__backlog_post_message, kind "question").`;
 
 function answerNote(sessionId, answer) {
   const lower = answer.toLowerCase();
@@ -1146,15 +1160,15 @@ export function handedOver(prompt) {
   return null;
 }
 
-/** Pull the ticket JSON out of an MCP tool response (content blocks or a string). */
-export function responseIssue(response) {
+/** The object `field` in the JSON of an MCP tool response (content blocks or a string) that `ok` accepts, or null. */
+function responseObject(response, field, ok) {
   const texts = [];
   const walk = (r) => {
     if (r == null) return;
     if (typeof r === 'string') texts.push(r);
     else if (Array.isArray(r)) r.forEach(walk);
     else if (typeof r === 'object') {
-      if (r.issue) texts.push(JSON.stringify(r));
+      if (r[field]) texts.push(JSON.stringify(r));
       else if (typeof r.text === 'string') texts.push(r.text);
       else if (r.content !== undefined) walk(r.content);
     }
@@ -1163,12 +1177,28 @@ export function responseIssue(response) {
   for (const t of texts) {
     try {
       const d = JSON.parse(t);
-      if (d && d.issue && d.issue.key) return d.issue;
+      if (d && d[field] && ok(d[field])) return d[field];
     } catch {
       /* not JSON — e.g. an error text */
     }
   }
   return null;
+}
+
+/** Pull the ticket JSON out of an MCP tool response. */
+export const responseIssue = (response) => responseObject(response, 'issue', (i) => !!i.key);
+
+/**
+ * The Jot space of a Chief of Staff at work, from the server's answer to its coord_heartbeat: {space, name}, where space
+ * is null for the default space. null for any other answer: a session with no Chief role, an error (NAME_TAKEN), a Chief
+ * that is paused or gone, or a server that does not name the space. The answer is the server's record, so no prompt and
+ * no guess decides who is a Chief, or of which space (TCK-2136).
+ */
+export function chiefOf(response) {
+  const s = responseObject(response, 'session', () => true);
+  if (!s || s.role !== 'chief' || s.state === 'paused' || s.state === 'gone') return null;
+  if (s.space_id !== null && !Number.isInteger(s.space_id)) return null;
+  return { space: s.space_id, name: oneLine(s.space, 60) || (s.space_id === null ? 'the default space' : `space ${s.space_id}`) };
 }
 
 const out = (event, additionalContext) =>
@@ -1586,19 +1616,17 @@ function withContext(res, event, text) {
   return { ...res, hookSpecificOutput: { hookEventName: event, ...h, additionalContext: merged } };
 }
 
-// ── Session start: stale bindings, the reconcile, the waiting list, the /clear hint ────────
+// ── The Chief's lists: stale bindings, the reconcile, the waiting list. Session start: the /clear hint ────────
 
 const STALE_MS = 24 * 60 * 60 * 1000;
 const START_CHECK_MS = 6 * 60 * 60 * 1000;
 /** A ticket at ready_to_merge this long is put to the owner again, and the list comes at most
- *  this often: the owner decides once a day, not at every start. */
+ *  this often: the owner decides once a day, not at every pass of the Chief. */
 const WAITING_MS = 24 * 60 * 60 * 1000;
-/** The stale check covers every binding on this computer: one stamp. The reconcile is per repository:
- *  one stamp each, so a start in one listed repo never uses up another's. The waiting list covers
- *  every ticket of the account: one stamp. */
-const staleStampPath = () => path.join(cacheDir(), '.session-start-stale');
-const reconcileStampPath = (repo) => path.join(cacheDir(), `.session-start-reconcile-${String(repo.remote).replace(/[^A-Za-z0-9_-]+/g, '_')}`);
-const waitingStampPath = () => path.join(cacheDir(), '.session-start-waiting');
+/** One stamp per list and Jot space (TCK-2136), so one Chief's list never uses up another's. The reconcile is per
+ *  repository too: a pass in one listed repo never uses up another's. */
+const chiefStampPath = (list, space, repo = null) =>
+  path.join(cacheDir(), `.chief-${list}-${space === null ? 'default' : space}${repo ? `-${String(repo.remote).replace(/[^A-Za-z0-9_-]+/g, '_')}` : ''}`);
 
 /** True at most once every `windowMs` per stamp; the stamp is written first, so parallel starts do not all run. */
 function dueAndStamp(file, windowMs = START_CHECK_MS) {
@@ -1614,6 +1642,15 @@ function dueAndStamp(file, windowMs = START_CHECK_MS) {
     /* fail open */
   }
   return true;
+}
+
+/** Forget a stamp: the server did not answer, so the list is still due. */
+function unstamp(file) {
+  try {
+    fs.unlinkSync(file);
+  } catch {
+    /* never written */
+  }
 }
 
 /** When a session was last active: its cache file or its transcript, whichever is newer. */
@@ -1646,8 +1683,8 @@ function lastActive(file, sessionId) {
  *  can have several cache files: /clear gives the session a new payload id (and a new file after
  *  /noesis-ticket link) while the binding keeps the old id. So a binding is judged by the NEWEST
  *  activity of all its files and their transcripts (and the bound id's own transcript), never by
- *  one file; and it is reported once. `skip` holds keys this start already names (the /clear hint). */
-async function staleBindings(cfg, ownSid, skip) {
+ *  one file; and it is reported once. Only a ticket of `space` is reported. */
+async function staleBindings(cfg, ownSid, space) {
   const found = [];
   let names = [];
   try {
@@ -1673,7 +1710,7 @@ async function staleBindings(cfg, ownSid, skip) {
     groups.get(id).files.push({ file, sid: sessionId });
   }
   for (const [id, g] of groups) {
-    if (id === own || skip.has(g.key)) continue; // this session's own binding, or named already
+    if (id === own) continue; // this session's own binding
     const newest = Math.max(lastActive(null, g.bound), ...g.files.map((f) => lastActive(f.file, f.sid)));
     const idle = Date.now() - newest;
     if (idle < STALE_MS) continue;
@@ -1708,13 +1745,14 @@ async function staleBindings(cfg, ownSid, skip) {
     }
     // A ready_to_merge binding waits for the owner, not for its session: the waiting list asks about it.
     if (issue.work_status === 'ready_to_merge') continue;
-    found.push({ key: g.key, status: issue.work_status, machine: issue.bound_machine, sid: g.bound, hours: Math.floor(idle / 3600000) });
+    if (!inSpace(issue, space)) continue; // another space's Chief names it
+    found.push({ issue: { ...issue, key: g.key, bound_session_id: g.bound }, hours: Math.floor(idle / 3600000) });
   }
   return found;
 }
 
-/** The reconcile: tickets at ready_to_merge / deploying whose branch is already in the deploy branch. */
-async function startReconcile(cfg, repo) {
+/** The reconcile: tickets of `space` at ready_to_merge / deploying whose branch is already in the deploy branch. */
+async function reconcile(cfg, repo, space) {
   if (!repo.deployBranch) return { tip: null, list: [] };
   try {
     // Never prompt the owner for a password or passphrase from a hook.
@@ -1725,38 +1763,92 @@ async function startReconcile(cfg, repo) {
   }
   const tip = git(repo.dir, ['rev-parse', '--verify', '-q', `refs/remotes/origin/${repo.deployBranch}`]);
   if (!tip) return { tip: null, list: [] };
-  const merged = await mergedTickets(cfg, repo.dir, 'origin', repo.deployBranch, tip, null);
+  const merged = await mergedTickets(cfg, repo.dir, 'origin', repo.deployBranch, tip, null, space);
   return { tip, list: merged.map((m) => m.issue) };
 }
 
-/** Tickets at ready_to_merge for WAITING_MS or more, bound or not, on any computer, oldest first.
- *  They wait for the owner's "ship it", and nothing else brings them back: the session that set
- *  the status has often ended (TCK-1858). `skip` holds keys this start already names. */
-async function waitingTickets(cfg, skip) {
-  const issues = await listByStatus(cfg, 'ready_to_merge');
+/** Tickets of `space` at ready_to_merge for WAITING_MS or more, bound or not, on any computer, oldest first; null when
+ *  the server did not answer. They wait for the owner's "ship it", and nothing else brings them back: the session that
+ *  set the status has often ended (TCK-1858). `skip` holds keys the reconcile already names. */
+async function waitingTickets(cfg, skip, space) {
+  const issues = await listByStatus(cfg, 'ready_to_merge', space);
+  if (!issues) return null;
   const now = Date.now();
-  return (issues || [])
-    .map((i) => ({ issue: i, at: i ? Date.parse(i.work_status_at) : NaN }))
-    .filter((w) => w.issue && w.issue.key && w.issue.work_status === 'ready_to_merge' && !skip.has(w.issue.key) && now - w.at >= WAITING_MS)
+  return issues
+    .map((i) => ({ issue: i, at: Date.parse(i.work_status_at) }))
+    .filter((w) => w.issue.key && w.issue.work_status === 'ready_to_merge' && !skip.has(w.issue.key) && now - w.at >= WAITING_MS)
     .sort((a, b) => a.at - b.at)
     .map((w) => ({ ...w.issue, days: Math.floor((now - w.at) / 86400000) }));
+}
+
+/** Where a ticket's session ran and the command that opens it again, for the owner, or "no session". */
+function sessionPlace(i) {
+  if (!i.bound_session_id) return 'no session';
+  const on = i.bound_machine ? `on ${oneLine(i.bound_machine, 100)}` : 'on an unknown computer';
+  const id = String(i.bound_session_id);
+  // Only an id that cannot be read as an option or as another command goes into the command.
+  if (!SESSION_ID_RE.test(id) || id.startsWith('-')) return on;
+  return `${on}: claude --resume ${id}${i.bound_cwd ? ` in ${oneLine(i.bound_cwd, 300)}` : ''}`;
 }
 
 function waitingNote(list) {
   const fmt = (i) => {
     const facts = [`${i.days} d`];
-    if (i.branch) facts.push(i.branch);
+    if (i.branch) facts.push(oneLine(i.branch, 100));
     if (i.pr_number) facts.push(`PR #${i.pr_number}`);
-    facts.push(i.bound_session_id ? `session ${String(i.bound_session_id).slice(0, 8)}${i.bound_machine ? ` on ${i.bound_machine}` : ''}` : 'no session');
+    facts.push(sessionPlace(i));
     const title = String(i.headline || i.title || '').replace(/\s+/g, ' ').trim();
     return `${i.key} (${facts.join(', ')})${title ? `: ${title.length > 60 ? title.slice(0, 59) + '…' : title}` : ''}`;
   };
   const shown = list.slice(0, 10);
   const more = list.length > shown.length ? ` and ${list.length - shown.length} more on the Jot page` : '';
+  return (
+    `- At Ready to merge for a day or more, waiting for the owner's "ship it", the oldest first: ${shown.map(fmt).join('; ')}${more}. ` +
+    'For each one, say how long it has waited, and give the command that opens its session again on that computer. With no session, a new session takes it with /noesis-ticket.'
+  );
+}
+
+/**
+ * The lists of other sessions' tickets, for a Chief of Staff and of its Jot space only (TCK-2136). The Chief names them
+ * in its report. A list that is not due, or that is empty, is left out; with none left there is no note.
+ */
+async function chiefLists(p, sw, { space, name }) {
+  const cfg = loadConfig(p.cwd);
+  if (!cfg) return null;
+  const lines = [];
+  if (dueAndStamp(chiefStampPath('stale', space))) {
+    const stale = await staleBindings(cfg, p.session_id, space);
+    if (stale.length) {
+      lines.push(
+        `- Bound to a session with no activity for 24 hours or more: ${stale
+          .map(({ issue, hours }) => `${issue.key} (${issue.work_status}, idle ${hours} h, ${sessionPlace(issue)})`)
+          .join('; ')}. A release (mcp__noesis__backlog_unbind with force: true) needs the owner's yes.`,
+      );
+    }
+  }
+  const merged = new Set();
+  const repo = repoOf(p.cwd, sw);
+  if (repo && repo.deployBranch && dueAndStamp(chiefStampPath('merged', space, repo))) {
+    const rec = await reconcile(cfg, repo, space);
+    for (const i of rec.list) merged.add(i.key); // merged: shipping it needs no "ship it"
+    if (rec.list.length) {
+      lines.push(
+        `- Still open, but the branch is already in ${repo.deployBranch} (${rec.tip.slice(0, 12)}): ${rec.list
+          .map((i) => `${i.key} (${i.work_status}, ${i.branch})`)
+          .join('; ')}. On the owner's yes, mark each one Shipped: mcp__noesis__backlog_ship(key, commit: "${rec.tip}").`,
+      );
+    }
+  }
+  const waitingStamp = chiefStampPath('waiting', space);
+  if (dueAndStamp(waitingStamp, WAITING_MS)) {
+    const waiting = await waitingTickets(cfg, merged, space);
+    if (!waiting) unstamp(waitingStamp);
+    else if (waiting.length) lines.push(waitingNote(waiting));
+  }
+  if (!lines.length) return null;
   return [
-    `[tck-session] Waiting for the owner's "ship it" for a day or more: ${shown.map(fmt).join('; ')}${more}.`,
-    `Nothing else brings these back, so put them to the owner at the start of your first reply: AskUserQuestion with the header "${WAIT_HEADER}", one question per ticket (the four oldest), each naming its key, with the options "${SHIP_NOW}", "Back to Iterating", "Leave it".`,
-    `${SHIP_NOW}: bind it here (mcp__noesis__backlog_bind, status "ready_to_merge"; force: true when another session holds it, since the owner's answer is the yes), then the ship steps. Back to Iterating: something is missing; bind it here with status "iterating" the same way, post what is missing on the ticket (mcp__noesis__backlog_post_message, kind "question"), then release it (mcp__noesis__backlog_unbind) unless the owner works on it here. Leave it: change nothing; it is listed again in a day. If this session already holds a ticket, ask the owner before you bind another one.`,
+    `[tck-session] For you, the Chief of Staff of ${name} (TCK-2136). These tickets are all of your space, and no other session is told about them. Name each one under Needs you in this pass's report. Never ask about them with AskUserQuestion.`,
+    ...lines,
   ].join('\n');
 }
 
@@ -1773,51 +1865,20 @@ async function boundHere(cfg, cwd) {
   );
 }
 
+/** A session start says one thing: after /clear, the tickets bound to this folder. A list of other sessions' tickets is
+ *  the Chief's (chiefLists, TCK-2136): this session was started for something else. */
 async function sessionStart(p, sw) {
-  if (p.source === 'compact') return null;
-  const repo = repoOf(p.cwd, sw);
-  if (!repo) return null;
+  if (p.source !== 'clear' || readCache(p.session_id) || !repoOf(p.cwd, sw)) return null;
   const cfg = loadConfig(p.cwd);
   if (!cfg) return null;
-  const lines = [];
-  const named = new Set();
-  if (p.source === 'clear' && !readCache(p.session_id)) {
-    const here = await boundHere(cfg, p.cwd);
-    for (const i of here) named.add(i.key);
-    if (here.length) {
-      lines.push(
-        `[tck-session] After /clear this session has no ticket reminder. Bound to this folder: ${here
-          .map((i) => `${i.key} (${i.work_status}, session ${String(i.bound_session_id).slice(0, 8)})`)
-          .join(', ')}. If one of them is this session's work, run /noesis-ticket link <key>.`,
-      );
-    }
-  }
-  if (dueAndStamp(staleStampPath())) {
-    const stale = await staleBindings(cfg, p.session_id, named);
-    if (stale.length) {
-      lines.push(
-        `[tck-session] Bindings with no activity for 24 hours or more: ${stale
-          .map((b) => `${b.key} (${b.status}, session ${b.sid.slice(0, 8)}${b.machine ? ` on ${b.machine}` : ''}, idle ${b.hours} h)`)
-          .join(', ')}. Tell the owner, and ask whether to release each one (mcp__noesis__backlog_unbind with force: true). Never release a binding without the owner's yes.`,
-      );
-    }
-  }
-  if (repo.deployBranch && dueAndStamp(reconcileStampPath(repo))) {
-    const rec = await startReconcile(cfg, repo);
-    for (const i of rec.list) named.add(i.key); // merged: shipping it needs no "ship it" question
-    if (rec.list.length) {
-      lines.push(
-        `[tck-session] These tickets still wait, but their branch is already in ${repo.deployBranch} (${rec.tip.slice(0, 12)}): ${rec.list
-          .map((i) => `${i.key} (${i.work_status}, ${i.branch})`)
-          .join(', ')}. Ask the owner whether to mark each one Shipped; on a yes, call mcp__noesis__backlog_ship(key, commit: "${rec.tip}").`,
-      );
-    }
-  }
-  if (dueAndStamp(waitingStampPath(), WAITING_MS)) {
-    const waiting = await waitingTickets(cfg, named);
-    if (waiting.length) lines.push(waitingNote(waiting));
-  }
-  return lines.length ? out('SessionStart', lines.join('\n')) : null;
+  const here = await boundHere(cfg, p.cwd);
+  if (!here.length) return null;
+  return out(
+    'SessionStart',
+    `[tck-session] After /clear this session has no ticket reminder. Bound to this folder: ${here
+      .map((i) => `${i.key} (${i.work_status}, session ${String(i.bound_session_id).slice(0, 8)})`)
+      .join(', ')}. If one of them is this session's work, run /noesis-ticket link <key>.`,
+  );
 }
 
 // ── The sessions that wait for the owner (TCK-1926) ──────────────────────────────────────────────
@@ -2816,6 +2877,10 @@ async function decideTicket(p, sw) {
       }
       if (fresh) await setStatus(sid, fresh, 'implementing', cwd);
       return null;
+    }
+    if (p.tool_name === CHIEF_TOOL) {
+      const chief = chiefOf(p.tool_response);
+      return chief ? out(event, await chiefLists(p, sw, chief)) : null;
     }
     if (TICKET_TOOL.test(p.tool_name || '')) {
       const issue = responseIssue(p.tool_response);

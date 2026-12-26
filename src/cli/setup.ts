@@ -441,7 +441,7 @@ async function resolveCaptureChoice(options: SetupOptions, alreadyInstalled: boo
 // bookkeeping never stops at a permission prompt, and writes the per-computer switch file
 // ~/.claude/noesis-ticket.json ({"enabled": true, "repos": []}) when there is none. Listing
 // repos there turns on the "which ticket?" checkpoint, the commit trailer, the push read-back
-// and the session-start checks in those repos (TCK-1838).
+// and the /clear hint in those repos (TCK-1838).
 // ---------------------------------------------------------------------------
 
 const TICKET_HOOK_FILE = 'noesis-ticket-session.mjs';
@@ -453,9 +453,10 @@ const TICKET_HOOK_PATH = path.join(HOOKS_DIR, TICKET_HOOK_FILE);
 const TICKET_HOOK_EVENTS: ReadonlyArray<{ event: string; matcher: string; hold?: true }> = [
   { event: 'UserPromptSubmit', matcher: '' },
   { event: 'PreToolUse', matcher: '*' },
-  // Bash: the branch record and the push read-back; AskUserQuestion: the owner's "Ticket" answer.
-  { event: 'PostToolUse', matcher: 'ExitPlanMode|Bash|AskUserQuestion|mcp__noesis__backlog_(bind|set_status|unbind|refine|ship|merge)' },
-  // Stale bindings, the reconcile and the /clear hint; never on compact.
+  // Bash: the branch record and the push read-back; AskUserQuestion: the owner's "Ticket" answer; coord_heartbeat: the
+  // server's answer says that this session is a Chief of Staff, which gets its space's lists (TCK-2136).
+  { event: 'PostToolUse', matcher: 'ExitPlanMode|Bash|AskUserQuestion|mcp__noesis__backlog_(bind|set_status|unbind|refine|ship|merge)|mcp__noesis__coord_heartbeat' },
+  // The /clear hint; never on compact.
   { event: 'SessionStart', matcher: 'startup|resume|clear' },
   // TCK-1926: a dialog the session (or a subagent) waits at is reported to the Chief view, and ends with the turn or
   // the session.
