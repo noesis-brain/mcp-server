@@ -1848,6 +1848,71 @@ describe('TCK-1838: per-computer switch and the which-ticket checkpoint', () => 
     expect((await run(home, pass(dir))).json).toBeNull();
   });
 
+  const askWaiting = (questions: unknown, extra: Record<string, unknown> = {}) => ({ hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion', tool_input: { questions }, cwd: '/tmp', ...extra });
+  const waitingQ = (question: string, header = 'Waiting') => ({ question, header, multiSelect: false, options: [{ label: 'Ship it now', description: '' }, { label: 'Leave it', description: '' }] });
+  /** The first question of fc9fee57, word for word. */
+  const FC9 = 'TCK-2070 (BPLAT-25470: X does not close the "Allow external files" dialog) has waited 3 days at Ready to merge. Its session is on the Windows PC CCHENGLT2. What should I do with it?';
+
+  it('RED (AC7, the fc9fee57 case): a "Waiting" question about a ticket this session does not hold is refused, in every session', async () => {
+    const four = ['TCK-2070', 'TCK-2037', 'TCK-2043', 'TCK-2039'].map((k) => waitingQ(FC9.replace('TCK-2070', k)));
+    const unbound = sandbox(); // no listed repository, no ticket
+    const r = await run(unbound, askWaiting(four));
+    expect(denied(r)).toBe(true);
+    expect(reason(r)).toMatch(/^\[tck-session\] Refused \(TCK-2136\): a "Waiting" question about TCK-2070, TCK-2037, TCK-2043, TCK-2039, which this session does not hold\./);
+    expect(reason(r)).toMatch(/do not ask about these tickets in another way/);
+    // A session with a ticket, too: it may ask about its own, and about no other, also next to its own.
+    const bound = sandbox();
+    seed(bound, { ...BOUND, status: 'ready_to_merge' });
+    expect((await run(bound, askWaiting([waitingQ('TCK-12 has waited 3 days. What should I do with it?')]))).json).toBeNull();
+    expect((await run(bound, askWaiting([waitingQ('tck-12 has waited 3 days. What should I do with it?')]))).json).toBeNull();
+    const both = await run(bound, askWaiting([waitingQ('TCK-12 or TCK-13?')]));
+    expect(reason(both)).toContain('about TCK-13, which this session does not hold');
+    expect(reason(both)).toMatch(/do not ask about this ticket in another way/);
+    // A longer key that starts with the own key, and the own key as the end of another, are other tickets.
+    for (const k of ['TCK-123', 'TCK-1', 'TCK-212']) expect(reason(await run(bound, askWaiting([waitingQ(`${k} has waited 3 days.`)]))), k).toContain(`about ${k}, which this session does not hold`);
+    // A closed ticket that the session still holds is its own too.
+    const closed = sandbox();
+    seed(closed, { ...BOUND, status: 'shipped' });
+    expect((await run(closed, askWaiting([waitingQ('TCK-12 has waited 3 days.')]))).json).toBeNull();
+    expect(denied(await run(closed, askWaiting([waitingQ('TCK-13 has waited 3 days.')])))).toBe(true);
+    // The question hides among others, or its header is written another way.
+    for (const q of [[waitingQ('Which file first?', 'Order'), waitingQ(FC9)], [waitingQ(FC9, 'waiting')], [waitingQ(FC9, '  WAITING ')], [waitingQ('Ship tck-2070?')], JSON.stringify([waitingQ(FC9)])]) {
+      const input = typeof q === 'string' ? { tool_input: `{"questions": ${q}}` } : {};
+      expect(denied(await run(bound, askWaiting(typeof q === 'string' ? [] : q, input))), JSON.stringify(q)).toBe(true);
+    }
+    expect(requests.some((q) => q.method !== 'GET')).toBe(false);
+  });
+
+  it('AC7: the refusal is only for that header and only with a ticket: other questions pass, and a hook that is off refuses nothing', async () => {
+    const home = sandbox();
+    for (const qs of [
+      [waitingQ(FC9, 'Ship')], [waitingQ(FC9, 'Ticket')], [waitingQ(FC9, 'Waiting list')], [waitingQ('Which wait time do you want?')], [waitingQ('Is NOTCK-20 or TCK-x meant?')], [], 'none', undefined,
+    ]) expect((await run(home, askWaiting(qs))).json, JSON.stringify(qs)).toBeNull();
+    expect((await run(home, { ...askWaiting([waitingQ(FC9)]), tool_name: 'Bash' })).json).toBeNull();
+    expect((await run(sandbox(null), askWaiting([waitingQ(FC9)]))).json).toBeNull();
+  });
+
+  it('RED (AC8): the likely tickets hold none of a bt-bartender space, except one that the branch or the folder names', async () => {
+    const home = listedHome();
+    const profiles = path.join(home, 'profiles.json');
+    fs.writeFileSync(profiles, JSON.stringify({ version: 1, spaces: { Noesis: { kind: 'md-manager' }, Loftware: { kind: 'bt-bartender' } } }));
+    const repo = gitRepo(LISTED, 'loop/tck-77');
+    const row = (n: number, over: Record<string, unknown> = {}) => ({ key: `TCK-${n}`, title: `t${n}`, work_status: 'created', bound_session_id: null, updated_at: '2026-12-26T00:00:00Z', space: 'Noesis', ...over });
+    const serve = (issues: unknown[]) => { respond = (m, url) => (m === 'GET' && url === '/api/mcp/backlog/issues' ? { status: 200, body: { issues } } : { status: 404, body: {} }); };
+    const likely = async (env: Record<string, string> = { COORD_PROFILES: profiles }) =>
+      ((reason(await run(home, bash('git commit -m x', repo), env)).split('Likely tickets: ')[1] ?? '').split('If none fits')[0].match(/TCK-\d+/g) ?? []);
+    // Five newer Loftware tickets, one of them bound, would fill the whole list.
+    const loftware = [41, 42, 43, 44, 45].map((n) => row(n, { space: n === 41 ? 'LOFTWARE' : 'Loftware', updated_at: `2026-12-26T0${n - 40}:00:00Z`, ...(n === 45 ? { bound_session_id: 's', bound_cwd: '/elsewhere' } : {}) }));
+    serve([...loftware, row(5), row(6, { space: 'Another' }), row(7, { space: undefined })]);
+    expect((await likely()).sort()).toEqual(['TCK-5', 'TCK-6', 'TCK-7']);
+    // The branch names one, and the folder names another (a Loftware ticket whose work is in this repository).
+    serve([...loftware, row(77, { space: 'Loftware' }), row(78, { space: 'Loftware', bound_session_id: 's', bound_cwd: repo }), row(5)]);
+    expect(await likely()).toEqual(['TCK-77', 'TCK-78', 'TCK-5']);
+    // With no profiles file there is no bt-bartender space: the list is as it was.
+    serve([...loftware, row(5)]);
+    expect(await likely({ COORD_PROFILES: path.join(home, 'none.json') })).toEqual(['TCK-44', 'TCK-43', 'TCK-42', 'TCK-41', 'TCK-5']);
+  });
+
   it('AC1: the /clear hint stays as it was: not in a session linked again already, and not in an unlisted repository', async () => {
     const { dir, home } = pushRepo();
     const other = gitRepo('https://github.com/someone/else.git', 'main');

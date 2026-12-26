@@ -32,6 +32,7 @@
 //     reconcile). At most once a day: every ticket at ready_to_merge for a day or more, bound or not
 //     (TCK-1858). Until TCK-2136 the first session that started each day got these lists, of every space: on
 //     2026-12-26 an ordinary Noesis session asked the owner about four Loftware tickets.
+//   - a "Waiting" question about a ticket that this session does not hold is refused, in every session (TCK-2136).
 //   - a ticket tool that leaves this session's ticket at ready_to_merge gets one line: end the
 //     turn with a "Ship" question. The answer "Ship it now" (to "Ship" or "Waiting") counts as
 //     the owner's "ship it" and adds the ship steps (TCK-1858).
@@ -794,8 +795,12 @@ async function candidates(cfg, dir) {
   const fromBranch = m ? `TCK-${m[1]}` : null;
   const here = (i) => !!i.bound_cwd && (dir === i.bound_cwd || String(dir).startsWith(i.bound_cwd + path.sep));
   const rank = (i) => (i.key === fromBranch ? 0 : here(i) ? 1 : i.bound_session_id ? 3 : 2);
+  // A listed repository is never a bt-bartender one, so a ticket of such a space is likely only when the branch or the
+  // folder names it (TCK-2136: before, a Noesis commit could be offered Loftware tickets).
+  const kinds = profileKinds();
+  const elsewhere = (i) => typeof i.space === 'string' && kinds[i.space.toLowerCase()] === 'bt-bartender';
   const list = issues
-    .slice()
+    .filter((i) => rank(i) < 2 || !elsewhere(i))
     .sort((a, b) => rank(a) - rank(b) || String(b.updated_at || '').localeCompare(String(a.updated_at || '')))
     .slice(0, 5);
   return { list, note: list.length ? '' : 'no open ticket' };
@@ -866,6 +871,23 @@ export function shipNowKeys(p, entry) {
     if (key && !keys.includes(key)) keys.push(key);
   }
   return keys;
+}
+
+/**
+ * The refusal of a "Waiting" question that names another session's ticket, else null (TCK-2136). The Chief of Staff of
+ * the ticket's space names it in its report (chiefLists). Until then a session start told any session to ask, and an
+ * older copy of the texts may still say so: a text can be followed or not, so the question is stopped here.
+ */
+export function waitingRefusal(p, entry) {
+  if (p.tool_name !== 'AskUserQuestion') return null;
+  const own = entry && typeof entry.key === 'string' ? entry.key.toUpperCase() : null;
+  const keys = askAnswers(p)
+    .filter((q) => q.header.toLowerCase() === WAIT_HEADER.toLowerCase())
+    .flatMap((q) => q.question.match(/\bTCK-\d+\b/gi) || [])
+    .map((k) => k.toUpperCase());
+  const others = [...new Set(keys)].filter((k) => k !== own);
+  if (!others.length) return null;
+  return `[tck-session] Refused (TCK-2136): a "${WAIT_HEADER}" question about ${others.join(', ')}, which this session does not hold. Only the Chief of Staff of a ticket's Jot space brings a waiting ticket to the owner, and it does so in its report, not in a question. Go on with this session's own work, and do not ask about ${others.length > 1 ? 'these tickets' : 'this ticket'} in another way.`;
 }
 
 /** "Ship it now" counts as "ship it": the ship steps, after a bind when the ticket is not this session's. */
@@ -2667,6 +2689,9 @@ export async function decide(p) {
   // The mode a held plan returns to (AC20). A /cc-loop binds its ticket in plan mode, so the mode is kept before the
   // binding too: in a listed repo, and on the prompt that hands a ticket over. Unbound sessions elsewhere keep no file.
   if (process.env.COORD_REQUESTS !== 'off' && (coord || (event === 'UserPromptSubmit' && handedOver(p.prompt)))) noteMode(p);
+  // TCK-2136: a question about another session's waiting ticket stops here, before its dialog opens.
+  const waitRefuse = event === 'PreToolUse' ? waitingRefusal(p, entry) : null;
+  if (waitRefuse) return pre({ permissionDecision: 'deny', permissionDecisionReason: waitRefuse });
   // TCK-1907: a ticket of a bt-bartender space never pushes, never merges into a base branch and never runs `gh pr`.
   // The Windows PC's PowerShell tool runs git and gh too.
   const btRefuse = event === 'PreToolUse' && (p.tool_name === 'Bash' || p.tool_name === 'PowerShell') && openEntry(entry) ? await btRefusal(p, entry).catch(() => null) : null;
