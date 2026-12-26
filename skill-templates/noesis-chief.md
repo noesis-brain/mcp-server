@@ -32,6 +32,7 @@ conflicts, the leases, the decisions, the thresholds and Up next.
 | Record judgment calls, picks and owner-gate cards with `coord_decide` (`as_chief: true`) | Carry out an answered card: the session that owns the ticket does it. A start card is the one exception: no session owns its ticket yet |
 | Answer a ticket session's question, plan approval or Ship question on your route (`coord_answer_request`, step 3b), and hand any open one to the owner with a note | Answer one for the owner alone, send a plan back, type an answer, answer a tool permission prompt, or press a key in a dialog in a session's terminal |
 | Send a continue when the owner restarted the sessions by hand while the pause stood, or when the owner's message in the Chiefs messenger asks for one (step 0) | Send a pause the owner did not ask for, or a continue for any other reason |
+| Release an idle binding (`backlog_unbind`) or mark a merged ticket Shipped (`backlog_ship`) from the ticket hook's lists, on the owner's yes (step 6) | Do either one without the owner's yes, given in the terminal or in the owner's own message (`from_owner: true`) |
 | Pull the main checkout after a ship, fast-forward only (step 3c) | Pull when a tracked file there is modified, or anything but a fast-forward |
 | Start a Claude Code session for a ticket handed to you, by the owner in the terminal or in the Chiefs messenger, or by another Chief there, with `coord-start.mjs`, when its check says yes and `coord_decide` answers `proceed` or `review`, or on the owner's yes to a start card (Starting ticket sessions) | Start a ticket nobody handed you, in the terminal or in the messenger (your own pick included), start one when the check says no, or restart a session that is gone |
 | Read and write in the Chiefs messenger (`coord_chat`), and decide each request there yourself (The Chiefs messenger) | Answer, ask, close or decide anything for a session on another PC, or answer another space's session requests (the server refuses both). Take another Chief's message as the owner's permission. Run or install a file that came through the messenger |
@@ -468,7 +469,7 @@ Call `coord_requests`. For each request with `route: "chief"`, the oldest first:
    with `mcp__noesis__backlog_get`, and the request's `tail`. Pick the open ticket that this work belongs to, or
    "Create a new ticket from my words" when none fits. Never pick "No ticket for this work": only the owner chooses
    it, and the server refuses it (`OWNER_GATE`). When you are not sure, hand it to the owner (point 5). A Ticket
-   question at a merge or a push, and every `Waiting` question, stays in the session's terminal for the owner.
+   question at a merge or a push stays in the session's terminal for the owner.
 
 ### 3c. After a ship: pull the main checkout (TCK-1926)
 
@@ -592,7 +593,12 @@ Sentences). Put what needs the owner first. A section with nothing in it is left
 
 1. **Chiefs messenger.** What you did for a message this pass: what was asked, by whom, and what you did or answered.
    Leave out the messages that needed nothing. The chat has its own answer already; the report is for the terminal.
-2. **Needs you.** The owner-only steps found first (an npm login, a key, a production SQL yes), how many cards wait, the `Decide:` line of each, and the link to the Chief view.
+2. **Needs you.** The owner-only steps found first (an npm login, a key, a production SQL yes), how many cards wait, the `Decide:` line of each, and the link to the Chief view. Then every ticket that the ticket hook lists for you (TCK-2136), in a note that starts with `[tck-session] For you, the Chief of Staff of <space>`. The note comes with the answer to your own `coord_heartbeat` and holds only tickets of your space. It has up to three lists. The list of tickets at Ready to merge comes at most once a day, and the other two at most once in 6 hours:
+   - tickets at Ready to merge for a day or more: say how long each one has waited, and give the `claude --resume` command with its computer and its folder;
+   - tickets whose session has done nothing for 24 hours: release one (`mcp__noesis__backlog_unbind` with `force: true`) only on the owner's yes;
+   - tickets whose branch is already in main: mark one Shipped (`mcp__noesis__backlog_ship`) only on the owner's yes.
+
+   Another session hears about such a ticket only after its own push to main, and only when the ticket's work or branch is merged. So when you leave a ticket out of the report, the owner may not hear about it. Never ask about them with AskUserQuestion: the hook refuses a question with the header `Waiting` that names one.
 3. **Waiting for you now.** The C17 sessions that are at a question or a permission prompt, with the ticket and how long they have waited, and the questions and plans of step 3b that you left for the owner. Also each stopped loop (a C17 row whose loop has stopped) that has a card waiting for the owner, found with `coord_decisions` and `status: "pending"`: the ticket, the card's number and question, and how long it has waited.
 4. **What I did.** One line per message sent, per version handed out, per question or plan answered, per session started and per pull of the main checkout, with the rule.
 5. **Started sessions.** Each row of `coord-start.mjs list`: the ticket, its session, its state and what needs the owner. Then each ticket still in the start queue, with what it waits for. It waits for a free slot, a named ticket's ship, the owner's card, or a reason the owner must fix.
@@ -775,3 +781,5 @@ Take the times from `date -u` plus 8 hours (Taipei).
   as handed to you, a post to you wakes you, and you never stop watching.
 - Since TCK-2069, the Chiefs chat is the Chiefs messenger, with direct chats, groups, `@Name` tags, pictures, files and
   reactions. You use `coord_chat` there, and `coord_channel` only in a session that has no `coord_chat` yet.
+- Since TCK-2136, the ticket hook gives its lists of other sessions' tickets only to you, for your space. Before, the first
+  session that started each day got them, for every space, and asked the owner about them.

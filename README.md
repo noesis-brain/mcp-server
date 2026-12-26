@@ -183,13 +183,17 @@ in those repositories only:
   pushed range holds the bound ticket's work, it moves to Deploying; every other open ticket in
   the range, and every waiting ticket whose branch is already merged, is listed so the user can
   confirm it and ship it with `backlog_ship`. The hook never sets Shipped itself.
-- **At a session start** (at most every 6 hours) it reports bindings with no activity for 24
-  hours, and waiting tickets whose branch was merged on GitHub. It never releases anything.
-- **Ready to merge comes back to the user.** When a session sets a ticket to Ready to merge, the
-  hook tells it to end the turn with a `Ship` question ("Ship it now" or "Not yet"). At most once
-  a day, a session start lists every ticket that has waited at Ready to merge for a day or more,
-  on any computer, and asks about each one in a `Waiting` question. The answer "Ship it now"
+- **Ready to merge asks the user.** When a session sets a ticket to Ready to merge, the hook tells
+  it to end the turn with a `Ship` question ("Ship it now" or "Not yet"). The answer "Ship it now"
   counts as "ship it".
+- **The lists of waiting and idle tickets go to the Chief of Staff.** When the server's answer to
+  `coord_heartbeat` says that this session is the Chief of Staff (`/noesis-chief`) of a Jot space,
+  the hook adds up to three lists, with tickets of that space only: tickets that have waited at
+  Ready to merge for a day or more (at most once a day), bindings with no activity for 24 hours,
+  and waiting tickets whose branch was merged on GitHub (each at most every 6 hours). The Chief
+  names them in its report. The hook never releases or ships anything. In a space where no Chief
+  runs, nobody gets these lists: the Jot page shows the tickets. Unlike the checks above, the first
+  two lists need no listed repository. The third one needs a listed repository with a `deployBranch`.
 
 The hook reads `NOESIS_API_URL` / `NOESIS_API_TOKEN` from the `noesis` server entry in
 `~/.claude.json` (where `claude mcp add` stores it). It keeps small per-session files in
@@ -282,6 +286,18 @@ The server exposes 19 MCP tools, grouped by domain:
 - `backlog_refine` — store a refinement of the ticket text, within 70%–120% of the draft's words
 
 The `/noesis-ticket` skill drives them: start a ticket, `link` the session you are already in, set the status, refine, reset, or list. It also holds the procedure for new work in a bound session. A Shipped, Merged or Dropped ticket never moves (`TICKET_CLOSED`), and closing a ticket releases its binding.
+
+### The ticket hook's lists go to the Chief of Staff (2.42.0)
+
+Before this version, the first session that started each day got a list of the tickets that wait at Ready to merge, from every Jot space, and asked the user about them. So a session about something else asked about another project's tickets.
+
+- Only the Chief of Staff of a Jot space gets that list now, with the lists of idle bindings and of merged branches, and only with that space's tickets. The server's answer to `coord_heartbeat` decides who is a Chief and of which space.
+- A session start gives no list. After `/clear` it still names the tickets bound to this folder.
+- The list after a push did not change: the session that pushed still gets the other open tickets whose work or branch is in the deploy branch.
+- The hook refuses a question with the header `Waiting` that names a ticket which the session does not hold.
+- The likely tickets of the `Ticket` question leave out tickets of a `bt-bartender` space (`~/.claude/coord-profiles.json`), unless the branch or the folder names one.
+- Run `noesis-mcp setup --with-ticket-hook` once after the update: it installs the new hook and adds `coord_heartbeat` to its PostToolUse matcher. Without the new matcher, the Chief gets no list.
+- The CLAUDE.md block is `v7`.
 
 ### The Chiefs messenger (2.41.0)
 

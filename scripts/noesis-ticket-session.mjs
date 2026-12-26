@@ -887,7 +887,7 @@ export function waitingRefusal(p, entry) {
     .map((k) => k.toUpperCase());
   const others = [...new Set(keys)].filter((k) => k !== own);
   if (!others.length) return null;
-  return `[tck-session] Refused (TCK-2136): a "${WAIT_HEADER}" question about ${others.join(', ')}, which this session does not hold. Only the Chief of Staff of a ticket's Jot space brings a waiting ticket to the owner, and it does so in its report, not in a question. Go on with this session's own work, and do not ask about ${others.length > 1 ? 'these tickets' : 'this ticket'} in another way.`;
+  return `[tck-session] Refused (TCK-2136): a "${WAIT_HEADER}" question about ${others.join(', ')}, which this session does not hold. Only the Chief of Staff of a ticket's Jot space brings a waiting ticket to the owner, and it does so in its report, not in a question. Go on with this session's own work, and do not ask about ${others.length > 1 ? 'these tickets' : 'this ticket'} in another way. The exception is a ticket whose work your own commit holds, or that this hook lists after your push: name it, and ship it with mcp__noesis__backlog_ship on the owner's yes.`;
 }
 
 /** "Ship it now" counts as "ship it": the ship steps, after a bind when the ticket is not this session's. */
@@ -1765,7 +1765,7 @@ async function staleBindings(cfg, ownSid, space) {
       }
       continue;
     }
-    // A ready_to_merge binding waits for the owner, not for its session: the waiting list asks about it.
+    // A ready_to_merge binding waits for the owner, not for its session: the waiting list names it.
     if (issue.work_status === 'ready_to_merge') continue;
     if (!inSpace(issue, space)) continue; // another space's Chief names it
     found.push({ issue: { ...issue, key: g.key, bound_session_id: g.bound }, hours: Math.floor(idle / 3600000) });
@@ -1869,7 +1869,7 @@ async function chiefLists(p, sw, { space, name }) {
   }
   if (!lines.length) return null;
   return [
-    `[tck-session] For you, the Chief of Staff of ${name} (TCK-2136). These tickets are all of your space, and no other session is told about them. Name each one under Needs you in this pass's report. Never ask about them with AskUserQuestion.`,
+    `[tck-session] For you, the Chief of Staff of ${name} (TCK-2136). These tickets are all of your space. Name each one under Needs you in this pass's report. Never ask about them with AskUserQuestion.`,
     ...lines,
   ].join('\n');
 }

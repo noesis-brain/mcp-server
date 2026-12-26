@@ -1859,7 +1859,7 @@ describe('TCK-1838: per-computer switch and the which-ticket checkpoint', () => 
     const r = await run(unbound, askWaiting(four));
     expect(denied(r)).toBe(true);
     expect(reason(r)).toMatch(/^\[tck-session\] Refused \(TCK-2136\): a "Waiting" question about TCK-2070, TCK-2037, TCK-2043, TCK-2039, which this session does not hold\./);
-    expect(reason(r)).toMatch(/do not ask about these tickets in another way/);
+    expect(reason(r)).toMatch(/do not ask about these tickets in another way\. The exception is a ticket whose work your own commit holds, or that this hook lists after your push: /);
     // A session with a ticket, too: it may ask about its own, and about no other, also next to its own.
     const bound = sandbox();
     seed(bound, { ...BOUND, status: 'ready_to_merge' });
@@ -1911,6 +1911,35 @@ describe('TCK-1838: per-computer switch and the which-ticket checkpoint', () => 
     // With no profiles file there is no bt-bartender space: the list is as it was.
     serve([...loftware, row(5)]);
     expect(await likely({ COORD_PROFILES: path.join(home, 'none.json') })).toEqual(['TCK-44', 'TCK-43', 'TCK-42', 'TCK-41', 'TCK-5']);
+  });
+
+  it('AC10: every text says that the Chief brings a waiting ticket back, and none tells a session to ask about it at its start', () => {
+    const read = (...f: string[]) => fs.readFileSync(path.join(__dirname, '..', ...f), 'utf8').replace(/\s+/g, ' ');
+    const texts = {
+      hook: read('scripts', 'noesis-ticket-session.mjs'), setup: read('src', 'cli', 'setup.ts'), block: read('templates', 'claude-md-block.md'),
+      ticket: read('skill-templates', 'noesis-ticket.md'), chief: read('skill-templates', 'noesis-chief.md'), readme: read('README.md'),
+    };
+    for (const [name, text] of Object.entries(texts)) {
+      expect(text, name).not.toMatch(/session start (?:lists|may report)|start the hook may report|At a session start\*\*|every `Waiting` question|in a `Waiting` question\. |until the waiting list|comes back at a session start/);
+    }
+    expect(texts.block).toContain('comes back in the report of the Chief of Staff of its Jot space');
+    expect(texts.ticket).toContain("Do not ask the user about a waiting ticket that this session does not hold: the hook refuses a question with the header `Waiting` that names one.");
+    // The Chief's report names the note by the words that the hook writes.
+    expect(texts.chief).toContain('starts with `[tck-session] For you, the Chief of Staff of <space>`');
+    expect(texts.hook).toContain('`[tck-session] For you, the Chief of Staff of ${name} (TCK-2136).');
+    expect(texts.readme).toContain('**The lists of waiting and idle tickets go to the Chief of Staff.**');
+    // The list after a push stays, so each text that forbids the question names that exception, and none says that no
+    // other session ever hears about such a ticket.
+    expect(texts.block).toContain("Another session asks about such a ticket only when its own commit holds the ticket's work, or when the hook lists the ticket after its push.");
+    expect(texts.ticket).toContain('The exception is a ticket whose work your own commit holds, or that the hook lists after your push: ask about it as steps 4 and 5 of the ship step say.');
+    expect(texts.ticket).toContain('the session that pushed still gets the other open tickets whose work is in the push or whose branch is merged');
+    expect(texts.chief).toContain("Another session hears about such a ticket only after its own push to main, and only when the ticket's work or branch is merged.");
+    expect(texts.readme).toContain('The list after a push did not change');
+    for (const [name, text] of Object.entries(texts)) {
+      expect(text, name).not.toMatch(/[Nn]o other session (?:is told|asks)|tells only the Chief/);
+      // The header is named only where the refusal is: no text tells a session to ask with it.
+      expect(text.replace(/refuses a question with the header `Waiting`/g, ''), name).not.toMatch(/header [`"]Waiting/);
+    }
   });
 
   it('AC1: the /clear hint stays as it was: not in a session linked again already, and not in an unlisted repository', async () => {
