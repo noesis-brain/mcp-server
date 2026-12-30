@@ -121,6 +121,18 @@ async function main(): Promise<void> {
     return;
   }
 
+  // `noesis-mcp report <file> [--send]` sends an error report to the maker of Noesis (TCK-2179).
+  if (subcommand === 'report') {
+    const { parseReportArgs, runReport } = await import('./cli/report.js');
+    try {
+      process.exitCode = await runReport(parseReportArgs(process.argv.slice(3)), { env: ownEnv });
+    } catch (err) {
+      console.error(`noesis-mcp report: ${err instanceof Error ? err.message : String(err)}`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+
   // `noesis-mcp agent` runs the Local Agent daemon (ai_mode = claude-subscription):
   // it polls the Noesis agent-job queue and runs jobs on your own Claude subscription.
   if (subcommand === 'agent') {

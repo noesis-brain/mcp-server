@@ -220,6 +220,29 @@ For each key that is `missing`, show its row and its steps below. The page behin
 - `problem` means that a key is saved but cannot answer: it has no credit or no quota left, or it is not valid any more.
 - The user may skip this part.
 
+## When a step fails
+
+When a step of this run fails and you cannot solve it, offer to tell the maker of Noesis. Do not offer it when the user pressed Deny, did not answer in time, or stopped on their own.
+
+1. Write a short report into a new file in a temporary folder: what the user wanted to do, the command, its exit code, the last lines of its output, the operating system and the version of Node.js. Write no token, no key and no text of a note.
+2. Run this command. It sends nothing. It prints the text as it would be sent, with tokens and keys removed.
+
+```bash
+npx -y @noesis-brain/mcp-server@latest report <file>
+```
+
+3. Show the user the whole printed text. Say that it goes to the maker of Noesis, who sees their name and email address. Ask whether you may send it. Use the AskUserQuestion tool when you have it.
+4. Only after a yes, run this command:
+
+```bash
+npx -y @noesis-brain/mcp-server@latest report <file> --send
+```
+
+   - It ends with code 0: sent. The answer comes into their Messenger at https://noesisbrain.com, in the conversation with "Noesis".
+   - It ends with another code: nothing was sent. Give the user the printed text to copy into that conversation.
+
+When the command of step 2 ends with code 2, this computer has no saved sign-in. Do not run step 4: give the user the printed text to copy into that conversation. When the command does not run at all, give them your own text.
+
 ## The end
 
 Say in a few lines what works now. Then name the skills for the next days, each with its moment:

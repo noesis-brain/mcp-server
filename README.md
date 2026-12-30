@@ -353,6 +353,14 @@ The server has more than 100 MCP tools. These are the main ones, grouped by doma
 
 The `/noesis-ticket` skill drives them: start a ticket, `link` the session you are already in, set the status, refine, reset, or list. It also holds the procedure for new work in a bound session. A Shipped, Merged or Dropped ticket never moves (`TICKET_CLOSED`), and closing a ticket releases its binding.
 
+### /noesis-init can tell the maker about a failed step (2.50.0)
+
+- When a step of `/noesis-init` fails, it offers to send a short report to the maker of Noesis. It shows you the whole
+  text first, and sends it only after your yes. The answer comes to your Messenger, in the conversation with "Noesis".
+- `noesis-mcp report <file>` prints the text as it would be sent, with tokens and keys removed, and sends nothing.
+  `--send` sends it with your saved sign-in. Without a sign-in, you get the text to paste into the conversation yourself.
+- It needs a Noesis server that has the conversation with its maker.
+
 ### A Chief of Staff always has a running watcher (2.49.0)
 
 - Every run of `/noesis-chief` goes on in watch mode: with no argument, with `watch`, with `start` and with `close`. Before this version, a run with no argument made one pass and stopped. No watcher ran then, so no message in the Chiefs messenger woke that Chief. There are two exceptions: `--factory` keeps its own watcher, and on a Noesis server without the coordination routes no watcher runs (report-only mode).
@@ -622,6 +630,7 @@ src/
 ├── cli/setup.ts                # `noesis-mcp setup` subcommand
 ├── cli/login.ts                # `noesis-mcp login`: sign in with the browser, save the token
 ├── cli/loginCheck.ts           # `noesis-mcp login --check`
+├── cli/report.ts               # `noesis-mcp report`: an error report to the maker of Noesis
 ├── credentials.ts              # The saved token (~/.noesis-agent/credentials.json)
 ├── types/index.ts              # Shared TypeScript types
 └── utils/suggestPath.ts        # Path-completion helpers

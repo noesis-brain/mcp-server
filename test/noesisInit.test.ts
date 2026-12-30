@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { EXIT, LOGIN_WAIT_MS, parseLoginArgs } from '../src/cli/login.js';
+import { parseReportArgs, REPORT_EXIT } from '../src/cli/report.js';
 import { NoesisClient } from '../src/api/NoesisClient.js';
 import { formatPackage, formatSetupStatus, registerSetupStatusTool } from '../src/tools/setupStatus.js';
 
@@ -241,10 +242,23 @@ describe('the skill /noesis-init (AC6)', () => {
       'claude mcp add noesis --scope user -e NOESIS_API_URL=https://noesisbrain.com -- npx -y @noesis-brain/mcp-server@latest',
       'claude mcp add noesis --scope user -e NOESIS_API_URL=https://noesisbrain.com -- cmd /c npx -y @noesis-brain/mcp-server@latest',
       'claude mcp remove noesis --scope <scope>',
+      'npx -y @noesis-brain/mcp-server@latest report <file>',
+      'npx -y @noesis-brain/mcp-server@latest report <file> --send',
     ]);
+    expect(parseReportArgs(['file.txt', '--send'])).toMatchObject({ send: true });
     expect(parseLoginArgs(['--check'])).toMatchObject({ check: true });
     // An npx command without @latest can start an old version from the cache, which does not know `login`.
     for (const m of SKILL.matchAll(/npx[^\n`]*@noesis-brain\/mcp-server(\S*)/g)) expect([m[0], m[1].startsWith('@latest')]).toEqual([m[0], true]);
+  });
+
+  it('after a failed step shows the report first, and sends it only after a yes (TCK-2179)', () => {
+    const part = SKILL.slice(SKILL.indexOf('## When a step fails'), SKILL.indexOf('## The end')).replace(/\s+/g, ' ');
+    const order = ['report <file> ```', 'Show the user the whole printed text.', 'Ask whether you may send it.', 'Only after a yes', 'report <file> --send'];
+    expect(order.map((s) => part.indexOf(s))).toEqual(order.map((s) => part.indexOf(s)).sort((a, b) => a - b));
+    expect(order.every((s) => part.includes(s))).toBe(true);
+    expect(part).toContain('Write no token, no key and no text of a note.');
+    expect(part).toContain('this computer has no saved sign-in. Do not run step 4: give the user the printed text');
+    expect([...part.matchAll(/ends with code (\d)/g)].map((m) => Number(m[1]))).toEqual([REPORT_EXIT.ok, REPORT_EXIT.noSignIn]);
   });
 
   it('keeps secrets out of the chat', () => {
