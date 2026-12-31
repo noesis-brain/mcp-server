@@ -470,6 +470,7 @@ export function registerTools(server: McpServer, services: ToolServices): void {
       const signalFlags = [
         (note as any).is_favorite ? 'favorite' : null,
         (note as any).is_pinned ? 'pinned' : null,
+        (note as any).is_flagged ? 'to read' : null,
         Number((note as any).points) > 0 ? `${(note as any).points} pts` : null,
       ].filter(Boolean);
       if (signalFlags.length > 0) {
@@ -851,16 +852,17 @@ export function registerTools(server: McpServer, services: ToolServices): void {
       limit: z.number().optional().describe('Maximum number of notes to return (default: 20)'),
       root: z.string().optional().describe('Filter to specific root folder'),
       catalog: z.string().optional().describe('Filter to notes in a specific catalog (e.g., "Work", "Claude")'),
-      recent: z.number().optional().describe('Only show notes modified in the last N days')
+      recent: z.number().optional().describe('Only show notes modified in the last N days'),
+      to_read: z.boolean().optional().describe('true lists only the notes flagged "To read"')
     },
     async (args) => {
-      const { limit = 20, root, catalog, recent } = args;
+      const { limit = 20, root, catalog, recent, to_read } = args;
 
       let notes;
       if (recent) {
-        notes = await client.getRecentNotes(recent, limit);
+        notes = await client.getRecentNotes(recent, limit, to_read);
       } else {
-        notes = await client.listNotes({ limit, root, catalog });
+        notes = await client.listNotes({ limit, root, catalog, to_read });
       }
 
       if (notes.length === 0) {
@@ -875,12 +877,14 @@ export function registerTools(server: McpServer, services: ToolServices): void {
       const formatted = notes.map((note, index) => {
         const fav = note.is_favorite ? '⭐ ' : '';
         const pts = note.points ? ` [${note.points} pts]` : '';
-        return `${index + 1}. ${fav}**${note.title || 'Untitled'}**${pts} (ID: ${note.id})\n   ${note.file_path}`;
+        const toRead = note.is_flagged ? '[To read] ' : '';
+        return `${index + 1}. ${toRead}${fav}**${note.title || 'Untitled'}**${pts} (ID: ${note.id})\n   ${note.file_path}`;
       }).join('\n\n');
 
+      const kind = to_read ? 'Notes to read' : 'Notes';
       const title = recent
-        ? `Notes modified in the last ${recent} days (${notes.length}):`
-        : `Notes (${notes.length}):`;
+        ? `${kind} modified in the last ${recent} days (${notes.length}):`
+        : `${kind} (${notes.length}):`;
 
       return {
         content: [{
@@ -2706,27 +2710,28 @@ export function registerTools(server: McpServer, services: ToolServices): void {
   );
 
   /**
-   * Update note signals (favorite, points)
+   * Update note signals (favorite, points, "To read")
    */
   server.tool(
     'update_signals',
-    'Update a note\'s favorite status and/or points. Use to mark notes as favorite or adjust their point value (0-150).',
+    'Update a note\'s favorite status, points and/or "To read" flag. Use to mark notes as favorite, adjust their point value (0-150), or add a note to the notes to read.',
     {
       note_id: z.number().describe('The note ID to update'),
       is_favorite: z.boolean().optional().describe('Set favorite status'),
-      points: z.number().min(0).max(150).optional().describe('Set points value (0-150)')
+      points: z.number().min(0).max(150).optional().describe('Set points value (0-150)'),
+      to_read: z.boolean().optional().describe('Set or clear the "To read" flag')
     },
     async (args) => {
-      const { note_id, is_favorite, points } = args;
+      const { note_id, is_favorite, points, to_read } = args;
 
-      if (is_favorite === undefined && points === undefined) {
+      if (is_favorite === undefined && points === undefined && to_read === undefined) {
         return {
-          content: [{ type: 'text', text: 'At least one of is_favorite or points is required.' }],
+          content: [{ type: 'text', text: 'At least one of is_favorite, points or to_read is required.' }],
           isError: true
         };
       }
 
-      const success = await client.updateNoteSignals(note_id, { is_favorite, points });
+      const success = await client.updateNoteSignals(note_id, { is_favorite, points, is_flagged: to_read });
       if (!success) {
         return {
           content: [{ type: 'text', text: `Failed to update signals for note ${note_id}. Note may not exist.` }],
@@ -2737,6 +2742,7 @@ export function registerTools(server: McpServer, services: ToolServices): void {
       const parts: string[] = [];
       if (is_favorite !== undefined) parts.push(`favorite: ${is_favorite ? 'Yes ⭐' : 'No'}`);
       if (points !== undefined) parts.push(`points: ${points}`);
+      if (to_read !== undefined) parts.push(`to read: ${to_read ? 'Yes' : 'No'}`);
 
       return {
         content: [{ type: 'text', text: `Updated note ${note_id}: ${parts.join(', ')}` }]

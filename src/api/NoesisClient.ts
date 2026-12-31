@@ -136,6 +136,8 @@ export interface Note {
   catalogs?: string[];
   points?: number;
   is_favorite?: boolean;
+  /** The "To read" flag. */
+  is_flagged?: boolean;
   modified_at?: string;
   root_id?: number;
   importance_score?: number;
@@ -1037,22 +1039,24 @@ export class NoesisClient {
     return result.notes;
   }
 
-  async listNotes(options: { limit?: number; offset?: number; root?: string; catalog?: string } = {}): Promise<Note[]> {
+  async listNotes(options: { limit?: number; offset?: number; root?: string; catalog?: string; to_read?: boolean } = {}): Promise<Note[]> {
     const params = new URLSearchParams();
     if (options.limit) params.append('limit', String(options.limit));
     if (options.offset) params.append('offset', String(options.offset));
     if (options.root) params.append('root', options.root);
     if (options.catalog) params.append('catalog', options.catalog);
+    if (options.to_read) params.append('to_read', 'true');
 
     const result = await this.request<{ notes: Note[] }>('GET', `/api/mcp/notes?${params}`);
     return result.notes;
   }
 
-  async getRecentNotes(days: number = 7, limit: number = 20): Promise<Note[]> {
+  async getRecentNotes(days: number = 7, limit: number = 20, toRead?: boolean): Promise<Note[]> {
     const params = new URLSearchParams({
       recent: String(days),
       limit: String(limit)
     });
+    if (toRead) params.append('to_read', 'true');
 
     const result = await this.request<{ notes: Note[] }>('GET', `/api/mcp/notes?${params}`);
     return result.notes;
@@ -1370,7 +1374,7 @@ export class NoesisClient {
 
   async updateNoteSignals(
     id: number,
-    signals: { is_favorite?: boolean; points?: number }
+    signals: { is_favorite?: boolean; points?: number; is_flagged?: boolean }
   ): Promise<boolean> {
     try {
       await this.request('PUT', `/api/mcp/notes/${id}/signals`, signals);

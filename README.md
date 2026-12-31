@@ -376,6 +376,13 @@ The server has more than 100 MCP tools. These are the main ones, grouped by doma
 
 The `/noesis-ticket` skill drives them: start a ticket, `link` the session you are already in, set the status, refine, reset, or list. It also holds the procedure for new work in a bound session. A Shipped, Merged or Dropped ticket never moves (`TICKET_CLOSED`), and closing a ticket releases its binding.
 
+### Claude Code sees the "To read" flag (2.55.0)
+
+- `list_notes` takes `to_read: true` and lists only the notes that you flagged "To read". Each flagged note has the mark `[To read]` in every `list_notes` result.
+- `update_signals` takes `to_read`, which sets or clears the flag of a note. It does not change the text of the note.
+- `get_note` shows `to read` among the signals of a flagged note.
+- The flag is the flag button of the web app. The tools need a Noesis server that knows `to_read`. An older server ignores the filter.
+
 ### A question can go on without an answer (2.54.0)
 
 Off by default. With `"goOnAfterMinutes": 59` in `~/.claude/noesis-ticket.json`, a held question that nobody answers takes
