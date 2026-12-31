@@ -103,7 +103,7 @@ When the user asks to tag tickets, call `backlog_tags` with `action: "add"` or `
 
 ## The space of a new ticket
 
-Every ticket is in one Jot space, and a space can say what it is for. Before you create a ticket, read `backlog_spaces` and pass as `space` the one whose description fits the request. When no description fits, leave `space` out. When the answer of `backlog_upsert_issue` holds a space check and another space fits better, move the ticket with `backlog_move_tickets`. In both cases, tell the user which space the ticket is in.
+Every ticket is in one Jot space, and a space can say what it is for. Before you create a ticket, read `backlog_spaces` and pass as `space` the one whose description fits the request. A space with a `system_key` is built in and is not a choice. When no description fits, leave `space` out. When the answer of `backlog_upsert_issue` holds a space check and another space fits better, move the ticket with `backlog_move_tickets`. In both cases, tell the user which space the ticket is in.
 
 ## New work in a bound session
 

@@ -14,7 +14,7 @@
 
 ### Spaces: choose one for a new note or a new ticket
 - Every note and every Jot ticket is in one space, and a space can say what it is for. A new note goes to the default space unless a folder rule places it. A new ticket goes there unless it names another space.
-- Choose by the descriptions: read `mcp__noesis__list_note_spaces` for a note, or `mcp__noesis__backlog_spaces` for a ticket. For a ticket, pass `space` when you create it.
+- Choose by the descriptions: read `mcp__noesis__list_note_spaces` for a note, or `mcp__noesis__backlog_spaces` for a ticket. For a ticket, pass `space` when you create it. A Jot space with a `system_key` is built in and is not a choice.
 - When `sync_notes` or `backlog_upsert_issue` answers a space check, and another space fits better than the default one, move the item at once (`mcp__noesis__move_notes_to_space`, `mcp__noesis__backlog_move_tickets`) and tell the user which space it is in. Leave it when no space clearly fits.
 - When the user asks for it, write what a space is for (`mcp__noesis__set_note_space_description`, `mcp__noesis__backlog_upsert_space`). Never write one unasked.
 
