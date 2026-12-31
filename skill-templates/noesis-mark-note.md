@@ -27,7 +27,7 @@ $ARGUMENTS
 
 ## Steps
 
-When the mark tools are missing, or each call fails with `Not found` for a note that exists, say that the package or the server is older than these tools, and stop.
+When the mark tools are missing, or each call fails with `Not found` for a note that exists and is not in the trash, say that the package or the server is older than these tools, and stop.
 
 ### 1. Read the note and its marks
 
@@ -45,12 +45,13 @@ In each section, 1 to 3 marks:
 |---|---|---|
 | `highlight` | the one sentence, or part of a sentence, that carries the section | the default yellow |
 | `circle` or `rectangle` | a key term where it is first explained; `rectangle` for two terms that are compared | the default red |
-| `text_note` | a place where a reader may ask why, or may misread: a comment of at most 25 words that answers it | the default blue |
+| `text_note` | a place where a reader may ask why, or may misread: a comment of at most 15 words that answers it, so that its card stays two lines high | the default blue |
 | `underline` | a warning, or a limit that is easy to miss | the default blue |
 
 Then mark 2 to 4 headings of the contents list, the ones to read first: `highlight` or `circle`.
 
 - A comment says something that the text does not: why, an example, or what would go wrong. Never repeat the sentence.
+- **Put a comment where its card has room.** The card is drawn to the right of the quoted words, on the same line, and on a small screen a card after a long line is cut off. Quote 2 to 5 words at the end of a paragraph or list item whose last line is short. A line of the page holds about 100 characters. When a section has no such place, give it another mark.
 - Never mark the table of contents, the sources, a code block or a formula.
 - A note in another language than English gets comments in its own language.
 
