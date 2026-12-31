@@ -101,6 +101,10 @@ With a tag (`list Customer A`), or when the user asks for the tickets with a tag
 
 When the user asks to tag tickets, call `backlog_tags` with `action: "add"` or `"remove"`, the `keys` and the `tags`. It adds and removes only the tags you name, so a ticket's other tags stay. Reuse a tag that is in use before you make a new one.
 
+## The space of a new ticket
+
+Every ticket is in one Jot space, and a space can say what it is for. Before you create a ticket, read `backlog_spaces` and pass as `space` the one whose description fits the request. A space with a `system_key` is built in and is not a choice. When no description fits, leave `space` out. When the answer of `backlog_upsert_issue` holds a space check and another space fits better, move the ticket with `backlog_move_tickets`. In both cases, tell the user which space the ticket is in.
+
 ## New work in a bound session
 
 This is the standard procedure, not a special case. When this session holds a ticket and a new plan starts, decide first whether the plan belongs to that ticket.
@@ -108,7 +112,7 @@ This is the standard procedure, not a special case. When this session holds a ti
 - **It belongs** (a fix, the next round, a change the user asked for): re-plan the same ticket. Set it to `planning`, refine its text again if the scope changed, and give it a short title if its title is the whole draft (`backlog_upsert_issue(key, title)`, using the user's first sentence). Ask nothing.
 - **It does not belong, or it deserves its own ticket:** before `ExitPlanMode`, suggest a new ticket and say why in one sentence. The user may decline; then re-plan the same ticket as above. If they agree, do these steps in this order, because a status change needs the binding:
   1. Set the current ticket to the status it really reached (`backlog_set_status`).
-  2. Create the new ticket with `backlog_upsert_issue`. Its text is the user's own words for the new request.
+  2. Create the new ticket with `backlog_upsert_issue`, in the space that fits it (see "The space of a new ticket"). Its text is the user's own words for the new request.
   3. A short session: `backlog_bind(new key, switch: true)`, which releases the old ticket. A long session: `backlog_unbind` the old ticket and leave the new one for a new session, which binds it there.
 - **Not sure:** ask the user once.
 - **New input on delivered work (TCK-2000).** When the user types new input into a session whose ticket is at `ready_to_merge` or `iterating`, and it asks for a change or reports a problem (often after a manual test), first post the user's request on the ticket with `backlog_post_message` (their own words, with the English corrected), and set the ticket to `iterating`. The Chief of Staff and Live-Chat read the ticket, not this session. The ticket hook reminds you. A plain question, a "ship it" or an answer to the hook's own question is not new input.
@@ -129,7 +133,7 @@ With the ticket hook, and a repository listed in `~/.claude/noesis-ticket.json`,
 
 1. Ask the user one `AskUserQuestion` whose header is exactly `Ticket`. The options are up to two likely tickets (label: the key, such as `TCK-12`), then `Create a new ticket from my words`, then `No ticket for this work`.
 2. A ticket: bind it at the status the work has really reached (`backlog_bind(key, status)`), then retry.
-3. A new ticket: create it from the user's own words (`backlog_upsert_issue`), bind it, then retry.
+3. A new ticket: create it from the user's own words (`backlog_upsert_issue`, in the space that fits it), bind it, then retry.
 4. `No ticket for this work`: just retry. The hook records the answer for the rest of the session.
 
 Never answer the question yourself, and never bind a ticket the user did not choose. `/noesis-loop` asks this question at its start, before anything can be stopped. A loop that a loop supervisor registered is not stopped at its commits: it gets a note, and goes on without a ticket.

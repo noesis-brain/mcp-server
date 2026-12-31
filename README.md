@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![MCP](https://img.shields.io/badge/MCP-Model%20Context%20Protocol-blue)](https://modelcontextprotocol.io/)
 
-Official [Model Context Protocol](https://modelcontextprotocol.io/) server for [Noesis](https://noesisbrain.com), the markdown notes manager for Claude Code. Search, sync, and manage your `.md` knowledge base via more than 100 tools and 32 skills — turn your notes into a first-class context source for every prompt.
+Official [Model Context Protocol](https://modelcontextprotocol.io/) server for [Noesis](https://noesisbrain.com), the markdown notes manager for Claude Code. Search, sync, and manage your `.md` knowledge base via more than 100 tools and 33 skills — turn your notes into a first-class context source for every prompt.
 
 ## What This Is
 
@@ -67,7 +67,7 @@ To run the server from a clone of this repository, run `npm install` and `npm ru
 ## Optional: CLAUDE.md conventions & skills
 
 `noesis-mcp setup` installs Noesis's CLAUDE.md conventions (how Claude reads, writes, and
-syncs your notes) and 32 skills. A skill is a command that you type in Claude Code, such as `/noesis-session-note`.
+syncs your notes) and 33 skills. A skill is a command that you type in Claude Code, such as `/noesis-session-note`.
 
 **Start**
 
@@ -86,6 +86,7 @@ syncs your notes) and 32 skills. A skill is a command that you type in Claude Co
 **Improve a note**
 
 - `/noesis-mark-note` — mark a note for study: highlight its key sentences, circle key terms, add short comments and mark headings. You can remove the marks again.
+- `/noesis-sort-spaces` — sort the notes of one space, such as the default one, into your other spaces by what each space is for. It moves them only after your yes.
 - `/noesis-refine-note` — metadata, structure, tables, diagrams, links and relations of one note or of a set, such as the notes of today or your favorites. It changes your text only after your yes.
 - `/noesis-note-diagrams` — check the diagrams of a note, and draw them again as clear pictures.
 - `/noesis-study-note-review` — ask a reader who has never seen the note what it does not teach, and fill the gaps.
@@ -356,6 +357,8 @@ The server has more than 100 MCP tools. These are the main ones, grouped by doma
 - `set_note_related_codes` — link a note to codebases via the codebase registry
 - `update_relations` — auto-detect and update inter-note relations
 - `update_signals` — set favorite / pinned / importance / quality scores
+- `list_note_spaces`, `set_note_space_description` — your note spaces and what each is for; a locked space is not listed
+- `list_space_notes`, `move_notes_to_space` — the notes of one space, a page at a time, and the move of notes into a space
 - `rate_importance`, `rate_quality` — AI-assisted scoring
 
 ### Roots + codebases
@@ -375,6 +378,15 @@ The server has more than 100 MCP tools. These are the main ones, grouped by doma
 - `backlog_finish_refinement` — finish a note-refining ticket: store the summary and the changed sections, and ship it
 
 The `/noesis-ticket` skill drives them: start a ticket, `link` the session you are already in, set the status, refine, reset, or list. It also holds the procedure for new work in a bound session. A Shipped, Merged or Dropped ticket never moves (`TICKET_CLOSED`), and closing a ticket releases its binding.
+
+### Claude chooses the space of a new note or ticket (2.56.0)
+
+- A note space can now say what it is for. Write it in the app ("Manage spaces"), or ask Claude.
+- When `sync_notes` creates a note that no folder rule placed, its answer lists your spaces and what each is for. A captured session, a quick note and an account with one note space get no list. Claude moves the note when another space fits better, and tells you. A ticket created without a space gets the same check with your Jot spaces.
+- New tools: `list_note_spaces`, `set_note_space_description`, `move_notes_to_space` and `list_space_notes`. A locked note space is not listed, and no tool creates, renames or deletes a note space.
+- The new skill `/noesis-sort-spaces` sorts the notes that are already in a space, after your yes.
+- The CLAUDE.md block is now v8. Run `noesis-mcp setup` again to install it and the skill.
+- The four note space tools need a Noesis server with `/api/mcp/note-spaces`. With an older server, each of them gives an error, and `sync_notes` adds no space check. A new ticket still gets one.
 
 ### Claude Code sees the "To read" flag (2.55.0)
 

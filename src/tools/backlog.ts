@@ -30,6 +30,7 @@ import type { NoesisClient } from '../api/NoesisClient.js';
 import { currentSessionRef } from './claudeSessions.js';
 import { machineLabel } from '../machineLabel.js';
 import { ticketContentWithPictures } from './ticketPictures.js';
+import { ticketSpaceCheck } from './spaceCheck.js';
 
 // 'rejected' rides along for set_stage's parked disposal and as a backlog_get
 // list filter; it is NOT a stage the loop may reach from un-parked items.
@@ -214,7 +215,7 @@ export function registerBacklogTools(server: McpServer, client: NoesisClient): v
 
   server.tool(
     'backlog_upsert_issue',
-    'Create a Backlog issue (no key; groom may create in jot/refined/materialized; `space` puts it in a Jot space, else it goes to the default space; `tags` gives it tags) or update an existing one (with key; content fields only before approval, bookkeeping fields until terminal; to move a ticket to another space use backlog_move_tickets, to change its tags backlog_tags).',
+    'Create a Backlog issue (no key; groom may create in jot/refined/materialized; `space` puts it in a Jot space, else it goes to the default space, so read backlog_spaces and pass the space whose description fits the ticket; `tags` gives it tags) or update an existing one (with key; content fields only before approval, bookkeeping fields until terminal; to move a ticket to another space use backlog_move_tickets, to change its tags backlog_tags).',
     {
       key: z.string().optional().describe('Existing issue key to update; omit to create'),
       title: z.string().optional(),
@@ -244,7 +245,13 @@ export function registerBacklogTools(server: McpServer, client: NoesisClient): v
         }
         if (!args.title) return errText(new Error('title is required to create an issue'));
         const body = Object.fromEntries(Object.entries(args).filter(([, v]) => v !== undefined));
-        return jsonText(await client.backlogCreate(body));
+        const created = await client.backlogCreate(body);
+        const answer = jsonText(created);
+        if (args.space === undefined) {
+          const check = await ticketSpaceCheck(client, (created as { issue?: { key?: string } }).issue?.key ?? 'The new ticket');
+          if (check) answer.content.push({ type: 'text' as const, text: check });
+        }
+        return answer;
       } catch (e) {
         return errText(e);
       }

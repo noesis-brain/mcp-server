@@ -225,6 +225,7 @@ When one request passes through three or more programs, draw one graph of the wh
    3. Take 2 to 5 notes. When nothing fits, take none.
    4. Write the whole set in one call: `mcp__noesis__update_relations(note_id, relations: [...])`. The call replaces the old set, so include the relations that are already there. The types are `related`, `references`, `implements`, `extends` and `supersedes`.
 4. **Links to other notes** use the number of the note: `https://noesisbrain.com/notes/<id>`. A link to a file name does not open in Noesis.
+5. **Space, for a new note.** A new note is in the default space unless a folder rule places it. When `sync_notes` answers a space check, or `mcp__noesis__list_note_spaces` shows a space whose description fits the note better, move it with `mcp__noesis__move_notes_to_space` and tell the user which space it is in. When no space clearly fits, leave it.
 
 Never write a token, a password or an API key into a note. When a source holds one, write `<removed>`.
 

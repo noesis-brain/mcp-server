@@ -85,6 +85,8 @@ export interface BidirectionalSyncResult {
     action: 'pushed_create' | 'pushed_update' | 'pulled_create' | 'pulled_update' | 'skipped' | 'skipped_unsafe' | 'conflict' | 'error' | 'resolved';
     reason?: string;
   }>;
+  /** New notes that no folder rule placed; the answer asks which space they belong to (TCK-2190). */
+  unsorted: Array<{ id: number; file: string }>;
 }
 
 export interface SyncStatus {
