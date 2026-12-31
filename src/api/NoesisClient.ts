@@ -159,6 +159,31 @@ export interface EditedOnlineNote {
   root_local_paths?: Record<string, string>;
 }
 
+/** A note space as the server lists it (TCK-2190). A locked space is never listed. */
+export interface NoteSpace {
+  id: number;
+  name: string;
+  /** What the space is for. */
+  description: string | null;
+  is_default: boolean;
+  /** New notes under this vault folder go to the space without a choice. */
+  folder_rule: string | null;
+  note_count: number;
+}
+
+export interface NoteSpaceNotesPage {
+  space: { id: number; name: string };
+  notes: Array<{
+    id: number;
+    title: string | null;
+    description: string | null;
+    keywords: string[];
+    relative_path: string;
+    source: string | null;
+  }>;
+  next_after: number | null;
+}
+
 /** The answer of PUT /api/mcp/notes/:id/title (TCK-1987). */
 export interface NoteTitleChange {
   id: number;
@@ -1768,6 +1793,29 @@ export class NoesisClient {
     if (params.tag !== undefined) qs.set('tag', params.tag);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return this.request('GET', `/api/mcp/backlog/issues${suffix}`);
+  }
+
+  // ── Note spaces (TCK-2190). A space is named by its id, its name or "default". A locked space does not exist
+  // here. The error code (SPACE_NOT_FOUND, NOT_FOUND, SPACE_LOCKED) stays in the message. ──
+
+  async noteSpaces(): Promise<{ spaces: NoteSpace[] }> {
+    return this.requestWithCode<{ spaces: NoteSpace[] }>('GET', '/api/mcp/note-spaces');
+  }
+
+  async describeNoteSpace(space: string, description: string | null): Promise<{ space: NoteSpace }> {
+    return this.requestWithCode<{ space: NoteSpace }>('PATCH', `/api/mcp/note-spaces/${encodeURIComponent(space)}`, { description });
+  }
+
+  async moveNotesToSpace(space: string | number, noteIds: number[]): Promise<{ moved: number; space: { id: number; name: string } }> {
+    return this.requestWithCode('POST', '/api/mcp/note-spaces/move', { space, note_ids: noteIds });
+  }
+
+  async listSpaceNotes(space: string, page: { after?: number; limit?: number } = {}): Promise<NoteSpaceNotesPage> {
+    const qs = new URLSearchParams();
+    if (page.after !== undefined) qs.set('after', String(page.after));
+    if (page.limit !== undefined) qs.set('limit', String(page.limit));
+    const query = qs.toString();
+    return this.requestWithCode<NoteSpaceNotesPage>('GET', `/api/mcp/note-spaces/${encodeURIComponent(space)}/notes${query ? `?${query}` : ''}`);
   }
 
   // ── Jot spaces (2.22.0, TCK-1950). A space is named by its id, its name or "default". The error

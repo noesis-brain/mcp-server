@@ -27,6 +27,7 @@ import { registerCoordTools } from './coord.js';
 import { registerExamTools } from './exam.js';
 import { registerNoteTitleTools, metadataUpdateReply } from './noteTitle.js';
 import { registerSectionMarkerTools } from './sectionMarkers.js';
+import { registerNoteSpaceTools } from './noteSpaces.js';
 import { registerNoteMarkTools } from './noteMarks.js';
 import { registerNoteImageTools } from './noteImages.js';
 import { registerSetupStatusTool } from './setupStatus.js';
@@ -277,6 +278,7 @@ export function registerTools(server: McpServer, services: ToolServices): void {
   registerExamTools(server, client);
   registerNoteTitleTools(server, client);
   registerSectionMarkerTools(server, client);
+  registerNoteSpaceTools(server, client);
   registerNoteMarkTools(server, client);
   registerNoteImageTools(server, client);
   registerSetupStatusTool(server, client);
