@@ -332,6 +332,13 @@ describe('a gap inside a paragraph', () => {
     expect(findAnchor(plan('<details>'), { quote: '\u2b50 Plan' })).toEqual({ ok: false, reason: 'not_found' });
   });
 
+  it('tells code blocks apart as the app does: a longer fence, another sign, and a fence with a language', () => {
+    const tail = '\n\n<details>\n<summary>x</summary> gone words\n\nbody\n\n</details>\n';
+    for (const fences of ['````\n```\n````', '~~~\n```\n~~~', '```\n```python\n```']) {
+      expect(findAnchor(fences + tail, { quote: 'gone words' }), fences).toEqual({ ok: false, reason: 'not_found' });
+    }
+  });
+
   it('takes no words when the markup that the app adds shows as text', () => {
     // The unclosed <style> turns the rest into text, the app's own toggle picture too.
     const note = 'Read this line.\n\n> <style> <svg>\n\n<details>\n<summary>More</summary>\n\nbody\n\n</details>\n\nlast line\n';

@@ -327,6 +327,9 @@ The server has more than 100 MCP tools. These are the main ones, grouped by doma
 - `upload_note_image` — upload picture files from this computer (PNG, JPEG, GIF, WebP, at most 4.4 MB each) and get the Markdown line that shows each one in a note on every computer; whoever has the link can open the picture without signing in
 - `get_section_markers` — list a note's TOC headings with their ids and markers
 - `set_check_markers` — add, tick, untick or remove check markers (tick boxes) on TOC headings; every other marker stays as it is
+- `get_note_marks` — list the marks on a note's text and the markers on its TOC headings, each with its id
+- `add_note_marks` — highlight, underline, circle, box or comment on words of a note, and mark TOC headings
+- `remove_note_marks` — remove the marks that `add_note_marks` made and that you did not change
 - `move_note` — move a note's file path
 - `trash_note` — soft-delete (recoverable)
 - `set_note_catalogs` — assign catalog tags
@@ -352,6 +355,14 @@ The server has more than 100 MCP tools. These are the main ones, grouped by doma
 - `backlog_finish_refinement` — finish a note-refining ticket: store the summary and the changed sections, and ship it
 
 The `/noesis-ticket` skill drives them: start a ticket, `link` the session you are already in, set the status, refine, reset, or list. It also holds the procedure for new work in a bound session. A Shipped, Merged or Dropped ticket never moves (`TICKET_CLOSED`), and closing a ticket releases its binding.
+
+### Claude Code can mark a note (2.52.0)
+
+- `add_note_marks` takes words of a note, as they read on the page, and adds a highlight, an underline, a circle, a box or a comment on them. It also marks headings of the contents list. `dry_run` shows what would be added.
+- The words must be in one paragraph, list item, heading or table cell. When they are there more than once, `before` or `after` names the place. The tool refuses words that it cannot place exactly, and says why. Words in code blocks, formulas and pictures cannot be marked.
+- Sending the same mark twice adds it once. `remove_note_marks` removes only marks that the tool made and that you did not change. Your own marks never change.
+- You see the marks in the web app, and can change or remove each one. An open note page shows them after a reload.
+- The tools need a Noesis server with `/api/mcp/notes/:id/marks`. With an older server, each call gives an error.
 
 ### /noesis-init can tell the maker about a failed step (2.50.0)
 

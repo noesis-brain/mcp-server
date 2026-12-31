@@ -194,6 +194,60 @@ export interface SectionMarkersResult {
   orphans: Array<{ id: string; markers: SectionMarker[] }>;
 }
 
+/** A mark on the text of a note, as GET /api/mcp/notes/:id/marks lists it (TCK-2185). */
+export interface ListedTextMark {
+  id: number;
+  type: string;
+  anchor_text: string;
+  comment?: string;
+  block_index: number | null;
+  source: string;
+  /** Only on the marks that add_note_marks made: the user changed it since. */
+  edited?: boolean;
+}
+
+export interface NoteMarksResult {
+  note: { id: number; title: string | null; hash: string; content: string };
+  marks: ListedTextMark[];
+  headings: Array<{ id: string; level: number; text: string; markers: Array<{ id: number; kind: string; source: string; edited?: boolean }> }>;
+}
+
+/** One ready mark of POST /api/mcp/notes/:id/marks: the anchor that noteAnchor.ts built. */
+export interface ToolTextMark {
+  type: string;
+  anchor_text: string;
+  anchor_prefix: string;
+  anchor_suffix: string;
+  block_index: number;
+  block_hash: string;
+  place: string;
+  comment?: string;
+  color?: string;
+}
+
+export interface NoteMarksChange {
+  note_hash: string;
+  dry_run?: boolean;
+  marks?: ToolTextMark[];
+  paragraphs?: string[];
+  headings?: Array<{ id: string; type: string; color?: string }>;
+}
+
+export interface AddNoteMarksResult {
+  note_id: number;
+  dry_run: boolean;
+  added: Array<{ index: number; type: string; id?: number }>;
+  skipped: Array<{ index: number; reason: string }>;
+  headings_added: Array<{ id: string; type: string; marker_id?: number }>;
+  headings_skipped: Array<{ id: string; type: string; reason: string }>;
+}
+
+export interface RemoveNoteMarksResult {
+  note_id: number;
+  removed: { marks: number; headings: number };
+  kept_edited: { marks: number[]; headings: number[] };
+}
+
 export type CheckMarkerAction = 'add' | 'tick' | 'untick' | 'remove';
 
 /** The body of POST /api/mcp/notes/:id/check-markers. */
@@ -1183,6 +1237,21 @@ export class NoesisClient {
    */
   async setNoteTitle(id: number, title: string): Promise<{ note: NoteTitleChange }> {
     return this.requestWithCode<{ note: NoteTitleChange }>('PUT', `/api/mcp/notes/${id}/title`, { title });
+  }
+
+  /** The note's text and hash, the marks on the text and the headings with their markers (TCK-2185). */
+  async getNoteMarks(id: number): Promise<NoteMarksResult> {
+    return this.requestWithCode<NoteMarksResult>('GET', `/api/mcp/notes/${id}/marks`);
+  }
+
+  /** Add ready marks on the text and marks on headings (TCK-2185). NOTE_CHANGED: read the note again. */
+  async addNoteMarks(id: number, change: NoteMarksChange): Promise<AddNoteMarksResult> {
+    return this.requestWithCode<AddNoteMarksResult>('POST', `/api/mcp/notes/${id}/marks`, change);
+  }
+
+  /** Remove marks that add_note_marks made and that the user did not change (TCK-2185). */
+  async removeNoteMarks(id: number, named: { mark_ids?: number[]; heading_mark_ids?: number[] }): Promise<RemoveNoteMarksResult> {
+    return this.requestWithCode<RemoveNoteMarksResult>('POST', `/api/mcp/notes/${id}/marks/remove`, named);
   }
 
   /** The headings of a note with their ids and markers (TCK-1913). */
