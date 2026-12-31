@@ -1134,11 +1134,12 @@ export class NoesisClient {
     file: LocalFile,
     metadata: { title?: string; description?: string; keywords?: string[] } = {},
     options: { force?: boolean; regenerateMetadata?: boolean; preserveMetadata?: boolean; lastSyncedHash?: string } = {}
-  ): Promise<{ action: 'created' | 'updated' | 'skipped'; aiMetadataGenerated?: boolean }> {
+  ): Promise<{ action: 'created' | 'updated' | 'skipped'; aiMetadataGenerated?: boolean; note_id?: number; space_unsorted?: boolean }> {
     const { force = false, regenerateMetadata = false, preserveMetadata = false, lastSyncedHash } = options;
     const body: Record<string, unknown> = { file, metadata, force, regenerateMetadata, preserveMetadata };
     if (lastSyncedHash !== undefined) body.lastSyncedHash = lastSyncedHash;
-    const result = await this.request<{ action: 'created' | 'updated' | 'skipped'; aiMetadataGenerated?: boolean }>(
+    // note_id and space_unsorted: a new note that no folder rule placed (TCK-2190).
+    const result = await this.request<{ action: 'created' | 'updated' | 'skipped'; aiMetadataGenerated?: boolean; note_id?: number; space_unsorted?: boolean }>(
       'POST',
       '/api/mcp/notes/upsert',
       body

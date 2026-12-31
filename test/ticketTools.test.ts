@@ -370,6 +370,8 @@ describe('ticket tools → client', () => {
       ['backlogList', { stage: undefined, status: 'created', q: undefined, space: undefined, tag: 'Customer A' }],
       ['backlogList', { stage: undefined, status: undefined, q: undefined, space: undefined, tag: undefined }],
       ['backlogCreate', { title: 'A ticket', tags: ['Customer A'] }],
+      // TCK-2190: a create without a space reads the spaces, for the space check.
+      ['backlogSpaces'],
     ]);
     // An empty tag is refused before a request: it must never list every ticket.
     const get = z.object(schemas.get('backlog_get')!);
@@ -691,7 +693,7 @@ describe('noesis-mcp setup installs the ticket skill and the v3 conventions bloc
     expect(skill).toContain('link TCK-<n> [status] [--force]');
     expect(skill).toContain('70%–120%');
     const md = fs.readFileSync(path.join(home, '.claude', 'CLAUDE.md'), 'utf8');
-    expect(md).toContain('<!-- noesis-mcp-server:start v7 -->');
+    expect(md).toContain('<!-- noesis-mcp-server:start v8 -->');
     expect(md).toContain('### Noesis tickets (Jot page, TCK-<n>)');
     expect(md).toContain('New work in a bound session');
     expect(md).toContain('TICKET_CLOSED');

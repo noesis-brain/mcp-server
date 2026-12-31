@@ -28,6 +28,7 @@ import { registerExamTools } from './exam.js';
 import { registerNoteTitleTools, metadataUpdateReply } from './noteTitle.js';
 import { registerSectionMarkerTools } from './sectionMarkers.js';
 import { registerNoteSpaceTools } from './noteSpaces.js';
+import { collectUnsorted, noteSpaceCheck } from './spaceCheck.js';
 import { registerNoteMarkTools } from './noteMarks.js';
 import { registerNoteImageTools } from './noteImages.js';
 import { registerSetupStatusTool } from './setupStatus.js';
@@ -1378,7 +1379,7 @@ export function registerTools(server: McpServer, services: ToolServices): void {
   // Register sync_notes tool (bidirectional sync)
   server.tool(
     'sync_notes',
-    'Bidirectional sync for the listed files. If a `files` path is MISSING LOCALLY but present in the cloud, this materializes the cloud content onto local disk at that path — creating any missing parent directories — and sets a sync baseline so future edits diff correctly. Use this whenever the user references a path inside a registered Noesis root and the file is not yet on this machine (e.g., the note was created by Claude Code on another laptop and pushed to Noesis); after the call the file will exist on disk at the canonical path and can be read, edited, and re-pushed normally. A path is inside a Noesis root if it contains `/.noesis/`, sits under a folder named `Noesis` (the cloud root — `~/Noesis/…`, `%USERPROFILE%\\Noesis\\…`, `C:\\Users\\<you>\\Noesis\\…`), or is under any directory in `list_roots`; absolute paths work even when the cloud stored the root in tilde form. If both sides have content and differ, conflicts are detected and reported. Calling without `root` or `files` performs a FULL root scan, which is slow and should only be used for intentional bulk syncs. PLAN-MODE GUIDANCE: This tool writes to disk so plan mode forbids the actual call, but you SHOULD propose calling it as Step 1 of any plan that needs a local file for a Noesis-tracked path that is missing on this machine — DO NOT ask the user "did you mean a different path?" or fall back to filesystem search when the path is inside a registered Noesis root. For read-only intent in plan mode (just reading content), prefer `get_note(path)` instead — it is read-only and plan-safe.',
+    'Bidirectional sync for the listed files. If a `files` path is MISSING LOCALLY but present in the cloud, this materializes the cloud content onto local disk at that path — creating any missing parent directories — and sets a sync baseline so future edits diff correctly. Use this whenever the user references a path inside a registered Noesis root and the file is not yet on this machine (e.g., the note was created by Claude Code on another laptop and pushed to Noesis); after the call the file will exist on disk at the canonical path and can be read, edited, and re-pushed normally. A path is inside a Noesis root if it contains `/.noesis/`, sits under a folder named `Noesis` (the cloud root — `~/Noesis/…`, `%USERPROFILE%\\Noesis\\…`, `C:\\Users\\<you>\\Noesis\\…`), or is under any directory in `list_roots`; absolute paths work even when the cloud stored the root in tilde form. If both sides have content and differ, conflicts are detected and reported. Calling without `root` or `files` performs a FULL root scan, which is slow and should only be used for intentional bulk syncs. SPACE CHECK: when the answer lists new notes that no folder rule placed, choose each note\'s space by the descriptions it gives, move it with move_notes_to_space when another space fits better, and tell the user. PLAN-MODE GUIDANCE: This tool writes to disk so plan mode forbids the actual call, but you SHOULD propose calling it as Step 1 of any plan that needs a local file for a Noesis-tracked path that is missing on this machine — DO NOT ask the user "did you mean a different path?" or fall back to filesystem search when the path is inside a registered Noesis root. For read-only intent in plan mode (just reading content), prefer `get_note(path)` instead — it is read-only and plan-safe.',
     {
       root: z.string().optional().describe('Sync only a specific root folder (by name)'),
       files: z.array(z.string()).optional().describe('Sync specific file paths only. IMPORTANT: Use absolute paths (e.g., "C:/projects/docs/file.md"). Relative paths may resolve incorrectly.'),
@@ -1498,7 +1499,8 @@ export function registerTools(server: McpServer, services: ToolServices): void {
         skipped: 0,
         conflicts: [],
         errors: [],
-        details: []
+        details: [],
+        unsorted: []
       };
 
       // Track files moved to .noesis folder
@@ -1687,7 +1689,8 @@ export function registerTools(server: McpServer, services: ToolServices): void {
                   localFile.content, localFile.hash || '', localFile.size, localFile.mtime,
                   sessionRef, dryRun
                 );
-                await client.upsertNote({ ...localFile, content: s.content, hash: s.hash }, metadata, { force, regenerateMetadata });
+                const pushed = await client.upsertNote({ ...localFile, content: s.content, hash: s.hash }, metadata, { force, regenerateMetadata });
+                collectUnsorted(result.unsorted, pushed, relativePath);
                 if (s.hash) stateMgr.setBaseline(
                   relativePath,
                   { hash: s.hash, lastSyncedAt: new Date().toISOString() },
@@ -2015,6 +2018,8 @@ export function registerTools(server: McpServer, services: ToolServices): void {
           message += `... and ${result.errors.length - 5} more errors\n`;
         }
       }
+
+      message += await noteSpaceCheck(client, result.unsorted);
 
       return {
         content: [{
@@ -3607,7 +3612,8 @@ export async function syncSpecificFiles(
     skipped: 0,
     conflicts: [],
     errors: [],
-    details: []
+    details: [],
+    unsorted: []
   };
 
   const affectedRoots = new Set<number>();
@@ -3835,7 +3841,8 @@ export async function syncSpecificFiles(
             rootName: matchingRoot.name,
             project
           };
-          await client.upsertNote(localFile, localMetadata, { force, regenerateMetadata });
+          const pushed = await client.upsertNote(localFile, localMetadata, { force, regenerateMetadata });
+          collectUnsorted(result.unsorted, pushed, relativePath);
           stateMgr.setBaseline(
             relativePath,
             { hash: s.hash, lastSyncedAt: new Date().toISOString() },
@@ -4169,6 +4176,8 @@ export async function syncSpecificFiles(
     }
     message += '\n_Resolve: the local file holds every change that merged; edit its conflicting hunks (with no saved base text, write the whole merged note), then run `mcp__noesis__sync_notes` with `files` and `resolved: true`. Or run `/noesis-sync`._\n';
   }
+
+  message += await noteSpaceCheck(client, result.unsorted);
 
   return {
     content: [{
