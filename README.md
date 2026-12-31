@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![MCP](https://img.shields.io/badge/MCP-Model%20Context%20Protocol-blue)](https://modelcontextprotocol.io/)
 
-Official [Model Context Protocol](https://modelcontextprotocol.io/) server for [Noesis](https://noesisbrain.com), the markdown notes manager for Claude Code. Search, sync, and manage your `.md` knowledge base via more than 100 tools and 33 skills — turn your notes into a first-class context source for every prompt.
+Official [Model Context Protocol](https://modelcontextprotocol.io/) server for [Noesis](https://noesisbrain.com), the markdown notes manager for Claude Code. Search, sync, and manage your `.md` knowledge base via more than 100 tools and 34 skills — turn your notes into a first-class context source for every prompt.
 
 ## What This Is
 
@@ -67,7 +67,7 @@ To run the server from a clone of this repository, run `npm install` and `npm ru
 ## Optional: CLAUDE.md conventions & skills
 
 `noesis-mcp setup` installs Noesis's CLAUDE.md conventions (how Claude reads, writes, and
-syncs your notes) and 33 skills. A skill is a command that you type in Claude Code, such as `/noesis-session-note`.
+syncs your notes) and 34 skills. A skill is a command that you type in Claude Code, such as `/noesis-session-note`.
 
 **Start**
 
@@ -79,6 +79,7 @@ syncs your notes) and 33 skills. A skill is a command that you type in Claude Co
 - `/noesis-session-note` — turn this conversation into a note that somebody can read in place of it.
 - `/noesis-video-slides-note` — go through a video slide by slide, with a player that stands on each slide.
 - `/noesis-video-to-note` — a study note from a talk, a demo or a recording: a timeline, and what each part teaches.
+- `/noesis-video-drama-novel` — a drama from YouTube as an English story for a learner, in chapters, with a player at each scene.
 - `/noesis-english-video-note` — the useful English of a video, explained in your own language.
 - `/noesis-english-speech-note` — correct the English that you spoke with Live, the voice conversation of Noesis.
 - `/noesis-live-note` — make a note from one Live conversation: better English, better small talk, what you learned, a meeting record, or your own prompt.
@@ -123,7 +124,7 @@ syncs your notes) and 33 skills. A skill is a command that you type in Claude Co
 - `/noesis-forked` — tell a forked session to leave the first session's work alone, and give it a task of its own.
 - `/noesis-run-n` — repeat a task a number of times, each time with a new agent.
 
-The three video skills take one part of a long video: add `--range 10:00-25:00`.
+The four video skills take one part of a long video: add `--range 10:00-25:00`.
 
 Some skills need more than Claude Code: the YouTube skills need
 [Claude in Chrome](https://claude.com/chrome), and a video file needs `ffmpeg`. Each skill says so when it is missing.
@@ -378,6 +379,14 @@ The server has more than 100 MCP tools. These are the main ones, grouped by doma
 - `backlog_finish_refinement` — finish a note-refining ticket: store the summary and the changed sections, and ship it
 
 The `/noesis-ticket` skill drives them: start a ticket, `link` the session you are already in, set the status, refine, reset, or list. It also holds the procedure for new work in a bound session. A Shipped, Merged or Dropped ticket never moves (`TICKET_CLOSED`), and closing a ticket releases its binding.
+
+### A drama as a story, with its video (2.57.0)
+
+- **`/noesis-video-drama-novel <YouTube address>`** retells a drama as an English story for a learner, one note for each
+  chapter. A player stands at each scene and plays that part of the video. No screenshot goes into the note.
+- **The reader sets the level** with `--level A1` to `C1`. Each chapter has the people, new words with their meaning in your
+  own language, 5 questions and 2 writing tasks. A few preview chapters come first, and the skill asks before the others.
+- **Subtitles that are drawn in the picture** work too: `video-screens.js` now reads them when the video has no captions.
 
 ### Claude chooses the space of a new note or ticket (2.56.0)
 

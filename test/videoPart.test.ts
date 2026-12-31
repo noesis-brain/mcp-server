@@ -9,7 +9,7 @@ const ROOT = path.join(__dirname, '..', 'skill-templates');
 const read = (name: string) => fs.readFileSync(path.join(ROOT, name), 'utf8');
 const RULES = read('files/video-part.md');
 const part = (n: number) => RULES.slice(RULES.indexOf(`\n## ${n}. `), RULES.includes(`\n## ${n + 1}. `) ? RULES.indexOf(`\n## ${n + 1}. `) : undefined);
-const LIMITS: Record<string, number> = { 'noesis-video-slides-note': 20, 'noesis-video-to-note': 20, 'noesis-english-video-note': 90 };
+const LIMITS: Record<string, number> = { 'noesis-video-slides-note': 20, 'noesis-video-to-note': 20, 'noesis-english-video-note': 90, 'noesis-video-drama-novel': 20 };
 const SKILLS = Object.keys(LIMITS);
 
 describe('the rules for one part of a video', () => {
@@ -97,6 +97,7 @@ describe('each video skill follows them', () => {
       'noesis-video-slides-note': '**20 minutes**: above it, ask which part the user wants, before you read the words.',
       'noesis-video-to-note': '**20 minutes**: above it, ask which part the user wants, before you read the words or save a picture.',
       'noesis-english-video-note': '**90 minutes**, because the note has at most 80 phrases, also for a long video.',
+      'noesis-video-drama-novel': '**20 minutes**: above it, ask which part the user wants, before you read the words.',
     };
     expect(text).toContain(rule[name]);
     // On YouTube: open the panel, choose the part, tell the tool, and only then read lines.
