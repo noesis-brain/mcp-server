@@ -437,6 +437,195 @@ describe('video-screens.js', () => {
   });
 });
 
+describe('video-screens.js: subtitles that are drawn in the picture (TCK-2195)', () => {
+  type Line = { from: number; fromX: number; toX: number; fromY?: number; rgb?: [number, number, number] };
+  const WHITE: [number, number, number] = [255, 255, 255];
+  const YELLOW: [number, number, number] = [250, 220, 40];
+  /** A video of 400 x 200. Each entry paints the columns fromX..toX of the subtitle area from its second on. */
+  const page = (lines: Line[], over: { ad?: boolean; adAt?: number; length?: number } = {}) => {
+    const listeners = new Set<() => void>();
+    let at = 0;
+    const video = {
+      muted: false, paused: false, videoWidth: 400, videoHeight: 200, pause() { this.paused = true; },
+      get duration() { return over.length ?? 12; },
+      get currentTime() { return at; }, set currentTime(t: number) { at = t; if (t >= (over.adAt ?? Infinity)) over.ad = true; queueMicrotask(() => [...listeners].forEach((l) => l())); },
+      addEventListener: (_: string, l: () => void) => listeners.add(l), removeEventListener: (_: string, l: () => void) => listeners.delete(l),
+    };
+    const areas: number[][] = [];
+    const drawn: { text?: string; second?: number; box?: number[] }[] = [];
+    const element = () => ({
+      style: {}, width: 0, height: 0, id: '', replaceChildren() {},
+      getContext: () => {
+        let second = -1;
+        return {
+          scale() {}, fillRect() {},
+          fillText: (text: string) => drawn.push({ text }),
+          drawImage: (...a: any[]) => { if (a[0] === video) { second = at; areas.push(a.slice(1)); } else drawn.push({ second: a[0].second, box: a.slice(1) }); },
+          getImageData(this: any, _x: number, _y: number, w: number, h: number) {
+            const line = [...lines].reverse().find((l) => second >= l.from);
+            const data = new Uint8ClampedArray(w * h * 4);
+            if (line) for (let y = line.fromY ?? 0; y < h; y++) for (let x = line.fromX; x < line.toX; x++) data.set([...(line.rgb ?? WHITE), 255], (y * w + x) * 4);
+            return { data };
+          },
+        };
+      },
+      get second() { return at; },
+    });
+    // A kept canvas remembers the second of its picture, so a sheet can say which strips it drew.
+    const canvas = () => { const e = element(); let second = -1; const get = e.getContext; return Object.defineProperties(e, { second: { get: () => second, configurable: true }, getContext: { value: () => { const g = get(); const draw = g.drawImage; g.drawImage = (...a: any[]) => { if (a[0] === video) second = at; draw(...a); }; return g; } } }); };
+    const document = {
+      title: 'T', visibilityState: 'visible', documentElement: { appendChild() {} }, getElementById: () => null,
+      querySelector: (q: string) => (q === '.ad-showing' ? (over.ad ? {} : null) : video), createElement: canvas,
+    };
+    const window: Record<string, any> = { devicePixelRatio: 1 };
+    new Function('window', 'document', fs.readFileSync(path.join(TOOLS, 'video-screens.js'), 'utf8'))(window, document);
+    return { vs: window.__vs, video, areas, drawn };
+  };
+  const read = async (p: ReturnType<typeof page>, ...args: [number, number, object?]) => {
+    expect(p.vs.subtitles(...args)).toBe('started');
+    return JSON.parse(await p.vs.wait(5));
+  };
+  const kept = (p: ReturnType<typeof page>) => {
+    p.drawn.length = 0;
+    const answer = JSON.parse(p.vs.sheet(0));
+    return { answer, seconds: p.drawn.filter((d) => d.text !== undefined).map((d) => d.text) };
+  };
+  beforeEach(() => { vi.stubGlobal('innerWidth', 1200); vi.stubGlobal('innerHeight', 720); });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  // Seconds 0-2 show nothing, then one line, another line, and the same line in yellow.
+  const film: Line[] = [{ from: 2, fromX: 0, toX: 72 }, { from: 5, fromX: 120, toX: 200 }, { from: 8, fromX: 120, toX: 200, rgb: YELLOW }];
+
+  it('keeps one strip each time the white text changes, without sound, from the bottom of the frame', async () => {
+    const p = page(film);
+    expect(await read(p, 0, 12)).toMatchObject({ done: true, err: null, strips: 4 });
+    expect([p.video.muted, p.video.paused]).toEqual([true, true]);
+    // The part of the frame, and then the whole strip that it fills.
+    expect(p.areas[0].map(Math.round)).toEqual([56, 160, 288, 28, 0, 0, 288, 28]);
+    // At 8 the line turns yellow: for white text that line is gone, so this is a change too.
+    expect(kept(p)).toEqual({ answer: { start: 0, next: 4, total: 4 }, seconds: ['0', '2.1', '5.6', '8.4'] });
+  });
+
+  it('reads yellow text in an area that the caller chooses', async () => {
+    const p = page(film);
+    expect(await read(p, 0, 12, { x: 0.25, y: 0.5, w: 0.5, h: 0.2, color: 'yellow', step: 1 })).toMatchObject({ done: true, err: null });
+    expect(p.areas[0].map(Math.round)).toEqual([100, 100, 200, 40, 0, 0, 200, 40]);
+    expect(kept(p).seconds).toEqual(['0', '8']);
+  });
+
+  it('a change of a few pixels is not a new line', async () => {
+    const p = page([{ from: 0, fromX: 0, toX: 72 }, { from: 3, fromX: 0, toX: 80 }, { from: 6, fromX: 0, toX: 140 }]);
+    await read(p, 0, 12, { step: 1 });
+    expect(kept(p).seconds).toEqual(['0', '6']);
+    // 7 sampled pixels more than nothing are dust on the picture, and 14 more are letters.
+    const dust = page([{ from: 3, fromX: 0, toX: 4 }, { from: 6, fromX: 0, toX: 12 }]);
+    await read(dust, 0, 12, { step: 1 });
+    expect(kept(dust).seconds).toEqual(['0', '6']);
+    // The share is of the longer line: 56 of 245 pixels gone is the same line, although 56 is much of the 189 left.
+    const shorter = page([{ from: 0, fromX: 0, toX: 140 }, { from: 3, fromX: 0, toX: 108 }]);
+    await read(shorter, 0, 12, { step: 1 });
+    expect(kept(shorter).seconds).toEqual(['0']);
+  });
+
+  it('only white text is white, and only yellow text is yellow', async () => {
+    const all = (from: number, rgb: [number, number, number]) => ({ from, fromX: 0, toX: 72, rgb });
+    const grey = page([all(3, [200, 200, 200]), all(6, [232, 232, 232]), all(9, [233, 233, 233])]);
+    await read(grey, 0, 12, { step: 1 });
+    expect(kept(grey).seconds).toEqual(['0', '9']);
+    // Green, orange and a pale yellow with much blue.
+    const other = page([all(2, [60, 220, 40]), all(4, [250, 150, 40]), all(6, [250, 220, 140]), all(8, YELLOW)]);
+    await read(other, 0, 12, { step: 1, color: 'yellow' });
+    expect(kept(other).seconds).toEqual(['0', '8']);
+  });
+
+  it('sees a line that is only in the lower half of the area', async () => {
+    const p = page([{ from: 3, fromX: 0, toX: 72, fromY: 14 }]);
+    await read(p, 0, 12, { step: 1 });
+    expect(kept(p).seconds).toEqual(['0', '3']);
+  });
+
+  it('compares each look with the look before it, not with the last kept strip', async () => {
+    // 35, 29 and 23 columns: each step is small, and the two steps together are not.
+    const p = page([{ from: 0, fromX: 0, toX: 140 }, { from: 3, fromX: 0, toX: 116 }, { from: 6, fromX: 0, toX: 92 }]);
+    await read(p, 0, 12, { step: 1 });
+    expect(kept(p).seconds).toEqual(['0']);
+  });
+
+  it('reads one part, and stops at the end of the video', async () => {
+    const p = page(film, { length: 7 });
+    expect(await read(p, 4, 900, { step: 1 })).toMatchObject({ done: true, t: 6 });
+    expect(kept(p).seconds).toEqual(['4', '5']);
+  });
+
+  it('an advertisement is an error, before the look and after the jump, and its picture is no strip', async () => {
+    const before = page(film, { ad: true, length: 3 });
+    expect(await read(before, 10, 16)).toMatchObject({ done: false, err: 'Error: an advertisement is playing', strips: 0, t: 10 });
+    const jump = page(film, { adAt: 2 });
+    expect(await read(jump, 0, 12, { step: 1 })).toMatchObject({ done: false, err: 'Error: an advertisement is playing', strips: 1 });
+  });
+
+  it('a run after an advertisement starts again without the error', async () => {
+    const over = { ad: true };
+    const p = page(film, over);
+    expect(await read(p, 0, 12, { step: 1 })).toMatchObject({ done: false, err: 'Error: an advertisement is playing' });
+    over.ad = false;
+    expect(await read(p, 0, 12, { step: 1 })).toMatchObject({ done: true, err: null, strips: 4 });
+  });
+
+  it('a sheet of the usual size shows 72 strips, each at its own place in the window', async () => {
+    // A new line at each second of 100: the line changes its side every time.
+    const many = Array.from({ length: 100 }, (_, i) => ({ from: i, fromX: i % 2 ? 0 : 144, toX: i % 2 ? 72 : 216 }));
+    const p = page(many, { length: 100 });
+    expect(await read(p, 0, 100, { step: 1 })).toMatchObject({ done: true, strips: 100 });
+    const show = (start: number) => {
+      p.drawn.length = 0;
+      const answer = JSON.parse(p.vs.sheet(start));
+      return { answer, pictures: p.drawn.filter((d) => d.box), seconds: p.drawn.filter((d) => d.text !== undefined).map((d) => Number(d.text)) };
+    };
+    const first = show(0);
+    expect(first.answer).toEqual({ start: 0, next: 72, total: 100 });
+    expect(first.seconds).toEqual(Array.from({ length: 72 }, (_, i) => i));
+    const places = first.pictures.map((d) => d.box!);
+    expect(new Set(places.map(([x, y]) => `${x},${y}`)).size).toBe(72);
+    // The window is 1200 x 720. A strip of 288 x 28 keeps its shape, and no strip covers the next one.
+    for (const [x, y, w, h] of places) {
+      expect([x >= 0 && x + w <= 1200, y >= 0 && y + h <= 720, w > 200, h <= 720 / 18]).toEqual([true, true, true, true]);
+      expect(w / h).toBeCloseTo(288 / 28);
+    }
+    expect([...new Set(places.map(([x]) => x))]).toHaveLength(4);
+    // A tall area: then the height of the row is the limit, not the width of the column.
+    await read(p, 0, 4, { step: 1, h: 0.5 });
+    expect(show(0).pictures.map((d) => d.box![3] <= 720 / 18)).toEqual([true, true, true, true]);
+    await read(p, 0, 100, { step: 1 });
+    const second = show(72);
+    expect(second.answer).toEqual({ start: 72, next: 100, total: 100 });
+    expect(second.seconds).toEqual(Array.from({ length: 28 }, (_, i) => 72 + i));
+  });
+
+  it('a second run starts with no strip of the first one, and refuses another colour', async () => {
+    const p = page(film);
+    await read(p, 0, 12, { step: 1 });
+    await read(p, 0, 2, { step: 1 });
+    expect(kept(p).answer).toEqual({ start: 0, next: 1, total: 1 });
+    expect(() => p.vs.subtitles(0, 12, { color: 'red' })).toThrow("color is 'white' or 'yellow'");
+  });
+
+  it('grid still shows the whole frames at the seconds that the caller names', async () => {
+    const p = page(film);
+    expect(await p.vs.grid([1, 9])).toBe('shown 2');
+    expect(p.drawn.filter((d) => d.text !== undefined).map((d) => d.text)).toEqual(['1', '9']);
+  });
+
+  it('a sheet goes on where the one before ended', async () => {
+    const p = page(film);
+    await read(p, 0, 12, { step: 1 });
+    expect(JSON.parse(p.vs.sheet(0, 1, 3))).toEqual({ start: 0, next: 3, total: 4 });
+    p.drawn.length = 0;
+    expect(JSON.parse(p.vs.sheet(3, 1, 3))).toEqual({ start: 3, next: 4, total: 4 });
+    expect(p.drawn.filter((d) => d.text !== undefined).map((d) => d.text)).toEqual(['8']);
+  });
+});
+
 describe('the video tools and YouTube (AC6)', () => {
   it('no tool asks a private address of YouTube, downloads a video, or gives itself another name', () => {
     const skills = path.join(TOOLS, '..', '..');
