@@ -109,6 +109,22 @@ describe('/noesis-video-drama-novel', () => {
     expect(step(8)).toContain('open it again as in step 2, points 1 and 2, and run the tools again.');
   });
 
+  it('finds its own series again by a keyword, because the search finds no ID inside an address', () => {
+    expect(step(1)).toContain('Search Noesis for `youtube-VIDEOID` (`mcp__noesis__search_notes`)');
+    expect(step(3)).toContain('`keywords` with `youtube-VIDEOID`');
+  });
+
+  it('names the series in the title of a chapter, and leaves the warning about the two titles', () => {
+    expect(step(6)).toContain('The frontmatter title also names the series');
+    expect(step(6)).toContain('Leave that warning as it is.');
+  });
+
+  it('never takes an advertisement for the video', () => {
+    expect(step(2)).toContain('When its `ad` is true, wait until it is false, because an advertisement is not the video.');
+    // A video with captions reaches the screen tool only here.
+    expect(step(5)).toContain('When `await __vs.info()` says `ad: true`, wait until it is false before you look');
+  });
+
   it('calls only functions that the two page tools have', () => {
     for (const [prefix, file, least] of [['__yt', 'youtube-transcript.js', 4], ['__vs', 'video-screens.js', 5]] as const) {
       const source = read(`files/tools/${file}`);

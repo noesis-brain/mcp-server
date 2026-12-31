@@ -41,7 +41,7 @@ Claude in Chrome, the browser extension of Claude Code. When its tools are missi
 
 ## Step 1: Find the series, or start it
 
-Search Noesis for the video ID (`mcp__noesis__search_notes`). A series of this skill has one **index note**, `00-index.md`, with this line under its title:
+Search Noesis for `youtube-VIDEOID` (`mcp__noesis__search_notes`), with the ID of the video. The search finds no ID inside an address, so each index note holds this word as a keyword. A series of this skill has one **index note**, `00-index.md`, with this line under its title:
 
 ```text
 <!-- video-drama-novel video=https://youtu.be/VIDEOID -->
@@ -70,7 +70,7 @@ Search Noesis for the video ID (`mcp__noesis__search_notes`). A series of this s
    - **Preview** (no `--preview` and no `--all`, and the part can have more than one chapter). Header `Preview`, "How many chapters do you want to read before I make them all?": `1 chapter (Recommended)`, `2 chapters`, `3 chapters`, `All of them now`. When the part is known already, begin the question with the count: "I plan about 3 chapters."
 4. **Choose the part** (`video-part.md`, parts 1 and 2). For one part, run `__yt.part('10:00-25:00')`. From now on, the tool knows only the lines of this part.
 5. The number of chapters is the minutes of the part divided by 10, rounded, and at least 1.
-6. **A video without captions:** the subtitles may be drawn in the picture. Run the whole text of `~/.claude/noesis/tools/video-screens.js` with the JavaScript tool, and `await __vs.info()`. Look at three moments inside the part with `await __vs.grid([t1, t2, t3])` and a screenshot. When there is no drawn subtitle either, stop, tell the user, and ask what to do. Write no note before this check.
+6. **A video without captions:** the subtitles may be drawn in the picture. Run the whole text of `~/.claude/noesis/tools/video-screens.js` with the JavaScript tool, and `await __vs.info()`. When its `ad` is true, wait until it is false, because an advertisement is not the video. Look at three moments inside the part with `await __vs.grid([t1, t2, t3])` and a screenshot. When there is no drawn subtitle either, stop, tell the user, and ask what to do. Write no note before this check.
 
 The level sets the chapter:
 
@@ -86,6 +86,7 @@ The level sets the chapter:
 
 Write `00-index.md` before the first chapter, and update it after every chapter. Save it to Noesis with `mcp__noesis__sync_notes` at once, because each chapter links to it. It has no `## Takeaway`. It holds:
 
+- in its frontmatter, `keywords` with `youtube-VIDEOID`, so that the next run finds it;
 - the title, and under it the line of step 1;
 - `## The video`: a list with its address, title, channel and length, the part (`Part of the video: 0:00-20:00 of 2:09:00`, or `the whole video`), the reader (name and age when known), the level and the planned number of chapters. For a part, the title of the note ends with the range, for example `# The Long Way Home (0:00-20:00)`;
 - `## Chapters`: a table `Chapter | Title | Video time | Note`;
@@ -123,6 +124,7 @@ A chapter has 4 to 6 scenes. For each scene, take three whole seconds of the vid
 | `t` | the picture that shows the scene best, without a subtitle when possible; `start <= t < end` |
 
 - Check them with the pictures: `await __vs.grid([start, t, end - 1, ...])` and a screenshot. All three must show this scene. When the tool is not in the tab, as for a video with captions, run the whole text of `~/.claude/noesis/tools/video-screens.js` with the JavaScript tool first.
+- When `await __vs.info()` says `ad: true`, wait until it is false before you look: an advertisement can also start here.
 - **A moment that the story leaves out is not in the part** (rule 6). When it is in the middle of a scene, take the longer side of it. When nothing clean is left, the scene has no player.
 
 Close the tab when the last chapter of this run is done.
@@ -131,7 +133,7 @@ Close the tab when the last chapter of this run is done.
 
 Path: `chapter-NN-<title>.md` in the folder of the series. A chapter has no `## Takeaway`: it is reading material. Its sections, in this order:
 
-1. `# Chapter N: <title>`, then the series title in italics.
+1. `# Chapter N: <title>`, then the series title in italics. The frontmatter title also names the series, such as `The Long Way Home, Chapter 1: A Letter`, so that a list of notes tells the chapters apart. `note-check.mjs` then warns that the two titles differ. Leave that warning as it is.
 2. `## Before you read` > `### The people in the story` (`Name | Who is this?`, only the people in this chapter, in words of the reader's level).
 3. `## The story`: one `###` for each scene, with dialogue. The player of a scene stands after its text, in a paragraph of its own:
 
