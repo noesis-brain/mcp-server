@@ -229,7 +229,9 @@ export function loadSwitch() {
   const loopDir = typeof c.loopMarkerDir === 'string' ? c.loopMarkerDir.replace(/^~(?=[/\\]|$)/, home) : path.join(home, '.claude', 'loop-supervisor');
   // TCK-1907: this computer's Jot space (a name, an id or "default"); a session with no ticket reports it.
   const space = typeof c.space === 'string' && c.space.trim() && c.space.trim().length <= 60 && !/[\u0000-\u001f\u007f]/.test(c.space) ? c.space.trim() : null;
-  return { repos, gateSince: Number.isFinite(since) ? since : 0, loopMarkerDir: loopDir, space };
+  // TCK-2177: a held question may end with the recommended option. Only the exact number switches it on, because the
+  // question itself tells the owner "59 minutes" (GO_ON_SENTENCE).
+  return { repos, gateSince: Number.isFinite(since) ? since : 0, loopMarkerDir: loopDir, space, goOn: c.goOnAfterMinutes === GO_ON_MINUTES };
 }
 
 // ── The space's profile (TCK-1907) ─────────────────────────────────────────────────────────────
@@ -2200,7 +2202,8 @@ async function watchWait(sessionId, since, cwd, pid) {
 //  - a plan's answer: no decision here. The decision goes to a local file, and PermissionRequest, which fires next,
 //    approves the plan in the mode the session had before plan mode, or sends it back with the owner's note;
 //  - "Answer in the terminal", a gone request, a lost server, the time limit or Esc (SIGTERM): no decision, so the
-//    normal dialog shows and is reported as a wait.
+//    normal dialog shows and is reported as a wait. TCK-2177: where the owner switched it on, a question that announced
+//    it ends at the time limit with its recommended option ("A question that nobody answers", below).
 // A subagent's prompt is never held. Kill switch: COORD_REQUESTS=off (COORD_INBOX=off turns every Chief call off).
 
 const HOLD_POLL_MS = Number(process.env.COORD_HOLD_POLL_MS) || 2000;
@@ -2216,6 +2219,87 @@ const HOLD_CALL_MS = Number(process.env.COORD_HOLD_CALL_MS) || 10 * 1000;
 export const HOLD_TIMES = { pollMs: HOLD_POLL_MS, maxMs: HOLD_MAX_MS, lostMs: HOLD_LOST_MS, callMs: HOLD_CALL_MS };
 /** A plan's decision applies only to the PermissionRequest that follows at once. */
 const PLAN_DECISION_MS = 60 * 1000;
+
+// ── A question that nobody answers (TCK-2177) ───────────────────────────────────────────
+// Off by default. With `"goOnAfterMinutes": 59` in ~/.claude/noesis-ticket.json, a held question that nobody has answered
+// at the time limit ends with its recommended option, in place of the terminal's dialog. Every condition must hold, and
+// each doubt means: the dialog opens, as without the setting.
+//  - each question of the call ends with GO_ON_SENTENCE, so the owner could read what will happen;
+//  - each one has exactly one recommended option;
+//  - no text of the call names something that is always the owner's (OWNER_ONLY_RE), and every letter is Latin: the word
+//    list knows no other script;
+//  - it is no Ship, Ticket, Close or Waiting question, and no plan;
+//  - the server still holds the request open and does not call it the owner's alone, read at the time limit and again after
+//    the release: the Chief can hand a question to the owner at any moment until then;
+//  - the owner does not talk with this session, and no pause stands, asked from the server at that moment;
+//  - the server confirms that the request was still open. An answer that came at the same moment wins.
+// The session gets the answer with a line that says "Nobody answered", so it never takes the choice for the owner's.
+
+/** The minutes that the sentence names. The hold ends then (HOLD_MAX_MS), so there is no other value. */
+export const GO_ON_MINUTES = 59;
+/** Word for word the sentence of references/standing-answers.md in the owner's configuration. */
+export const GO_ON_SENTENCE = `Without an answer in ${GO_ON_MINUTES} minutes, I go on with the recommended option.`;
+const RECOMMENDED_RE = /\(recommended\)\s*$/i;
+const NEVER_GO_ON_HEADERS = ['ship', 'ticket', 'close', 'waiting'];
+/** The server reads the question too, with its own list. It says why a request is the owner's alone; only these reasons let a
+ *  question go on: none, or that the Chief runs on another computer. */
+const GO_ON_ROUTES = [null, 'other-pc'];
+
+/** What only the owner decides. A word too many costs an hour of waiting, a missing word can cost more: so it is wide.
+ *  A list of English words is never complete. It is the second protection: the first is that a session adds the sentence
+ *  only to a question about look, wording, order or scope. */
+export const OWNER_ONLY_RE = new RegExp(
+  [
+    // money
+    '[$€£¥]', ...['usd', 'eur', 'twd', 'nt', 'dollars?', 'cents?', 'money', 'paid', 'pay\\w*', 'pric\\w*', 'costs?', 'costly', 'budgets?', 'credits?', 'bill\\w*', 'charge\\w*', 'fees?', 'spen[dt]\\w*', 'buy\\w*', 'purchas\\w*', 'subscri\\w*', 'quota', 'refund\\w*', 'invoic\\w*', 'cheap\\w*', 'expensive', 'upgrad\\w*', 'downgrad\\w*', '(pro|max|team|free) (plans?|tiers?)'],
+    // production, its data, and what reaches it
+    ...['db', 'postgres\\w*', 'truncat\\w*', 'alter table', 'insert into', 'vercel', 'env', 'backups?', 'restor\\w*', 'customers?', 'real (data|notes?|users?|accounts?)'],
+    ...['prod', 'production', 'live (site|page|server|data\\w*|db)', '(go|goes|going|went|put)[- ]?live', 'deploy\\w*', 'ship\\w*', 'push\\w*', 'releas\\w*', 'sql', 'migrat\\w*', 'schemas?', 'databases?', 'neon', 'phase ?\\d+'],
+    // npm and licences
+    ...['npm', 'pnpm', 'npx', 'yarn', 'registr(y|ies)', 'publish\\w*', 'licen[cs]\\w*', 'copyright\\w*', 'attribution', 'trademarks?', 'open[- ]?source\\w*', 'gpl', 'lgpl', 'agpl', 'mit', 'apache', 'bsd', 'mpl'],
+    // security
+    ...['secur\\w*', 'secrets?', 'passwords?', 'passkeys?', 'passcodes?', 'tokens?', 'keys?', 'credentials?', 'auth', 'authenti\\w*', 'authori[sz]\\w*', 'permissions?', 'access', 'accounts?', 'privacy', 'private', 'public\\w*', 'shar(e|es|ed|ing)', 'e-?mails?', 'encrypt\\w*'],
+    ...['(api|ssh|private|secret|access|signing|app)[- ]?keys?', 'oauth\\w*', 'insecur\\w*', 'unauth\\w*', 'unencrypt\\w*', 'decrypt\\w*', 'sign(s|ed|ing)?[- ]?(in|up|out|on)', 'log[- ]?(ins?|ons?|outs?)', 'cors', 'csrf', 'xss', '2fa', 'mfa', 'admins?', 'administrat\\w*', 'grant\\w*', 'rights', 'certificates?', 'ssl', 'tls', 'firewall\\w*', 'captcha', 'cookies?'],
+    // deleting, and tickets and sessions
+    ...['delet\\w*', 'remov\\w*', 'eras\\w*', 'drop\\w*', 'wip(e|es|ed|ing)', 'destroy\\w*', 'overwrit\\w*', 'trash\\w*', 'purg\\w*', 'reset\\w*', 'clean\\w*', 'merg\\w*', 'rm', 'rmdir', 'unlink\\w*', 'discard\\w*', '(throw|throws|threw|thrown|throwing)( \\S+){0,3} (away|out)', 'get(s|ting)? rid', 'got rid', 'prun\\w*', 'clear(s|ed|ing)? (the|all|out|this|these|that|those|its|a|an|my|your|our|their)', 'revert\\w*', 'roll(s|ed|ing)?[- ]?back', 'uninstall\\w*', 'shred\\w*', 'retir\\w*', 'kill\\w*', 'lose|loses|losing|lost', 'rebas\\w*', 'forc(e|es|ed|ing)',
+      '(combin|fold|join|consolidat|absorb)\\w* (\\S+ ){0,4}(tickets?|tck[- ]?\\d+)', '(stop|kill|end|close|terminate|cancel)\\w* (\\S+ ){0,3}(sessions?|loops?|tickets?)'],
+  ].map((w) => (/^\[/.test(w) ? w : `(?<![\\p{L}\\p{N}])(?:${w})(?![\\p{L}\\p{N}])`)).join('|'),
+  'iu',
+);
+
+/** The text as a reader sees it: one form for each letter, no invisible characters, one blank between words (apiKey is two). */
+const plainText = (s) => String(s ?? '').normalize('NFKC').replace(/\p{Cf}/gu, '').replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2').replace(/[_\s]+/g, ' ');
+
+/** The recommended answer of each question, as the dialog would give it, or null when the call must wait for a person. */
+export function goOnAnswers(questions) {
+  if (!Array.isArray(questions) || !questions.length) return null;
+  const answers = {};
+  for (const q of questions) {
+    if (!q || typeof q !== 'object' || typeof q.question !== 'string' || typeof q.header !== 'string' || !Array.isArray(q.options)) return null;
+    if (NEVER_GO_ON_HEADERS.includes(plainText(q.header).trim().toLowerCase())) return null;
+    const text = q.question.trim();
+    if (!text.endsWith(GO_ON_SENTENCE)) return null;
+    if (q.options.some((o) => !o || typeof o !== 'object' || typeof o.label !== 'string')) return null;
+    const recommended = q.options.filter((o) => RECOMMENDED_RE.test(o.label));
+    if (recommended.length !== 1) return null;
+    const read = plainText([q.header, text.slice(0, -GO_ON_SENTENCE.length), ...q.options.flatMap((o) => [o.label, o.description, o.preview])].join(' \n '));
+    if (OWNER_ONLY_RE.test(read) || /(?=\p{L})\P{Script=Latin}/u.test(read)) return null;
+    if (Object.hasOwn(answers, q.question)) return null; // the same question twice: one answer cannot serve both
+    answers[q.question] = recommended[0].label;
+  }
+  return answers;
+}
+
+/** True when this read of the request still allows the default: it has the status, and it is not the owner's alone. */
+const mayGoOn = (request, status) => !!request && request.status === status && GO_ON_ROUTES.includes(request.why_owner ?? null);
+
+/** False only when every id of the session was asked and none is paused: an answer that is missing counts as a pause. */
+async function noPause(cfg, sid, entry) {
+  const ids = sessionIds(sid, entry);
+  if (!ids.length) return false;
+  const boxes = await Promise.allSettled(ids.map((id) => api(cfg, 'GET', `/api/mcp/coordination/inbox?session=${encodeURIComponent(id)}&since=0&limit=1&chats=1`, undefined, HOLD_CALL_MS)));
+  return boxes.every((b) => b.status === 'fulfilled' && b.value && b.value.pause && b.value.pause.paused === false);
+}
 const TAIL_READ_BYTES = 256 * 1024;
 const TAIL_MAX = 4000;
 /** The modes an approved plan continues in; any other mode before plan mode becomes acceptEdits (no edit prompts). */
@@ -2470,6 +2554,15 @@ function releaseHeld() {
   return releasing || Promise.resolve(null);
 }
 
+/** Releases the request at the time limit (TCK-2177): true only when the server says that it was still open until now. */
+async function releaseStillOpen(h) {
+  const done = api(h.cfg, 'POST', `/api/mcp/coordination/requests/${h.id}/release`, { session_id: h.sid }, HOLD_CALL_MS)
+    .then((r) => !!r && r.released === true)
+    .catch(() => false);
+  releasing = done; // Esc right now: the process still sends it before it exits
+  return done;
+}
+
 /** Releases the request because the owner typed (TCK-2074). False when it had already ended, else true. */
 async function releaseTyped(h) {
   const send = (body) => api(h.cfg, 'POST', `/api/mcp/coordination/requests/${h.id}/release`, body, HOLD_CALL_MS);
@@ -2531,6 +2624,20 @@ function applyAnswer(p, kind, cur, typed = null) {
 const typedToo = (typed) =>
   `At the same moment the owner typed to you in this terminal. Read it before you act on the answer; when the two differ, the owner's words win:\n${typed}`;
 
+/** Nobody answered in time (TCK-2177): the recommended options, and the words that keep them from passing as the owner's. */
+function applyGoOn(p, answers) {
+  const ti = p.tool_input && typeof p.tool_input === 'object' ? p.tool_input : {};
+  const list = Object.values(answers).map((l, i) => `(${i + 1}) ${oneLine(l, 120)}`).join(' ');
+  return pre({
+    permissionDecision: 'allow',
+    updatedInput: { ...ti, answers },
+    additionalContext: [
+      `[chief] Nobody answered this call in ${GO_ON_MINUTES} minutes, so each question got its recommended option: ${list}.`,
+      "This is not the owner's answer. Go on with it, and write each question and its option under \"Choices made without the owner\", in the plan now and in the state file later. The Ship question of the ticket starts with these choices, so the owner can still change them.",
+    ].join('\n'),
+  });
+}
+
 /** A held plan's decision, for the PermissionRequest that follows at once. */
 function notePlan(sessionId, decision) {
   try {
@@ -2557,7 +2664,8 @@ export async function hold(p) {
   if (!p || p.hook_event_name !== 'PreToolUse' || p.agent_id) return null;
   const kind = p.tool_name === 'AskUserQuestion' ? 'question' : p.tool_name === 'ExitPlanMode' ? 'plan' : null;
   const sid = String(p.session_id || '');
-  if (!kind || !SESSION_ID_RE.test(sid) || !loadSwitch()) return null;
+  const settings = loadSwitch();
+  if (!kind || !SESSION_ID_RE.test(sid) || !settings) return null;
   const entry = readCache(sid);
   const ti = p.tool_input && typeof p.tool_input === 'object' ? p.tool_input : {};
   // Only a session bound to a ticket waits for the Chief, and (TCK-2000 AC12) a session with none that asks the hook's
@@ -2582,12 +2690,14 @@ export async function hold(p) {
   const said = saidSince(p.transcript_path);
   const talking = readNote(sid, 'talking') !== null;
   const talk = { can_talk: true, ...(said ? { said } : {}), ...(talking ? { talking: true } : {}) };
+  // TCK-2177: what the session goes on with when nobody answers, or null: then the dialog opens at the time limit.
+  const goOn = settings.goOn && kind === 'question' && !ticketMoment && !talking ? goOnAnswers(ti.questions) : null;
   const holdId = `${process.pid}-${Date.now()}`; // its own, so a text left over from an earlier hold is never taken
   writeNote(sid, 'holding', { id: holdId });
   const words = ownerWords(sid, holdId);
   watching = words;
   try {
-    return await holdRequest({ p, kind, sid, cfg, ask, talk, words });
+    return await holdRequest({ p, kind, sid, cfg, ask, talk, words, goOn, entry });
   } finally {
     watching = null;
     words.stop();
@@ -2597,7 +2707,7 @@ export async function hold(p) {
 }
 
 /** Creates the request and waits for its end: an answer, the owner's words, the terminal's dialog or a dead session. */
-async function holdRequest({ p, kind, sid, cfg, ask, talk, words }) {
+async function holdRequest({ p, kind, sid, cfg, ask, talk, words, goOn = null, entry = null }) {
   let created = null;
   try {
     const send = (body) => api(cfg, 'POST', '/api/mcp/coordination/requests', body, HOLD_CALL_MS);
@@ -2651,6 +2761,30 @@ async function holdRequest({ p, kind, sid, cfg, ask, talk, words }) {
       return null;
     }
     if (Date.now() - started > HOLD_MAX_MS) {
+      if (goOn && words.look() === null && (await noPause(cfg, sid, entry)) && holding) {
+        // A read before the release: the server drops a request that nobody asked about for a while (the computer slept), and
+        // then nobody could answer it.
+        const now = await poll().catch(() => null);
+        if (holding && now && now.status === 'answered') {
+          holding = null;
+          return ended(now);
+        }
+        if (holding && words.look() === null && mayGoOn(now, 'open')) {
+          const h = holding;
+          holding = null;
+          if (await releaseStillOpen(h)) {
+            // The Chief can hand the question to the owner until the release, so the word of the server counts from after it.
+            const after = await poll().catch(() => null);
+            dropNote(sid, 'holding');
+            await sleep(TYPED_LAST_MS); // the owner may be typing now, as at the end of an answered request
+            if (words.look() !== null) return talked();
+            return mayGoOn(after, 'released') ? applyGoOn(p, goOn) : toTerminal();
+          }
+          const cur = await poll().catch(() => null); // an answer came first, or the server cannot be reached
+          return cur && cur.status === 'answered' ? ended(cur) : toTerminal();
+        }
+      }
+      if (!holding) return null; // Esc while the pause was asked
       await releaseHeld();
       return toTerminal();
     }

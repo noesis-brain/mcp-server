@@ -1,7 +1,7 @@
 {
   "name": "@noesis-brain/mcp-server",
-  "version": "2.52.0",
-  "description": "Official MCP server for Noesis — the markdown notes manager for Claude Code. Search, sync, and manage your .md knowledge base via more than 100 tools and 32 skills.",
+  "version": "2.54.0",
+  "description": "Official MCP server for Noesis — the markdown notes manager for Claude Code. Search, sync, and manage your .md knowledge base via more than 100 tools and 31 skills.",
   "type": "module",
   "main": "dist/index.js",
   "bin": {

@@ -259,6 +259,25 @@ in those repositories only:
   lock file of this Chief, and a script of the Chief's own that starts the watcher again and again. The hook never
   judges a factory (`--factory`) or a Chief that reported `gone`, and when it cannot tell, the turn ends.
   `CHIEF_WATCH_CHECK=off` switches this check off.
+- **A question that nobody answers (off by default).** A question of a bound session waits up to 59 minutes for the Chief
+  of Staff or for you. Then the normal dialog opens in the terminal, and the session waits on. With
+  `"goOnAfterMinutes": 59` in the switch file, the hook takes the recommended option in place of that dialog, but only
+  when all of these are true:
+  - each question of the call ends with this sentence, word for word: "Without an answer in 59 minutes, I go on with the
+    recommended option.";
+  - each question has exactly one option whose label ends with "(Recommended)";
+  - no text of the call names money, production, SQL, npm, a licence, security, a key, deleting, merging or stopping, and
+    no text uses a script other than Latin, because the hook's word list is English;
+  - the header is not `Ship`, `Ticket`, `Close` or `Waiting`, and the server does not call the question yours alone;
+  - you are not in a talk with the session, no pause stands, and the server says that nobody had answered;
+  - the server still holds the question when the time ends. After the computer has slept, the dialog opens instead.
+
+  The word list is a second protection, and it cannot know every way to say a thing. The first protection is the sentence:
+  a session should add it only to a question about look, wording, order or scope.
+
+  A plan never goes on by itself. An answer that comes at the last moment wins. The session is told that nobody answered,
+  and that its `Ship` question must start with these choices. Every number other than 59 leaves the setting off, because
+  the sentence names 59 minutes.
 
 The hook reads `NOESIS_API_URL` / `NOESIS_API_TOKEN` from the `noesis` server entry in
 `~/.claude.json` (where `claude mcp add` stores it). It keeps small per-session files in
@@ -356,6 +375,13 @@ The server has more than 100 MCP tools. These are the main ones, grouped by doma
 - `backlog_finish_refinement` — finish a note-refining ticket: store the summary and the changed sections, and ship it
 
 The `/noesis-ticket` skill drives them: start a ticket, `link` the session you are already in, set the status, refine, reset, or list. It also holds the procedure for new work in a bound session. A Shipped, Merged or Dropped ticket never moves (`TICKET_CLOSED`), and closing a ticket releases its binding.
+
+### A question can go on without an answer (2.54.0)
+
+Off by default. With `"goOnAfterMinutes": 59` in `~/.claude/noesis-ticket.json`, a held question that nobody answers takes
+its recommended option after 59 minutes, when the question says so and names nothing that only you may decide. See "A
+question that nobody answers" in the ticket hook section for all the conditions. Run `noesis-mcp setup` again after the
+update, so that the hook is refreshed.
 
 ### Claude Code can mark a note (2.52.0)
 

@@ -3549,6 +3549,228 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
     expect(fs.existsSync(notePath(home, 'talking'))).toBe(false); // nobody typed: the next question is not the owner's alone (TCK-2074)
   });
 
+  describe('TCK-2177: a question that nobody answers', () => {
+    const SENTENCE = 'Without an answer in 59 minutes, I go on with the recommended option.';
+    const LOOK = [
+      { question: `Which order should the list have? ${SENTENCE}`, header: 'Order', multiSelect: false, options: [{ label: 'Newest first (Recommended)', description: 'the last note is on top' }, { label: 'By title', description: 'A to Z' }] },
+      { question: `Which icon? ${SENTENCE}`, header: 'Icon', multiSelect: false, options: [{ label: 'A star', description: '' }, { label: 'A pen (Recommended)', description: '' }] },
+    ];
+    const askLook = (questions: unknown = LOOK) => askQ({ tool_input: { questions } });
+    /** 300 ms stand for the 59 minutes. */
+    const LIMIT = { ...FAST, COORD_HOLD_MAX_MS: '300' };
+    /** A home with the switch file; `setting` replaces the line of the 59-minute rule ({} leaves it out). */
+    const onHome = (setting: Record<string, unknown> = { goOnAfterMinutes: 59 }) => {
+      const home = sandbox({ enabled: true, repos: [], ...setting });
+      seed(home, SAME);
+      return home;
+    };
+    let release: Record<string, unknown> | 'fail' = {};
+    let pause: Record<string, unknown> | 'fail' = {};
+    /** What a poll says during the hold, at the time limit (once the pause was asked) and after the release, as the real server
+     *  does. null: the `polls` of the test. */
+    type State = Record<string, unknown> | 'fail';
+    let view: { before: State; atLimit?: State; after: State } | null = null;
+    const POLL = '/api/mcp/coordination/requests/41/poll';
+    beforeEach(() => {
+      view = { before: { status: 'open', why_owner: null }, after: { status: 'released', why_owner: null } };
+      release = { released: true };
+      pause = { paused: false, since: null, message_id: null, body: null };
+      const before = respond;
+      respond = (method, url, ...rest) => {
+        if (url === '/api/mcp/coordination/requests/41/release') return release === 'fail' ? { status: 500, body: {} } : { status: 200, body: release };
+        if (url.startsWith('/api/mcp/coordination/inbox')) return pause === 'fail' ? { status: 500, body: {} } : { status: 200, body: { messages: [], cursor: 0, pause } };
+        if (url === POLL && view) {
+          const atLimit = requests.some((q) => q.url.startsWith('/api/mcp/coordination/inbox'));
+          const state = releaseCalls().length ? view.after : (atLimit && view.atLimit) || view.before;
+          return state === 'fail' ? { status: 500, body: {} } : { status: 200, body: { request: { id: 41, kind: 'question', ...state } } };
+        }
+        return before(method, url, ...rest);
+      };
+    });
+    const wentOn = (r: Run) => r.json?.hookSpecificOutput?.permissionDecision === 'allow';
+
+    it('RED: at the time limit the session gets the recommended options, and the words that nobody chose them', async () => {
+      const home = onHome();
+      const r = await runHold(home, askLook(), LIMIT);
+      expect(r.json.hookSpecificOutput).toEqual({
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'allow',
+        updatedInput: { questions: LOOK, answers: { [LOOK[0].question]: 'Newest first (Recommended)', [LOOK[1].question]: 'A pen (Recommended)' } },
+        additionalContext:
+          '[chief] Nobody answered this call in 59 minutes, so each question got its recommended option: (1) Newest first (Recommended) (2) A pen (Recommended).\n' +
+          'This is not the owner\'s answer. Go on with it, and write each question and its option under "Choices made without the owner", in the plan now and in the state file later. The Ship question of the ticket starts with these choices, so the owner can still change them.',
+      });
+      expect(r.ms).toBeGreaterThanOrEqual(300);
+      expect(releaseCalls().map((c) => c.body)).toEqual([{ session_id: HOOK_SID }]); // once, and before the answer
+      expect([fs.existsSync(notePath(home, 'holding')), fs.existsSync(notePath(home, 'talking')), fs.existsSync(heldPath(home))]).toEqual([false, false, false]);
+    });
+
+    it('off by default: only the number 59 switches it on', async () => {
+      for (const setting of [{}, ...[null, true, '59', 0, 58, 60, 59.5].map((goOnAfterMinutes) => ({ goOnAfterMinutes }))]) {
+        requests.length = 0; // the fake server answers 'released' once a release is recorded
+        const r = await runHold(onHome(setting), askLook(), LIMIT);
+        expect(r.json, JSON.stringify(setting)).toBeNull();
+      }
+    }, 30_000);
+
+    it('a call that does not fit the rule opens the dialog, as before: no sentence, a word of the owner, a plan', async () => {
+      // A plan never goes on, also when its input holds a list of questions.
+      const planWithQuestions = askPlan({ tool_input: { plan: '# Plan', planFilePath: '/p.md', questions: LOOK } });
+      for (const ask of [askQ(), askLook([LOOK[0], { ...LOOK[1], question: 'Which icon?' }]), askLook([{ ...LOOK[0], header: 'SQL' }]), askPlan(), planWithQuestions]) {
+        requests.length = 0;
+        const r = await runHold(onHome(), ask, LIMIT);
+        expect(r.json).toBeNull();
+        expect(releaseCalls()).toHaveLength(1);
+      }
+    }, 30_000);
+
+    it('an answer before the limit is applied as always, and nothing goes on by itself', async () => {
+      view = null;
+      polls = [{ status: 'open' }, { status: 'answered', answered_by: 'owner', answer: { answers: { [LOOK[0].question]: 'By title', [LOOK[1].question]: 'A star' } } }];
+      const r = await runHold(onHome(), askLook(), { ...LIMIT, COORD_HOLD_MAX_MS: '3000' });
+      expect(r.json.hookSpecificOutput.updatedInput.answers).toEqual({ [LOOK[0].question]: 'By title', [LOOK[1].question]: 'A star' });
+      expect(r.ctx).toBe('[chief] The owner answered this question on the Chief of Staff page.');
+      expect(releaseCalls()).toEqual([]);
+    });
+
+    it('RED: an answer that came at the last moment wins: the server says that the request was no longer open', async () => {
+      release = { released: false };
+      // Open until the release was tried; the poll after it brings the answer of the owner.
+      const before = respond;
+      respond = (method, url, ...rest) =>
+        url === '/api/mcp/coordination/requests/41/poll' && releaseCalls().length
+          ? { status: 200, body: { request: { id: 41, kind: 'question', status: 'answered', answered_by: 'owner', answer: { answers: { [LOOK[0].question]: 'By title', [LOOK[1].question]: 'A star' } } } } }
+          : before(method, url, ...rest);
+      const r = await runHold(onHome(), askLook(), LIMIT);
+      expect(releaseCalls()).toHaveLength(1);
+      expect(r.json.hookSpecificOutput.updatedInput.answers).toEqual({ [LOOK[0].question]: 'By title', [LOOK[1].question]: 'A star' });
+      expect(r.ctx).not.toContain('Nobody answered');
+    });
+
+    it('without the server\'s word that the request was still open, the dialog opens', async () => {
+      for (const value of ['fail', { released: false }, {}, { released: 'yes' }] as const) {
+        requests.length = 0;
+        release = value;
+        const r = await runHold(onHome(), askLook(), LIMIT);
+        expect(r.json, JSON.stringify(value)).toBeNull();
+        expect(releaseCalls().length).toBeGreaterThan(0);
+      }
+    }, 30_000);
+
+    it('no session goes on during a pause, or when the hook cannot learn whether there is one', async () => {
+      for (const value of [{ paused: true, since: null, message_id: 7, body: 'wait' }, 'fail', {}] as const) {
+        requests.length = 0;
+        pause = value;
+        const r = await runHold(onHome(), askLook(), LIMIT);
+        expect(r.json, JSON.stringify(value)).toBeNull();
+        expect(releaseCalls(), JSON.stringify(value)).toHaveLength(1); // the request ends, as at every time limit
+      }
+    }, 30_000);
+
+    it('both ids of a resumed session are asked for a pause, and one pause is enough', async () => {
+      const home = sandbox({ enabled: true, repos: [], goOnAfterMinutes: 59 });
+      seed(home, BOUND); // bound under another session id
+      const before = respond;
+      respond = (method, url, ...rest) =>
+        url.startsWith('/api/mcp/coordination/inbox') && url.includes(BOUND_SID)
+          ? { status: 200, body: { messages: [], cursor: 0, pause: { paused: true, since: null, message_id: 9, body: 'wait' } } }
+          : before(method, url, ...rest);
+      const r = await runHold(home, askLook(), LIMIT);
+      expect(r.json).toBeNull();
+      const asked = requests.filter((q) => q.url.startsWith('/api/mcp/coordination/inbox')).map((q) => new URL(q.url, 'http://x').searchParams.get('session'));
+      expect(asked.sort()).toEqual([BOUND_SID, HOOK_SID].sort());
+    });
+
+    it('the owner talks with this session: the question waits for the owner', async () => {
+      const typing = onHome();
+      fs.mkdirSync(path.dirname(notePath(typing, 'talking')), { recursive: true });
+      fs.writeFileSync(notePath(typing, 'talking'), JSON.stringify({ at: Date.now() }));
+      expect((await runHold(typing, askLook(), LIMIT)).json).toBeNull();
+      expect(createCalls().at(-1)!.body.talking).toBe(true); // the note was read, so this is the case that the test names
+    });
+
+    it('what the server calls the owner\'s alone waits; a Chief on another computer changes nothing', async () => {
+      const cases: Array<[string | null, boolean]> = [['talking', false], ['owner-gate', false], ['ship', false], ['ship-off', false], ['sent-back', false], ['a-later-reason', false], [null, true], ['other-pc', true]];
+      for (const [why, goes] of cases) {
+        requests.length = 0;
+        created = { request: { id: 41, status: 'open', route: why ? 'owner' : 'chief', why_owner: why }, why: null, chief_running: true };
+        view = { before: { status: 'open', why_owner: why }, after: { status: 'released', why_owner: why } };
+        const r = await runHold(onHome(), askLook(), LIMIT);
+        expect(wentOn(r), String(why)).toBe(goes);
+      }
+    }, 30_000);
+
+    it('RED: a question that the Chief hands to the owner during the hold gets no default', async () => {
+      const handed = { why_owner: 'chief-handed-over', route: 'owner' };
+      // Handed over during the hold, seen only at the time limit, and in the moment between that read and the release.
+      const open = { status: 'open', why_owner: null };
+      const after = { status: 'released', ...handed };
+      for (const v of [{ before: { status: 'open', ...handed }, after }, { before: open, atLimit: { status: 'open', ...handed }, after }, { before: open, after }]) {
+        requests.length = 0;
+        view = v;
+        const r = await runHold(onHome(), askLook(), LIMIT);
+        expect(r.json, JSON.stringify(v.before)).toBeNull();
+        expect(releaseCalls()).toHaveLength(1);
+      }
+    }, 30_000);
+
+    it('RED: a request that the server dropped while the computer slept gets no default: nobody could answer it', async () => {
+      view = { before: { status: 'open', why_owner: null }, atLimit: { status: 'gone', why_owner: null }, after: { status: 'released', why_owner: null } };
+      const r = await runHold(onHome(), askLook(), LIMIT);
+      expect(r.json).toBeNull();
+    });
+
+    it('a request that the hook cannot read, before or after the release, gets no default', async () => {
+      const open = { status: 'open', why_owner: null };
+      const released = { status: 'released', why_owner: null };
+      for (const v of [{ before: open, atLimit: 'fail', after: released }, { before: open, after: 'fail' }, { before: open, after: open }, { before: open, atLimit: released, after: released }] as const) {
+        requests.length = 0;
+        view = v;
+        const r = await runHold(onHome(), askLook(), LIMIT);
+        expect(r.json, JSON.stringify(v)).toBeNull();
+      }
+    }, 30_000);
+
+    it('an answer that is there at the time limit is applied, and nothing is released', async () => {
+      const before = respond;
+      respond = (method, url, ...rest) =>
+        url === POLL && requests.some((q) => q.url.startsWith('/api/mcp/coordination/inbox'))
+          ? { status: 200, body: { request: { id: 41, kind: 'question', status: 'answered', answered_by: 'owner', answer: { answers: { [LOOK[0].question]: 'By title', [LOOK[1].question]: 'A star' } } } } }
+          : before(method, url, ...rest);
+      const r = await runHold(onHome(), askLook(), LIMIT);
+      expect(r.json.hookSpecificOutput.updatedInput.answers).toEqual({ [LOOK[0].question]: 'By title', [LOOK[1].question]: 'A star' });
+      expect(releaseCalls()).toEqual([]);
+    });
+
+    it('the owner types at the last moment: the session gets the words, not the options', async () => {
+      const home = onHome();
+      const before = respond;
+      respond = (method, url, ...rest) => {
+        const res = before(method, url, ...rest);
+        if (url === '/api/mcp/coordination/requests/41/release') {
+          // The note that the prompt hook writes, for the hold that the "holding" note names.
+          const { id } = JSON.parse(fs.readFileSync(notePath(home, 'holding'), 'utf8'));
+          fs.writeFileSync(notePath(home, 'typed'), JSON.stringify({ at: Date.now(), id, text: 'Oldest first, please' }));
+        }
+        return res;
+      };
+      const r = await runHold(home, askLook(), LIMIT);
+      expect(wentOn(r)).toBe(false);
+      expect(String(r.json?.hookSpecificOutput?.permissionDecisionReason)).toContain('Oldest first, please');
+    });
+
+    it('Esc at the time limit prints nothing', async () => {
+      const before = respond;
+      respond = (method, url, ...rest) => {
+        const res = before(method, url, ...rest);
+        return url.startsWith('/api/mcp/coordination/inbox') && res !== 'hang' ? { ...res, delayMs: 600 } : res;
+      };
+      const r = await runHold(onHome(), askLook(), LIMIT, 700); // the pause is being asked when Esc comes
+      expect(r.json).toBeNull();
+      expect(releaseCalls()).toHaveLength(1);
+    });
+  });
+
   it('Esc while held (SIGTERM): the request is released and nothing is printed', async () => {
     const home = boundHome();
     const r = await runHold(home, askQ(), FAST, 400);

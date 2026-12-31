@@ -478,6 +478,10 @@ Call `coord_requests`. For each request with `route: "chief"`, the oldest first:
    `coord_answer_request` with `picks` (one `{labels}` per question, in order) and a one-line `reason` that names
    the words you relied on. When no option is supported, or the question asks for new scope, leave it: it stays on
    the Chief view for the owner. Name it under Needs you in the report.
+   A question may end with "Without an answer in 59 minutes, I go on with the recommended option." (TCK-2177). Where the
+   owner switched this on, the session then goes on by itself. So decide at once: answer it, or hand it to the owner
+   (point 5). Each minute that you wait is a minute less for the owner. The sentence is no reason to pick the
+   recommended option.
 3. **A plan.** Approve it (`plan: "approve"`) when it builds only what the ticket's refined text asks, keeps to its
    NOT-do, and names how each part is checked. Otherwise call `plan: "to_owner"` with a `note` that names the part the
    owner must decide. You never send a plan back: only the owner does.
@@ -488,6 +492,9 @@ Call `coord_requests`. For each request with `route: "chief"`, the oldest first:
    - the ticket is at Ready to merge, and the request's `tail` shows its loop complete, with its full suites passed;
    - no other ticket is at Deploying, and no session holds the ship lease (`coord_leases`);
    - the ship lane (C1) puts this ticket first.
+
+   A Ship question that names choices made without the owner always goes to the owner (point 5), also when every other
+   part holds: nobody has seen these choices yet (TCK-2177).
 
    When another ship is still in flight, leave the question open: the watcher wakes you when that ticket's status
    changes. When any other part is missing or unclear, hand it to the owner (point 5). The server checks the C6, C7
