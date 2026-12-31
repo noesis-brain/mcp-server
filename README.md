@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![MCP](https://img.shields.io/badge/MCP-Model%20Context%20Protocol-blue)](https://modelcontextprotocol.io/)
 
-Official [Model Context Protocol](https://modelcontextprotocol.io/) server for [Noesis](https://noesisbrain.com), the markdown notes manager for Claude Code. Search, sync, and manage your `.md` knowledge base via more than 100 tools and 31 skills — turn your notes into a first-class context source for every prompt.
+Official [Model Context Protocol](https://modelcontextprotocol.io/) server for [Noesis](https://noesisbrain.com), the markdown notes manager for Claude Code. Search, sync, and manage your `.md` knowledge base via more than 100 tools and 32 skills — turn your notes into a first-class context source for every prompt.
 
 ## What This Is
 
@@ -67,7 +67,7 @@ To run the server from a clone of this repository, run `npm install` and `npm ru
 ## Optional: CLAUDE.md conventions & skills
 
 `noesis-mcp setup` installs Noesis's CLAUDE.md conventions (how Claude reads, writes, and
-syncs your notes) and 31 skills. A skill is a command that you type in Claude Code, such as `/noesis-session-note`.
+syncs your notes) and 32 skills. A skill is a command that you type in Claude Code, such as `/noesis-session-note`.
 
 **Start**
 
@@ -85,6 +85,7 @@ syncs your notes) and 31 skills. A skill is a command that you type in Claude Co
 
 **Improve a note**
 
+- `/noesis-mark-note` — mark a note for study: highlight its key sentences, circle key terms, add short comments and mark headings. You can remove the marks again.
 - `/noesis-refine-note` — metadata, structure, tables, diagrams, links and relations of one note or of a set, such as the notes of today or your favorites. It changes your text only after your yes.
 - `/noesis-note-diagrams` — check the diagrams of a note, and draw them again as clear pictures.
 - `/noesis-study-note-review` — ask a reader who has never seen the note what it does not teach, and fill the gaps.
@@ -362,6 +363,7 @@ The `/noesis-ticket` skill drives them: start a ticket, `link` the session you a
 - The words must be in one paragraph, list item, heading or table cell. When they are there more than once, `before` or `after` names the place. The tool refuses words that it cannot place exactly, and says why. Words in code blocks, formulas and pictures cannot be marked.
 - Sending the same mark twice adds it once. `remove_note_marks` removes only marks that the tool made and that you did not change. Your own marks never change.
 - You see the marks in the web app, and can change or remove each one. An open note page shows them after a reload.
+- The new skill `/noesis-mark-note <note>` chooses the marks of a study set and adds them, after a dry run. `--remove` takes them away. Run `noesis-mcp setup` again to install the skill.
 - The tools need a Noesis server with `/api/mcp/notes/:id/marks`. With an older server, each call gives an error.
 
 ### /noesis-init can tell the maker about a failed step (2.50.0)

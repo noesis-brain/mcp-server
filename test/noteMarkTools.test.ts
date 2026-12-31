@@ -112,12 +112,14 @@ describe('add_note_marks', () => {
     const { text } = await call('add_note_marks', { note_id: 7, marks: [{ quote: 'small', type: 'text_note' }, { quote: 'small', type: 'circle', comment: 'x' }] }, note());
     expect(seen).toHaveLength(1);
     expect(text.match(/a text_note needs a comment/g)).toHaveLength(2);
+    expect(text.split('\n')[0]).toBe('Added 0 marks and 0 heading markers on note 7.');
   });
 
   it('sends heading markers without a text mark, and no list of paragraphs', async () => {
     const { text } = await call('add_note_marks', { note_id: 7, headings: [{ id: 'cache', type: 'circle' }] }, note(), result({ headings_added: [{ id: 'cache', type: 'circle', marker_id: 1 }] }));
     expect(seen[1].body).toEqual({ note_hash: 'h1', dry_run: false, headings: [{ id: 'cache', type: 'circle' }] });
     expect(text).toContain('- circle on the heading cache');
+    expect(text).toContain('Reload');
   });
 
   it('reads the note again once when it changed in between, and anchors on the new text', async () => {
