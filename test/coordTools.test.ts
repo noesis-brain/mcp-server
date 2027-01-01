@@ -1263,6 +1263,14 @@ describe('the scan watcher ships in this package (TCK-1890)', () => {
     expect(r.stdout).toMatch(/(\d+)\/\1 passed/);
   });
 
+  // Each read costs a request (TCK-2200). The selftest above pins one read a tick; these pin how often a tick comes.
+  it('the watcher ticks every 10 s or less often, and the factory every 20 s or less often', async () => {
+    const watch = await import('../scripts/coord-watch.mjs');
+    const factory = await import('../scripts/coord-factory.mjs');
+    expect(watch.TICK_MS).toBeGreaterThanOrEqual(10_000);
+    expect(factory.TICK_MS).toBeGreaterThanOrEqual(20_000);
+  });
+
   it('wakes the Chief by exiting, never by typing (TCK-2000), and the template starts it the way it parses', async () => {
     const mod = await import('../scripts/coord-watch.mjs');
     expect('WAKE_LINE' in mod).toBe(false);

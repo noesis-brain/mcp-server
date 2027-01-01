@@ -1273,6 +1273,14 @@ async function selftest() {
     return [code, out];
   })();
   eq('watch: a failed heartbeat or save never ends it; a change found on the first tick exits at once', w3, [0, ["CHANGE: 1 new question(s) or plan(s) on the Chief's route"]]);
+  // TCK-2200: each read costs a request, so the watcher waits a full tick after every one, also after a failed tick.
+  {
+    const slept = [];
+    let n = 0;
+    await watch({ chiefPid: 42, interval: 300 }, { ...deps, newTick: () => { if (n++ === 0) throw new Error('boom'); }, openRequests: async () => [], answeredDecisions: async () => [] },
+      { alive: () => slept.length < 3, now: () => 0, sleep: async (ms) => { slept.push(ms); }, save: () => {}, read: () => ({ last: fingerprint(scanResult), requests: [], answered: [] }), log: () => {}, out: () => {} });
+    eq('watch: a full tick between two reads, after a failed tick too', [n, slept], [3, [TICK_MS, TICK_MS, TICK_MS]]);
+  }
 
   // TCK-2000 (AC16): the other triggers. The first read sets each baseline; a failed read changes nothing.
   const sess = (id, st, extra = {}) => ({ session_id: id, state: st, ...extra });
