@@ -2197,7 +2197,7 @@ async function watchWait(sessionId, since, cwd, pid) {
 // so the session shows no dialog while it waits. The server decides whether there is a request at all (a ticket
 // bound, the kind not switched off, not a Ticket or Waiting question, not the Chief's own session; TCK-2000 AC12: or,
 // with no ticket, the hook's own Ticket question sent with a ticket_moment) and who may answer it. The hook polls it
-// every 2 s:
+// every 6 s:
 //  - a question's answer: allow, with the answers (and the owner's notes) in the tool's input;
 //  - a plan's answer: no decision here. The decision goes to a local file, and PermissionRequest, which fires next,
 //    approves the plan in the mode the session had before plan mode, or sends it back with the owner's note;
@@ -2206,17 +2206,21 @@ async function watchWait(sessionId, since, cwd, pid) {
 //    it ends at the time limit with its recommended option ("A question that nobody answers", below).
 // A subagent's prompt is never held. Kill switch: COORD_REQUESTS=off (COORD_INBOX=off turns every Chief call off).
 
-const HOLD_POLL_MS = Number(process.env.COORD_HOLD_POLL_MS) || 2000;
+// TCK-2200: each poll is a request the server pays for, and a held hour made 1800 of them. 6 s still shows an
+// answer to the session within 10 s.
+const HOLD_POLL_MS = Number(process.env.COORD_HOLD_POLL_MS) || 6000;
 // The hook's timeout is 3600 s: it lets go a minute before, so the dialog shows instead of a killed hook.
 const HOLD_MAX_MS = Number(process.env.COORD_HOLD_MAX_MS) || 3540 * 1000;
-// The server marks a request gone after 20 s without a poll: with no reply for 15 s, the hook lets go first.
-const HOLD_LOST_MS = Number(process.env.COORD_HOLD_LOST_MS) || 15 * 1000;
-// A hold has an hour, so its create and poll calls wait up to 10 s, not the 2.5 s of the hook's other calls. The
-// create takes about 1 s on a warm server (measured on the test stack), longer on a cold one; a timed-out create
+// The server marks a request gone after 20 s without a poll: with no reply for 18 s, the hook lets go first. A poll
+// has a timeout of its own (5 s), so one hung poll between two sleeps (6 + 5 + 6 = 17 s) is no lost server.
+const HOLD_LOST_MS = Number(process.env.COORD_HOLD_LOST_MS) || 18 * 1000;
+const HOLD_POLL_CALL_MS = Number(process.env.COORD_HOLD_POLL_CALL_MS) || 5 * 1000;
+// A hold has an hour, so its create call waits up to 10 s, not the 2.5 s of the hook's other calls (its polls wait
+// 5 s, above). The create takes about 1 s on a warm server (measured on the test stack), longer on a cold one; a timed-out create
 // leaves a request nobody polls, which the server marks gone after 20 s.
 const HOLD_CALL_MS = Number(process.env.COORD_HOLD_CALL_MS) || 10 * 1000;
 /** The hold's timings, for the tests: it lets go before the hook's 3600 s timeout, and polls well inside the 20 s gone rule. */
-export const HOLD_TIMES = { pollMs: HOLD_POLL_MS, maxMs: HOLD_MAX_MS, lostMs: HOLD_LOST_MS, callMs: HOLD_CALL_MS };
+export const HOLD_TIMES = { pollMs: HOLD_POLL_MS, maxMs: HOLD_MAX_MS, lostMs: HOLD_LOST_MS, callMs: HOLD_CALL_MS, pollCallMs: HOLD_POLL_CALL_MS };
 /** A plan's decision applies only to the PermissionRequest that follows at once. */
 const PLAN_DECISION_MS = 60 * 1000;
 
@@ -2723,7 +2727,7 @@ async function holdRequest({ p, kind, sid, cfg, ask, talk, words, goOn = null, e
   if (talk.talking && words.look() === null) dropNote(sid, 'talking'); // the server has it now; a text typed since then marks the next one
   holding = { cfg, id, sid };
   const session = claudePid();
-  const poll = () => api(cfg, 'POST', `/api/mcp/coordination/requests/${id}/poll`, { session_id: sid }, HOLD_CALL_MS).then((r) => r.request);
+  const poll = () => api(cfg, 'POST', `/api/mcp/coordination/requests/${id}/poll`, { session_id: sid }, HOLD_POLL_CALL_MS).then((r) => r.request);
   /** The session gets the owner's typed text. */
   const talked = () => applyTalk(p, kind, id, 'terminal', words.text);
   /** With no answer the dialog opens now, and it is the same wait. A text typed in the last moment comes first. */

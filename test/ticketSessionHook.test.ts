@@ -3844,21 +3844,43 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
   });
 
   it('the production timings: let go a minute before the 3600 s hook timeout, poll well inside the 20 s gone rule', async () => {
-    const saved = Object.fromEntries(['COORD_HOLD_POLL_MS', 'COORD_HOLD_MAX_MS', 'COORD_HOLD_LOST_MS', 'COORD_HOLD_CALL_MS'].map((k) => [k, process.env[k]]));
+    const saved = Object.fromEntries(['COORD_HOLD_POLL_MS', 'COORD_HOLD_MAX_MS', 'COORD_HOLD_LOST_MS', 'COORD_HOLD_CALL_MS', 'COORD_HOLD_POLL_CALL_MS'].map((k) => [k, process.env[k]]));
     for (const k of Object.keys(saved)) delete process.env[k];
     try {
       const { pathToFileURL } = await import('node:url');
       const { HOLD_TIMES } = await import(`${pathToFileURL(HOOK).href}?defaults=${Date.now()}`);
-      expect(HOLD_TIMES).toEqual({ pollMs: 2000, maxMs: 3540_000, lostMs: 15_000, callMs: 10_000 });
+      expect(HOLD_TIMES).toEqual({ pollMs: 6000, maxMs: 3540_000, lostMs: 18_000, callMs: 10_000, pollCallMs: 5000 });
       // The last poll after the limit still ends before Claude Code's 3600 s timeout kills the hook.
       expect(HOLD_TIMES.maxMs + HOLD_TIMES.pollMs + HOLD_TIMES.callMs).toBeLessThan(3600_000);
       // A slow poll plus the sleep stays inside the server's 20 s; the hook lets go before the server says gone.
-      expect(HOLD_TIMES.pollMs + HOLD_TIMES.callMs).toBeLessThan(20_000);
+      expect(HOLD_TIMES.pollMs + HOLD_TIMES.pollCallMs).toBeLessThan(20_000);
       expect(HOLD_TIMES.lostMs).toBeLessThan(20_000);
+      // TCK-2200: one poll that hangs until its timeout is no lost server: sleep, hung call, sleep, next poll.
+      expect(2 * HOLD_TIMES.pollMs + HOLD_TIMES.pollCallMs).toBeLessThan(HOLD_TIMES.lostMs);
     } finally {
       for (const [k, v] of Object.entries(saved)) if (v !== undefined) process.env[k] = v;
     }
   });
+
+  it('TCK-2200: a poll that hangs has its own short timeout, so it is no lost server: the answer still applies', async () => {
+    const home = boundHome();
+    createDelay = 600; // slower than a poll may be: the create call keeps its own, longer timeout
+    polls = [{ status: 'open' }, 'hang', { status: 'answered', answered_by: 'owner', answer: { answers: { 'Which file first?': 'UpNext.tsx', 'Which checks?': 'tsc' }, notes: {} } }];
+    const r = await runHold(home, askQ(), { ...FAST, COORD_HOLD_LOST_MS: '3000', COORD_HOLD_POLL_CALL_MS: '200' });
+    expect(r.json?.hookSpecificOutput?.permissionDecision).toBe('allow');
+    expect(releaseCalls()).toEqual([]);
+  }, 30_000);
+
+  it('TCK-2200: with the production timings the hold sleeps 6 s before it asks again', async () => {
+    const home = boundHome();
+    polls = [{ status: 'answered', answered_by: 'owner', answer: { answers: { 'Which file first?': 'UpNext.tsx', 'Which checks?': 'tsc' }, notes: {} } }];
+    const began = Date.now();
+    // An empty value is no value: the hook takes its own 6 s and 18 s.
+    const r = await runHold(home, askQ(), { ...FAST, COORD_HOLD_POLL_MS: '', COORD_HOLD_LOST_MS: '' });
+    expect(Date.now() - began).toBeGreaterThanOrEqual(6000);
+    expect(r.json?.hookSpecificOutput?.permissionDecision).toBe('allow');
+    expect(pollCalls()).toHaveLength(1);
+  }, 30_000);
 
   it('a failed poll after good ones is no lost server: the hold keeps waiting and applies the answer', async () => {
     const home = boundHome();
