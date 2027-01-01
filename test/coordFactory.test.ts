@@ -592,15 +592,54 @@ describe('the real side of a pass', () => {
   });
   afterEach(() => { globalThis.fetch = realFetch; });
 
-  it('asks the server for its queue, the Chiefs of its own space and the pause of its own session', async () => {
-    answer = (url) => ({ body: url.includes('refine-queue') ? { tickets: [ticket(1)] } : { sessions: [
+  it('asks the server for its queue, and one read for the Chiefs of its own space and the pause of its own session', async () => {
+    const sessions = { sessions: [
       { session_id: 'x', role: 'chief', state: 'running', space_id: 9, age_seconds: 1, first_seen_at: 'a' }, { session_id: 'y', role: 'chief', state: 'running', space_id: 8, age_seconds: 1, first_seen_at: 'a' },
-    ] } });
+    ] };
+    const watch = { requests: null, decisions: null, sessions, inbox: { pause: { paused: false } }, chat: { count: 0, newest_id: 0 } };
+    answer = (url) => ({ body: url.includes('refine-queue') ? { tickets: [ticket(1)] } : watch });
     const d = real();
     expect((await d.queue()).map((t: Ticket) => t.key)).toEqual(['TCK-1']);
     expect((await d.chiefs()).map((c: { session_id: string }) => c.session_id)).toEqual(['x']);
     expect(await d.paused()).toBe(false);
-    expect(sent).toEqual(['GET /api/mcp/backlog/refine-queue', 'GET /api/mcp/coordination/sessions?space=9', `paused? ${CHIEF}`]);
+    expect(sent).toEqual(['GET /api/mcp/backlog/refine-queue', `GET /api/mcp/coordination/watch?session=${CHIEF}&space=9`]);
+    // A later look of the same pass asks again (a pause can come while a session starts), and the next pass reads anew.
+    sent = [];
+    chiefPaused = true;
+    expect(await d.paused()).toBe(true);
+    d.newTick();
+    await d.chiefs();
+    expect(await d.paused()).toBe(false);
+    expect(sent).toEqual([`paused? ${CHIEF}`, `GET /api/mcp/coordination/watch?session=${CHIEF}&space=9`]);
+  });
+
+  it('the chat count of a pass is a part of the same read, and each pass reads anew', async () => {
+    const watch = { requests: null, decisions: null, sessions: { sessions: [] }, inbox: { pause: null }, chat: { count: 3, newest_id: 7 } };
+    answer = () => ({ body: watch });
+    const d = real();
+    await d.chiefs();
+    expect(await d.chat()).toEqual({ count: 3, newest_id: 7 });
+    expect(sent).toEqual([`GET /api/mcp/coordination/watch?session=${CHIEF}&space=9`]);
+    let ticks = 0;
+    await F.pass({ told: {}, failures: {}, limits: {}, records: {} }, { max: 2 }, { newTick: () => (ticks += 1), now: () => 0, queue: async () => null });
+    expect(ticks).toBe(1);
+  });
+
+  it('a pause that cannot be read is unknown, never a failed pass', async () => {
+    answer = () => ({ status: 500, body: {} });
+    const d = real();
+    expect(await d.paused()).toBeNull();
+    d.newTick();
+    answer = () => ({ body: { inbox: null, sessions: null, chat: null } });
+    expect(await d.paused()).toBeNull();
+  });
+
+  it('asks a server without the watch route on the old routes', async () => {
+    answer = (url) => (url.includes('/watch?') ? { status: 404, body: {} } : { body: url.includes('inbox') ? { pause: { paused: true } } : { sessions: [] } });
+    const d = real();
+    expect(await d.chiefs()).toEqual([]);
+    expect(await d.paused()).toBe(true);
+    expect(sent.map((x) => x.split('?')[0])).toEqual(['GET /api/mcp/coordination/watch', 'GET /api/mcp/coordination/sessions', 'GET /api/mcp/coordination/inbox']);
   });
 
   it('releases a binding by force in its own name, asks as a question, and says no when the server refuses', async () => {

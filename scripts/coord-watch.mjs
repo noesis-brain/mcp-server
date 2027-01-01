@@ -281,6 +281,54 @@ export const decisionsReader = (call) => async () => {
   return r ? r.decisions : undefined;
 };
 
+export const WATCH_PATH = '/api/mcp/coordination/watch';
+
+/** Which part of the watch read answers this GET, or null for a path that has a route of its own. */
+export function watchPart(p) {
+  const path = String(p);
+  if (path === REQUESTS_PATH) return 'requests';
+  if (path === ANSWERED_PATH) return 'decisions';
+  if (/^\/api\/mcp\/coordination\/sessions(\?space=[^&]*)?$/.test(path)) return 'sessions';
+  if (/^\/api\/mcp\/coordination\/inbox\?session=[^&]+&limit=1$/.test(path)) return 'inbox';
+  return path.startsWith('/api/mcp/coordination/chats/wake?') ? 'chat' : null;
+}
+
+/**
+ * One read a tick (TCK-2200): the server bills each request, and a tick asked five routes. `call` answers the five
+ * GET paths above from one read of /coordination/watch, which `newTick` throws away. Every other call goes on as it is.
+ * A part the server could not read is a failed read, as its own route's failure was. A server without the route (404)
+ * is asked on the old routes, and is tried again after CHAT_FALLBACK_MS. With no session yet, the old routes are asked.
+ */
+export function watchReads(call, sessionOf, space, now = () => Date.now()) {
+  let read = null;
+  let oldUntil = 0;
+  // The Chief's session is looked up once a tick: a lookup runs `claude agents` until the session is listed.
+  let session = null;
+  const watched = async (method, p, body) => {
+    const part = method === 'GET' ? watchPart(p) : null;
+    if (part) session ??= sessionOf();
+    if (!part || !session || now() < oldUntil) return call(method, p, body);
+    read ??= call('GET', `${WATCH_PATH}?session=${encodeURIComponent(session)}&space=${encodeURIComponent(space)}`);
+    let all;
+    try {
+      all = await read;
+    } catch (e) {
+      if (!/HTTP 404\b/.test(String(e && e.message))) throw e;
+      oldUntil = now() + CHAT_FALLBACK_MS;
+      return call(method, p, body);
+    }
+    if (!all || all[part] === null || all[part] === undefined) throw new Error(`the watch read has no ${part}`);
+    return all[part];
+  };
+  return {
+    call: watched,
+    newTick: () => {
+      read = null;
+      session = null;
+    },
+  };
+}
+
 /** What a tick found that wakes the Chief, one phrase each; empty when nothing changed. */
 export function changesOf(out) {
   const c = [];
@@ -445,6 +493,7 @@ export function dropLock(file, pid = process.pid) {
 
 /** One 10-second tick: a scan on every `every`-th tick (after a fetch), then the other reads. `changes` lists what wakes the Chief. */
 export async function tick(deps, state, every) {
+  deps.newTick?.();
   const out = {};
   // TCK-2065: the chat first, before the scan, which can take up to 300 s: a post to the Chief wakes it within one tick.
   const chat = await checkChat(deps, state, deps.chatKey || '-', deps.now ? deps.now() : Date.now());
@@ -658,6 +707,7 @@ async function realDeps(args, cfg, io = { fetch: (...a) => fetch(...a), agents: 
   const boardFile = path.join(dir, `watch-board-${args.chiefPid}.json`); // one file per Chief
   const chiefSession = chiefSessionOf(args.chiefPid, io.agents);
   const requestsFile = path.join(dir, `watch-requests-${args.chiefPid}.json`);
+  const reads = watchReads(call, chiefSession, args.space ?? 'default');
   return {
     listIssues: async (status) => (await call('GET', `/api/mcp/backlog/issues?status=${status}`)).issues || [],
     scan: async (board) => {
@@ -674,15 +724,17 @@ async function realDeps(args, cfg, io = { fetch: (...a) => fetch(...a), agents: 
       const body = reportFor(conflicts, chiefSession(), args.space);
       return args.dryRun ? console.error(`[dry-run] would post ${conflicts.length} conflict(s)`) : call('POST', '/api/mcp/coordination/report', body);
     },
+    // TCK-2200: the five reads below are one request a tick.
+    newTick: reads.newTick,
     // TCK-1926: the open questions and plans; the watcher keeps only those on the Chief's route.
-    openRequests: requestsReader(call),
+    openRequests: requestsReader(reads.call),
     // TCK-1983: the answered cards; a new one wakes the Chief, whose pass wakes the stopped loop it concerns.
-    answeredDecisions: decisionsReader(call),
+    answeredDecisions: decisionsReader(reads.call),
     // TCK-2000 (AC16): the pause the Chief's inbox reports, the sessions, origin/main, and a fetch before each scan.
-    pause: pauseReader(call, chiefSession),
-    sessions: sessionsReader(call),
+    pause: pauseReader(reads.call, chiefSession),
+    sessions: sessionsReader(reads.call),
     // TCK-2065: the unread messages that wake this Chief (no time window), and its key in the saved chat state.
-    chat: chatReader(call, chiefSession),
+    chat: chatReader(reads.call, chiefSession),
     chatKey: chatKey(args.name),
     // A repository without a remote has only its own default branch, and nothing to fetch.
     mainRef: base.remote ? `origin/${base.branch}` : base.branch,
@@ -909,7 +961,7 @@ async function selftest() {
   const reader = requestsReader(async (method, p) => (asked2.push(`${method} ${p}`), { requests: [{ id: 3 }] }));
   eq("requests: the reader asks the Chief's MCP route and returns its list", [await reader(), asked2], [[{ id: 3 }], ['GET /api/mcp/coordination/requests']]);
   eq('requests: a reply without the list is no list (it changes nothing)', await requestsReader(async () => ({}))(), undefined);
-  eq('requests: the real watcher uses this reader', me.includes(['    openRequests', ': requestsReader(call),'].join('')), true);
+  eq('requests: the real watcher uses this reader', me.includes(['    openRequests', ': requestsReader(reads.call),'].join('')), true);
   eq('requests: no reader: no requests key', await tick({ ...deps, openRequests: undefined }, { last: [], ticks: 1 }, 1000), {});
 
   // TCK-2000: the scan reads the open requests and the sessions, so a publish the Ship question already asks for gets no card.
@@ -946,7 +998,7 @@ async function selftest() {
   const dreader = decisionsReader(async (method, p) => (asked3.push(`${method} ${p}`), { decisions: [{ id: 3, status: 'answered' }] }));
   eq('answered: the reader asks the MCP route for the answered decisions', [await dreader(), asked3], [[{ id: 3, status: 'answered' }], ['GET /api/mcp/coordination/decisions?status=answered&limit=50']]);
   eq('answered: a reply without the list is no list', await decisionsReader(async () => ({}))(), undefined);
-  eq('answered: the real watcher uses this reader', me.includes(['    answeredDecisions', ': decisionsReader(call),'].join('')), true);
+  eq('answered: the real watcher uses this reader', me.includes(['    answeredDecisions', ': decisionsReader(reads.call),'].join('')), true);
 
   // TCK-2000: what a watcher saw is saved, and the next watcher starts from it.
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'coord-watch-test-'));
@@ -1318,7 +1370,7 @@ async function selftest() {
     eq("readers: then by the Chief's session id, looked up once and kept", [calls.splice(0).map((c) => c[1]), listed], [['/api/mcp/coordination/inbox?session=chief-sid-1&limit=1', '/api/mcp/coordination/inbox?session=chief-sid-1&limit=1'], 2]);
     eq('readers: a reply with no pause is no pause', [await pauseReader(async () => ({ messages: [] }), () => 's')(), await pauseReader(async () => ({ pause: 'x' }), () => 's')()], [null, null]);
     eq('readers: the sessions list', [await sessionsReader(fakeCall)(), calls.splice(0)], [[{ session_id: 's1' }], [['GET', SESSIONS_PATH]]]);
-    eq('readers: the real watcher uses these readers', [code.includes('const chiefSession = chiefSessionOf(args.chiefPid, io.agents);') && code.includes('pause: pauseReader(call, chiefSession),'), code.includes('sessions: sessionsReader(call),')], [true, true]);
+    eq('readers: the real watcher uses these readers', [code.includes('const chiefSession = chiefSessionOf(args.chiefPid, io.agents);') && code.includes('pause: pauseReader(reads.call, chiefSession),'), code.includes('sessions: sessionsReader(reads.call),')], [true, true]);
   }
   // TCK-1907 (INC-5 round 2): the real calls, with fetch and the agents list injected. Every list GET names the Chief's
   // space ("default" when none was named), the inbox and the writes do not, and the report names the Chief's session.
@@ -1326,7 +1378,9 @@ async function selftest() {
     const seen = [];
     const fakeFetch = async (url, init) => {
       seen.push(`${init.method} ${url}${init.body ? ` ${init.body}` : ''}`);
-      return { ok: true, json: async () => ({ issues: [], requests: [], sessions: [], decisions: [], leases: [], pause: null }) };
+      const empty = { issues: [], requests: [], sessions: [], decisions: [], leases: [], pause: null };
+      const answer = url.includes('/coordination/watch?') ? { requests: { requests: [] }, decisions: { decisions: [] }, sessions: { sessions: [] }, inbox: { pause: null }, chat: { count: 0, newest_id: 0 } } : empty;
+      return { ok: true, json: async () => answer };
     };
     const cfg = { baseUrl: 'https://x.test', token: 't' };
     const listed = () => [{ pid: 42, sessionId: 'chief-sid-1', cwd: '/w' }];
@@ -1386,21 +1440,20 @@ async function selftest() {
         fs.rmSync(root, { recursive: true, force: true });
       }
     }
-    const lists = (space) => [
+    // TCK-2200: the requests, sessions, answered cards and pause of one tick are one read.
+    const lists = (space, session) => [
       `GET https://x.test/api/mcp/backlog/issues?status=planning&space=${space}`,
-      `GET https://x.test/api/mcp/coordination/requests?space=${space}`,
-      `GET https://x.test/api/mcp/coordination/sessions?space=${space}`,
-      `GET https://x.test/api/mcp/coordination/decisions?status=answered&limit=50&space=${space}`,
+      `GET https://x.test/api/mcp/coordination/watch?session=${session}&space=${space}`,
     ];
     eq('real calls: --space Acme scopes every list, reads its own inbox, reports with its session, beats with its space',
       await drive(['--space', 'Acme'], listed),
-      { calls: [...lists('Acme'), 'GET https://x.test/api/mcp/coordination/inbox?session=chief-sid-1&limit=1', 'POST https://x.test/api/mcp/coordination/report {"conflicts":[{"kind":"C5"}],"session_id":"chief-sid-1"}'], refused: false, beats: ['Acme'] });
+      { calls: [...lists('Acme', 'chief-sid-1'), 'POST https://x.test/api/mcp/coordination/report {"conflicts":[{"kind":"C5"}],"session_id":"chief-sid-1"}'], refused: false, beats: ['Acme'] });
     eq('real calls: without --space the lists read the default space, and the heartbeat names no space',
       await drive([], listed),
-      { calls: [...lists('default'), 'GET https://x.test/api/mcp/coordination/inbox?session=chief-sid-1&limit=1', 'POST https://x.test/api/mcp/coordination/report {"conflicts":[{"kind":"C5"}],"session_id":"chief-sid-1"}'], refused: false, beats: [null] });
+      { calls: [...lists('default', 'chief-sid-1'), 'POST https://x.test/api/mcp/coordination/report {"conflicts":[{"kind":"C5"}],"session_id":"chief-sid-1"}'], refused: false, beats: [null] });
     eq('real calls: a Acme Chief not yet listed posts no report and no heartbeat',
       await drive(['--space', 'Acme'], () => []),
-      { calls: [...lists('Acme'), 'GET https://x.test/api/mcp/coordination/inbox?session=chief-pid-42&limit=1'], refused: true, beats: [] });
+      { calls: lists('Acme', 'chief-pid-42'), refused: true, beats: [] });
     eq('real calls: the default space\'s Chief not yet listed still posts its report (no session: the default space)',
       (await drive([], () => [])).calls.filter((x) => x.startsWith('POST')),
       ['POST https://x.test/api/mcp/coordination/report {"conflicts":[{"kind":"C5"}]}']);
@@ -1412,7 +1465,90 @@ async function selftest() {
       const beat = seen.find((x) => x.includes('/sessions/heartbeat'));
       const body = JSON.parse(beat.slice(beat.indexOf('{')));
       eq('real calls (TCK-2065): the chat reads the messages that wake this Chief; --name and this PC\'s id go into the heartbeat',
-        [seen[0], d.chatKey, body.chief_name, body.machine_id], ['GET https://x.test/api/mcp/coordination/chats/wake?session=chief-sid-1', 'mac', 'Mac', 'selftest-pc']);
+        [seen[0], d.chatKey, body.chief_name, body.machine_id], ['GET https://x.test/api/mcp/coordination/watch?session=chief-sid-1&space=default', 'mac', 'Mac', 'selftest-pc']);
+    }
+    {
+      // TCK-2200: one read a tick, against a server with the route, without it, and with a part it cannot read.
+      const asked = [];
+      let server = 'new';
+      const answers = { requests: { requests: [] }, decisions: { decisions: [] }, sessions: { sessions: [] }, inbox: { pause: { paused: false, message_id: 7 } }, chat: { count: 0, newest_id: 0 } };
+      const fetchAt = async (url, init) => {
+        const where = url.replace('https://x.test/api/mcp/', '');
+        asked.push(where);
+        if (where.startsWith('coordination/watch?')) {
+          if (server === 'old') return { ok: false, status: 404, json: async () => ({}) };
+          return { ok: true, json: async () => (server === 'part' ? { ...answers, requests: null } : answers) };
+        }
+        return { ok: true, json: async () => ({ issues: [], requests: [{ id: 5 }], sessions: [], decisions: [], leases: [], pause: null, count: 0, newest_id: 0 }) };
+      };
+      const d = await realDeps(parseArgs(['--chief-pid', '42']), cfg, { fetch: fetchAt, agents: listed });
+      const quietTick = { ...d, remoteHead: async () => null, scan: async () => null };
+      const state = { ...startState(null), ticks: 1 };
+      await tick(quietTick, state, 1000);
+      eq('one read a tick: the chat, requests, answered cards, pause and sessions are one request', asked.splice(0), ['coordination/watch?session=chief-sid-1&space=default']);
+      await tick(quietTick, state, 1000);
+      eq('one read a tick: the next tick reads again', asked.splice(0).length, 1);
+      server = 'part';
+      d.newTick();
+      const requests = await d.openRequests().then(() => 'read', (e) => e.message);
+      eq('one read a tick: a part the server could not read is a failed read, and the others are read', [requests, await d.sessions(), asked.splice(0).length], ['the watch read has no requests', [], 1]);
+      server = 'old';
+      d.newTick();
+      await tick(quietTick, state, 1000);
+      const old = asked.splice(0);
+      eq('one read a tick: a server without the route is asked on the old routes', [old[0].split('?')[0], old.slice(1).map((x) => x.split('?')[0]).sort()], ['coordination/watch', ['coordination/chats/wake', 'coordination/decisions', 'coordination/inbox', 'coordination/requests', 'coordination/sessions']]);
+      await tick(quietTick, state, 1000);
+      eq('one read a tick: for five minutes the old server is not asked for the route again', asked.splice(0).map((x) => x.split('?')[0]).includes('coordination/watch'), false);
+    }
+    {
+      // TCK-2200: each part reaches its own reader, and only a server without the route is asked the old way.
+      const asked = [];
+      let status = 200;
+      const full = {
+        requests: { requests: [{ id: 5, route: 'chief', status: 'open' }] }, decisions: { decisions: [{ id: 9 }] }, sessions: { sessions: [{ session_id: 's2', state: 'running' }] },
+        inbox: { pause: { paused: true, message_id: 3 } }, chat: { count: 2, newest_id: 4 },
+      };
+      const fetchAt = async (url) => {
+        asked.push(url.replace('https://x.test/api/mcp/', '').split('?')[0]);
+        return { ok: status === 200, status, json: async () => full };
+      };
+      const d = await realDeps(parseArgs(['--chief-pid', '42']), cfg, { fetch: fetchAt, agents: listed });
+      eq('one read a tick: each part reaches the reader that asks for it',
+        [await d.openRequests(), await d.answeredDecisions(), await d.sessions(), await d.pause(), await d.chat(), asked.splice(0)],
+        [full.requests.requests, full.decisions.decisions, full.sessions.sessions, full.inbox.pause, full.chat, ['coordination/watch']]);
+      status = 500;
+      d.newTick();
+      const said = await d.openRequests().then(() => 'read', (e) => e.message.replace(/^.* -> /, ''));
+      await d.sessions().catch(() => null);
+      eq('one read a tick: a server error is a failed read, and the old routes are not asked', [said, asked.splice(0)], ['HTTP 500', ['coordination/watch']]);
+      let looked = 0;
+      const once = watchReads(async () => full, () => (looked++, 's'), 'default');
+      for (const p of [REQUESTS_PATH, SESSIONS_PATH, ANSWERED_PATH]) await once.call('GET', p);
+      once.newTick();
+      await once.call('GET', REQUESTS_PATH);
+      eq('one read a tick: the session is looked up once a tick', looked, 2);
+    }
+    {
+      let at = 0;
+      let old = true;
+      const calls = [];
+      const reads = watchReads(async (m, p) => {
+        calls.push(p.split('?')[0]);
+        if (old && p.startsWith(WATCH_PATH)) throw new Error(`GET ${p} -> HTTP 404`);
+        if (p.startsWith(WATCH_PATH)) return { requests: { requests: [1] } };
+        return { requests: [] };
+      }, () => 's', 'default', () => at);
+      await reads.call('GET', REQUESTS_PATH);
+      old = false;
+      at = CHAT_FALLBACK_MS;
+      reads.newTick();
+      eq('one read a tick: after five minutes the route is asked again', [await reads.call('GET', REQUESTS_PATH), calls.slice(-1)], [{ requests: [1] }, [WATCH_PATH]]);
+      const other = await reads.call('GET', '/api/mcp/coordination/inbox?session=s&since=0&limit=1');
+      const post = await reads.call('POST', REQUESTS_PATH);
+      eq('one read a tick: another inbox read and a write go to their own routes', [calls.slice(-2), other, post], [['/api/mcp/coordination/inbox', '/api/mcp/coordination/requests'], { requests: [] }, { requests: [] }]);
+      const noSession = watchReads(async (m, p) => (calls.push(p.split('?')[0]), {}), () => null, 'default');
+      await noSession.call('GET', REQUESTS_PATH);
+      eq('one read a tick: with no session yet, the old route is asked', calls.slice(-1), [REQUESTS_PATH]);
     }
     if (savedAgentId === undefined) delete process.env.NOESIS_AGENT_ID;
     else process.env.NOESIS_AGENT_ID = savedAgentId;

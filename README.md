@@ -380,6 +380,13 @@ The server has more than 100 MCP tools. These are the main ones, grouped by doma
 
 The `/noesis-ticket` skill drives them: start a ticket, `link` the session you are already in, set the status, refine, reset, or list. It also holds the procedure for new work in a bound session. A Shipped, Merged or Dropped ticket never moves (`TICKET_CLOSED`), and closing a ticket releases its binding.
 
+### Fewer requests to the server (2.58.0)
+
+- **A session that waits for your answer** asks the server every 6 seconds, not every 2 seconds. Your answer reaches it
+  within 10 seconds.
+- **The Chief of Staff's watcher and the refine factory** read what they need about the sessions in one request for each
+  tick, not in several. With an older server they ask as before.
+
 ### A drama as a story, with its video (2.57.0)
 
 - **`/noesis-video-drama-novel <YouTube address>`** retells a drama as an English story for a learner, one note for each

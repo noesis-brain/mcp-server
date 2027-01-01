@@ -46,7 +46,7 @@ import { actDeps, readJson, sessionOfPid, transcriptFile } from './coord-close.m
 import { isWindows } from './coord-platform.mjs';
 import { folderFor, liveChiefs, realIo } from './coord-note-folder.mjs';
 import { START_WAIT_MS, loadStartConfig, realDeps as startDeps, startNote } from './coord-start.mjs';
-import { HEARTBEAT_MS, alive, chatKey, chatReader, checkChat, dropLock, heartbeatBody, takeLock, touchLock } from './coord-watch.mjs';
+import { HEARTBEAT_MS, alive, chatKey, chatReader, checkChat, dropLock, heartbeatBody, takeLock, touchLock, watchReads } from './coord-watch.mjs';
 import { computerName, machineId } from './machine-id.mjs';
 
 export const SPACE = 'refine-note';
@@ -170,6 +170,7 @@ export function notYet(t, { recs, running, holderGone }) {
  * Every fact comes from `deps`, so a test drives it without a terminal, a server or a clock.
  */
 export async function pass(state, opts, deps) {
+  deps.newTick?.();
   const log = [];
   const tell = [];
   const tellOnce = (id, text) => { if (!state.told[id]) { state.told[id] = new Date(deps.now()).toISOString(); tell.push(text); } };
@@ -359,6 +360,9 @@ export function realDeps(opts, cfg, factory, act = { ...actDeps({}), psText }, s
   };
   const quiet = async (fn, none) => { try { return await fn(); } catch { return none; } };
   const self = () => sessionOfPid(opts.chiefPid, act);
+  // TCK-2200: the Chiefs, the chat count and the pause of a pass are one request, not three.
+  const reads = watchReads(call, self, String(opts.space.id));
+  let pauseRead = false;
   const platform = act.platform ?? process.platform;
   let agents = { at: 0, list: null };
   const listed = () => { if (Date.now() - agents.at > 5000) agents = { at: Date.now(), list: act.agents() }; return agents.list; };
@@ -396,9 +400,22 @@ export function realDeps(opts, cfg, factory, act = { ...actDeps({}), psText }, s
     folderIo: realIo(),
     self,
     queue: () => quiet(async () => (await call('GET', '/api/mcp/backlog/refine-queue')).tickets, null),
-    paused: async () => act.paused(self()),
-    chiefs: () => quiet(async () => liveChiefs((await call('GET', `/api/mcp/coordination/sessions?space=${opts.space.id}`)).sessions, opts.space.id), null),
-    chat: chatReader(call, self),
+    newTick: () => {
+      reads.newTick();
+      pauseRead = false;
+    },
+    // The first look of a pass uses the pass's read. A later one is made because a pass that started a session must see a
+    // pause that came in the meantime, so it asks again.
+    paused: async () => {
+      const sid = self();
+      if (!sid || pauseRead) return act.paused(sid);
+      pauseRead = true;
+      // A failed read is "unknown", as act.paused says it: the pass goes on, and its messages to the Chief go out.
+      const r = await quiet(() => reads.call('GET', `/api/mcp/coordination/inbox?session=${encodeURIComponent(sid)}&limit=1`), null);
+      return r && r.pause ? Boolean(r.pause.paused) : null;
+    },
+    chiefs: () => quiet(async () => liveChiefs((await reads.call('GET', `/api/mcp/coordination/sessions?space=${opts.space.id}`)).sessions, opts.space.id), null),
+    chat: chatReader(reads.call, self),
     session: look,
     pane: (rec) => (rec.iterm && !isWindows(platform) ? act.iterm.pane(rec.iterm.uid).split('\n').slice(-30).join('\n') : ''),
     /** A session of this computer that no longer runs. A session of another computer is never called gone from here, and a list without the Chief's own session is not complete. */
