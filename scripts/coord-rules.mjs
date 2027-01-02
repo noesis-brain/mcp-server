@@ -289,7 +289,12 @@ export function rulesFor(scan, done = []) {
           push(c, `close-tabs:${tag}`, { type: 'close-tabs', ids, tickets });
         } else if (!e.self) {
           if (e.askable === true) push(c, 'ask-close', { type: 'ask-close', to_session: c.a, name: e.name || null, ticket: isTicket(e.ticket) ? e.ticket : null });
-          else if (e.verdict === 'yes') push(c, 'ready', { type: 'note', text: `${e.name || c.a.slice(0, 8)} (${e.ticket || 'no ticket'}) can close: run /noesis-chief close` });
+          else if (e.verdict === 'yes') push(c, 'ready', { type: 'note', text: `${e.name || c.a.slice(0, 8)} (${e.ticket || 'no ticket'}) can close: read its last reply, then close it (Closing finished sessions)` });
+          else if (['shipped', 'merged', 'dropped'].includes(e.status) && e.state === 'idle') {
+            // TCK-2193: a finished session that waits for something. The key holds the reason, so a new reason is a new note.
+            const why = (Array.isArray(e.reasons) ? e.reasons : []).find((r) => r && (r.code === 'asks-owner' || r.code === 'answer-no'));
+            if (why) push(c, `waits:${String(why.text).replace(/[^\p{L}\p{N}]+/gu, '-').slice(0, 120)}`, { type: 'note', text: `${e.name || c.a.slice(0, 8)} (${e.ticket}) is finished and stays open: ${why.text}. Tell the owner, with your recommendation, or answer it when you may` });
+          }
         }
         break;
       }
@@ -522,7 +527,12 @@ function selftest() {
     ['ask-close', `C20|${sx(1)}||ask-close`], ['note', `C20|${sx(2)}||ready`], ['decide', 'C20|chrome-tabs||cleanup:5,9'], ['close-tabs', 'C20|chrome-tabs||close-tabs:5,9'],
   ]);
   const ofType = (t) => r20.find((a) => a.type === t);
-  eq('rules C20: the ask names its session, and the note says how to close it', [ofType('ask-close').to_session, ofType('ask-close').name, ofType('ask-close').ticket, ofType('note').text], [sx(1), 'alpha', 'TCK-1', 'zeta (TCK-2) can close: run /noesis-chief close']);
+  eq('rules C20: the ask names its session, and the note says how to close it', [ofType('ask-close').to_session, ofType('ask-close').name, ofType('ask-close').ticket, ofType('note').text], [sx(1), 'alpha', 'TCK-1', 'zeta (TCK-2) can close: read its last reply, then close it (Closing finished sessions)']);
+  // TCK-2193: a finished session that waits for something is named with its reason, once for each reason.
+  const fin = (over, reasons) => rulesFor({ conflicts: [{ kind: 'C20', severity: 'low', a: sx(7), b: '', detail: 'd', evidence: { verdict: 'no', askable: false, self: false, name: 'omega', ticket: 'TCK-7', status: 'shipped', state: 'idle', reasons, ...over } }] });
+  const said = [{ code: 'uncommitted', text: '2 files' }, { code: 'answer-no', text: 'the session said no: the owner runs npm-remove.sh all' }];
+  eq('rules C20: a finished session that said no is a note with its reason, and a key of its own', fin({}, said).map((a) => [a.type, a.key, a.text]), [['note', `C20|${sx(7)}||waits:the-session-said-no-the-owner-runs-npm-remove-sh-all`, 'omega (TCK-7) is finished and stays open: the session said no: the owner runs npm-remove.sh all. Tell the owner, with your recommendation, or answer it when you may']]);
+  eq('rules C20: a question in its last reply too; not for an open ticket, a working session, the Chief, or another reason', [fin({}, [{ code: 'asks-owner', text: 'its last reply asks you: "go?"' }]).length, fin({ status: 'merged' }, said).length, fin({ status: 'dropped' }, said).length, fin({ status: 'iterating' }, said).length, fin({ state: 'busy' }, said).length, fin({ self: true }, said).length, fin({}, [said[0]]).length, fin({}, undefined).length], [1, 1, 1, 0, 0, 0, 0, 0]);
   const tabDecide = ofType('decide');
   eq('rules C20: the tab cleanup is a reviewed judgment (reversible, not shared, the owner sees it), with its tickets in number order', [tabDecide.category, tabDecide.rubric, tabDecide.ticket, tabDecide.evidence, ofType('close-tabs').ids, ofType('close-tabs').tickets], ['cleanup', TAB_CLEANUP, 'TCK-9', ['TCK-9', 'TCK-12'], [5, 9], ['TCK-9', 'TCK-12']]);
   eq('rules C20: done keys: a session is asked once, the same tabs are closed once', rulesFor({ conflicts: c20 }, r20.map((a) => a.key)).length, 0);

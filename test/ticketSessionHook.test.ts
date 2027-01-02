@@ -3539,6 +3539,9 @@ describe('TCK-2193: asksOwner, the question in a reply', () => {
       ['Do you want a ticket for it?\r\n\r\nThe rest is done.', 'Do you want a ticket for it?'],
       ['測試都通過了。\n\n要我現在發布嗎？', '測試都通過了。\n\n要我現在發布嗎？'.split('\n\n')[1]],
       ['All tests pass.\n\nWhich of the two names is better?', 'Which of the two names is better?'],
+      // The words in quotes stay in what the owner reads.
+      ['At the end it must say "36 of 36 removed". Tell me when it has finished.', 'At the end it must say "36 of 36 removed". Tell me when it has finished.'],
+      ['Done.\n\nIs "Blue" or `Green` the better name?', 'Is "Blue" or `Green` the better name?'],
     ] as const) expect(await ask(text), text).toBe(said);
   });
 

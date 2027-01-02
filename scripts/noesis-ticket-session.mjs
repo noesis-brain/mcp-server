@@ -3023,19 +3023,19 @@ function sentencesOf(text) {
 /** The question that a reply asks the owner in plain text, as one line, or null. */
 export function asksOwner(text) {
   const plain = sentencesOf(text);
-  const bare = withoutQuotes(plain);
+  const bare = withoutQuotes(plain); // line for line the same as `plain`
+  const lines = plain.split('\n');
   for (const [unquoted, re] of ASKS) {
     const src = unquoted ? bare : plain;
     for (const m of src.matchAll(re)) {
-      // A match may begin with the end of the line before it, and it never holds another line break.
-      const end = m.index + m[0].length;
-      const to = src.indexOf('\n', end);
-      const said = src.slice(src.lastIndexOf('\n', end - 1) + 1, to < 0 ? src.length : to).trim();
+      // The line that the match ends in, with its quotes. It may begin with the end of the line before.
+      const said = lines[src.slice(0, m.index + m[0].length).split('\n').length - 1].trim();
       if (!ASKED_ALREADY.test(said)) return said.replace(/\s+/g, ' ').slice(0, 300);
     }
   }
   const last = (bare.trim().split(/\n\s*\n/).at(-1) ?? '').trim();
-  return /[?？]["”)*_\s]*$/.test(last) && !ASKED_ALREADY.test(last) ? last.replace(/\s+/g, ' ').slice(-300) : null;
+  if (!/[?？]["”)*_\s]*$/.test(last) || ASKED_ALREADY.test(last)) return null;
+  return (plain.trim().split(/\n\s*\n/).at(-1) ?? '').trim().replace(/\s+/g, ' ').slice(-300);
 }
 
 /** The owner typed this recently: a talk in the terminal goes on, and the owner reads the reply there. */

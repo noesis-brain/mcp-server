@@ -75,6 +75,7 @@ import { spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { SELF_PID_WORD, claudePidFromEnv, isWindows, loadWinPorts, loadWinProcesses, runTool } from './coord-platform.mjs';
 import { baseFor, defaultBranch, fixVersionsOf, inSpace, kindIn, loadProfiles, profileFor, resolveSpace, ticketOfJiraWorktree } from './coord-profile.mjs';
+import { asksOwner } from './noesis-ticket-session.mjs';
 import { FILES_DIR, MANIFEST, isInstalledFrom, listFiles } from './skill-files.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -193,7 +194,7 @@ export function readJson(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
 }
 
-/** The last `bytes` of a file as text, starting at a line break (so no line is cut). */
+/** The last `bytes` of a file as text, starting at a line break (so no line is cut), or null when it cannot be read. */
 function tail(file, bytes) {
   let fd;
   try {
@@ -204,7 +205,7 @@ function tail(file, bytes) {
     fs.readSync(fd, buf, 0, buf.length, start);
     const text = buf.toString('utf8');
     return start === 0 ? text : text.slice(text.indexOf('\n') + 1);
-  } catch { return ''; } finally { if (fd !== undefined) fs.closeSync(fd); }
+  } catch { return null; } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
 // ── Facts from the machine (each source can be replaced, for the selftest) ────────────────────
@@ -353,6 +354,7 @@ const isToolResult = (content) => Array.isArray(content) && content.some((c) => 
  * notification or a local command, and not the prompt of a wakeup (which follows a
  * `system/scheduled_task_fire` record). A prompt the owner typed while a turn ran arrives as a
  * `queued_command` attachment with origin human, and counts too.
+ * TCK-2193: also the last reply, because a question in it waits for the owner.
  */
 export function readTranscript(text, now = Date.now()) {
   const keys = [];
@@ -361,6 +363,8 @@ export function readTranscript(text, now = Date.now()) {
   let lastOwnerPrompt = 0;
   let wakeupAt = 0;
   let fired = false;
+  let reply = []; // TCK-2193: the session's last reply, what it wrote after its last tool call
+  let answered = false; // our own Stop check asked about that reply: the next one is the session's answer, and it counts alone
   // The hook's reminder, in a hook attachment (an array of strings) or in a prompt's text.
   const boundIn = (s) => { for (const m of String(s).matchAll(/\[tck-session\] This session is bound to (TCK-\d+)/g)) keys.push(m[1]); };
   for (const line of String(text || '').split('\n')) {
@@ -369,11 +373,18 @@ export function readTranscript(text, now = Date.now()) {
     try { r = JSON.parse(line); } catch { continue; }
     const at = Date.parse(r.timestamp || '') || 0;
     // A wakeup that fires is spent, and the next prompt is its own, not the owner's.
-    if (r.type === 'system' && r.subtype === 'scheduled_task_fire') { fired = true; wakeupAt = 0; continue; }
+    if (r.type === 'system' && r.subtype === 'scheduled_task_fire') { fired = true; wakeupAt = 0; reply = []; continue; }
+    if (r.isSidechain) continue; // a subagent's own conversation
     if (r.type === 'assistant' && Array.isArray(r.message?.content)) {
       fired = false; // the wakeup's turn has begun: what the user sends after this is the owner's
       for (const c of r.message.content) {
+        if (c && c.type === 'text' && typeof c.text === 'string' && c.text.trim()) {
+          if (answered) reply = [];
+          answered = false;
+          reply.push(c.text);
+        }
         if (!c || c.type !== 'tool_use') continue;
+        reply = [];
         const name = String(c.name || '');
         if (/^mcp__noesis__backlog_(bind|set_status|refine|set_gut|ship)$/.test(name) && TICKET_RE.test(String(c.input?.key || ''))) keys.push(c.input.key);
         if (/^mcp__claude-in-chrome__tabs_(create|context)_mcp$/.test(name) && c.id) tabTools.add(c.id);
@@ -387,6 +398,7 @@ export function readTranscript(text, now = Date.now()) {
     if (r.type === 'attachment' || r.attachment) {
       const a = r.attachment || {};
       if (a.type === 'hook_additional_context') boundIn(Array.isArray(a.content) ? a.content.join('\n') : a.content || '');
+      if (a.type === 'queued_command') reply = [];
       if (a.type === 'queued_command' && a.origin?.kind === 'human') lastOwnerPrompt = Math.max(lastOwnerPrompt, at);
       continue;
     }
@@ -403,12 +415,23 @@ export function readTranscript(text, now = Date.now()) {
       // Every user record between a fire and the next assistant record is the wakeup's own: a meta
       // note ("[1 prior /loop wakeup found nothing active]"), the prompt (free text, or a command),
       // and a skill body.
+      if (r.isMeta && /^Stop hook feedback[^]*\[plain-question\]/.test(t)) answered = true; // plainAskBlock in the ticket hook
       if (fired || r.isMeta) continue;
+      // No new turn: a local command (/model writes its name first, then its output; a skill starts with <command-message>),
+      // and the summary of a compaction.
+      if (t && !r.isCompactSummary && !/^<(local-command|command-name)/.test(t)) reply = [];
       const machine = /^<(task-notification|local-command|system-reminder)/.test(t);
       if (!machine && t) lastOwnerPrompt = Math.max(lastOwnerPrompt, at);
     }
   }
-  return { keys, lastOwnerPrompt, wakeupAt: wakeupAt > now ? wakeupAt : 0, tabIds: [...tabIds] };
+  return { keys, lastOwnerPrompt, wakeupAt: wakeupAt > now ? wakeupAt : 0, tabIds: [...tabIds], lastReply: reply.join('\n\n') };
+}
+
+/** A session's own transcript, read. `unread`: there is none, or it cannot be read, so it says nothing about the session. */
+function sessionTranscript(sid, cfg, now) {
+  const file = transcriptFile(sid, cfg);
+  const text = file ? tail(file, TRANSCRIPT_TAIL_BYTES) : null;
+  return { ...readTranscript(text, now), unread: text === null };
 }
 
 // ── Gathering ──────────────────────────────────────────────────────────────────────────────
@@ -498,8 +521,7 @@ export async function gather(args, deps) {
   F.bySid = new Map();
   // Every live session, background agents too: a background loop still works on its ticket (its tabs are in use).
   for (const a of (Array.isArray(agents) ? agents : []).filter((x) => x && sidOk(x.sessionId))) {
-    const tf = transcriptFile(a.sessionId, cfg);
-    const transcript = readTranscript(tf ? tail(tf, TRANSCRIPT_TAIL_BYTES) : '', F.now);
+    const transcript = sessionTranscript(a.sessionId, cfg, F.now);
     F.bySid.set(a.sessionId, { agent: a, transcript, ev: ticketEvidence(a.sessionId, a.cwd, F, transcript) });
   }
   // The loop tabs in Chrome (coord-tabs.mjs): null when AppleScript fails. coord-tabs reads them itself (withTabs: false).
@@ -671,7 +693,7 @@ export async function checkSession(agent, F, deps, { selfCheck = false } = {}) {
   const followUps = [];
   const add = (code, text, fixer, extra) => reasons.push({ code, text, fixer, ...(extra || {}) });
   const cached = F.bySid && F.bySid.get(sid);
-  const transcript = cached ? cached.transcript : (() => { const tf = transcriptFile(sid, F.cfg); return readTranscript(tf ? tail(tf, TRANSCRIPT_TAIL_BYTES) : '', F.now); })();
+  const transcript = cached ? cached.transcript : sessionTranscript(sid, F.cfg, F.now);
   const ev = cached ? cached.ev : ticketEvidence(sid, agent.cwd, F, transcript);
   const key = ev.key;
   const status = key ? statusOf(key, F) : null;
@@ -684,6 +706,8 @@ export async function checkSession(agent, F, deps, { selfCheck = false } = {}) {
   if (!F.ps || !F.cwds) add('facts-failed', `the check could not read the processes (${!F.ps ? 'ps' : 'lsof'} failed)`, 'chief');
   if (!F.portSlots || !F.leases) add('facts-failed', 'the check could not read the port slots and leases from the server', 'chief');
   if (F.tabs === null) add('facts-failed', 'the check could not read the Chrome tabs', 'chief');
+  // Without it, nobody knows whether its last reply asks the owner something (TCK-2193).
+  if (transcript.unread && key && !selfCheck) add('facts-failed', "the check could not read the session's transcript", 'chief');
 
   // The ticket.
   if (key && !status) add('ticket-unknown', `the check could not read ${key}'s status`, 'chief');
@@ -780,8 +804,15 @@ export async function checkSession(agent, F, deps, { selfCheck = false } = {}) {
   const hasAnswer = Boolean(answer && (answer.verdict === 'yes' || answer.verdict === 'no') && Number.isFinite(Date.parse(answer.at)));
   const stale = hasAnswer && transcript.lastOwnerPrompt > Date.parse(answer.at);
   if (selfCheck) { /* it is answering now: its old answer, or none, is no reason */ } else if (hasAnswer && answer.verdict === 'no') add('answer-no', `the session said no: ${short((answer.left || []).join('; ') || 'no reason given', 200)}`, 'session');
-  else if (hasAnswer && stale) add('answer-stale', 'its answer is older than your last message to it: ask it again yourself', 'owner');
+  else if (hasAnswer && stale) add('answer-stale', 'its answer is older than your last message to it: it must answer again', 'chief');
   else if (!hasAnswer && key) add('answer-missing', 'it has not answered "Can I close the session?" yet', 'chief');
+
+  // TCK-2193: a question in its last reply waits for the owner, and nobody sees it there (a session's Stop hook asks for a
+  // real dialog, but an older hook does not, and it stops a turn only once). It counts also when the session said that it
+  // can close: "Tell me if you want a ticket for it. You can close this session." Its next reply without one settles it.
+  const asks = selfCheck || !key ? null : asksOwner(transcript.lastReply);
+  // The first reason: the scan shows the first one, and keeps only eight.
+  if (asks) reasons.unshift({ code: 'asks-owner', text: `its last reply asks you: "${short(asks, 200)}"`, fixer: 'owner' });
 
   // A session with no ticket is never "yes": only the session can confirm, even when it said yes.
   const verdict = reasons.length ? 'no' : key ? 'yes' : 'maybe';
@@ -791,6 +822,7 @@ export async function checkSession(agent, F, deps, { selfCheck = false } = {}) {
     ticket: key ? { key, status, by: ev.by.map(([k]) => k) } : null,
     verdict, reasons, followUps,
     answer: hasAnswer ? { verdict: answer.verdict, at: answer.at, left: answer.left || [], stale: Boolean(stale) } : null,
+    ...(asks ? { asks } : {}),
     ...(selfCheck ? { selfCheck: true } : {}),
     askedAt: answer && answer.askedAt || null,
     checkedAt: new Date(F.now).toISOString(),
@@ -1031,14 +1063,43 @@ export function askRefusal(s, selfPid) {
   if (s.state !== 'idle') return `it is not idle (${s.state || 'unknown'})`;
   if (!s.ticket) return 'it has no ticket';
   if (!CLOSED_STATUSES.includes(s.ticket.status)) return `its ticket ${s.ticket.key} is not closed (${s.ticket.status || 'unknown'})`;
-  if (s.answer) return 'it has already answered';
-  if (s.askedAt) return `it was already asked at ${s.askedAt}`;
+  // TCK-2193: the owner wrote to it after its answer, so the answer is old, and it is asked once more.
+  if (s.answer && !s.answer.stale) return 'it has already answered';
+  if (s.askedAt && !(s.answer && Date.parse(s.askedAt) < Date.parse(s.answer.at))) return `it was already asked at ${s.askedAt}`;
+  // TCK-2193: its answer would take the place of that question, and then nothing would keep the session open.
+  if (s.reasons.some((x) => x.code === 'asks-owner')) return 'its last reply asks the owner something, and that comes first';
   const r = s.reasons.find((x) => NOT_DONE.includes(x.code));
   return r ? `it is not done: ${r.text}` : null;
 }
 
 /** The reasons close itself fixes: it stops the processes, releases the port slot and closes the sure-orphan tabs. Every other reason blocks. */
 export const FIXED_BY_CLOSE = ['process', 'port', 'tabs'];
+
+/** The reasons that say that the check could not read a fact: nothing is concluded from such a check (TCK-2193). */
+const UNREAD = ['facts-failed', 'mcp-npm-unknown', 'ticket-unknown'];
+/** The reasons that the session's answer to "Can I close the session?" settles. */
+const UNANSWERED = ['answer-missing', 'answer-stale'];
+
+/**
+ * What the Chief has to do about a finished session (TCK-2193), for the watcher: `{ kind, why }`, or null.
+ *  - close: it can close now (closable);
+ *  - ask: only its answer is missing, or older than the owner's last message (an old "no" too: `why` has its reason);
+ *  - look: something else keeps it open. `why` is what it asks the owner, else its recorded reason, else the first reason.
+ * Null for a session with no ticket or an open one, the Chief's own, one that is not idle, or a check that could not read
+ * every fact.
+ */
+export function finishedState(s, selfPid) {
+  if (!s || !s.ticket || !CLOSED_STATUSES.includes(s.ticket.status) || s.state !== 'idle' || (selfPid && s.pid === selfPid)) return null;
+  if (s.reasons.some((x) => UNREAD.includes(x.code))) return null;
+  if (closable(s, selfPid)) return { kind: 'close', why: '' };
+  const blocking = s.reasons.filter((x) => !(FIXED_BY_CLOSE.includes(x.code) && x.fixer === 'chief'));
+  const oldNo = Boolean(s.answer && s.answer.verdict === 'no' && s.answer.stale);
+  if (askRefusal(s, selfPid) === null && blocking.every((x) => UNANSWERED.includes(x.code) || (oldNo && x.code === 'answer-no'))) {
+    return { kind: 'ask', why: oldNo ? `before your last message it said no: ${s.answer.left.join('; ') || 'no reason given'}` : '' };
+  }
+  const first = ['asks-owner', 'answer-no'].map((code) => blocking.find((x) => x.code === code)).find(Boolean) || blocking[0];
+  return { kind: 'look', why: first.text };
+}
 
 /** Why the Chief may not close this session, or null. Only a reason close fixes itself (FIXED_BY_CLOSE, fixer chief) lets it go on. */
 export function closeRefusal(s, selfPid) {
@@ -1093,7 +1154,7 @@ export async function ask(args, deps) {
   writeClose(s.sessionId, { askedAt: new Date(typedAt).toISOString() }); // before the keystroke: never twice
   const typed = deps.iterm.type(ready.uid, askLine(r.main));
   if (typed !== 'typed') return { asked: false, why: `iTerm2 did not type (${typed})`, sessionId: s.sessionId };
-  const confirmed = await deps.waitFor(() => { const tf = transcriptFile(s.sessionId, deps.configDir()); return tf ? askArrived(tail(tf, 2 * 1024 * 1024), typedAt) : false; }, 60_000);
+  const confirmed = await deps.waitFor(() => { const tf = transcriptFile(s.sessionId, deps.configDir()); return tf ? askArrived(tail(tf, 2 * 1024 * 1024) ?? '', typedAt) : false; }, 60_000);
   return { asked: true, confirmed, sessionId: s.sessionId, name: s.name };
 }
 
@@ -1423,6 +1484,7 @@ async function selftest() {
     write(path.join(cfg, 'tck-bindings', `${sid(1)}.json`), JSON.stringify({ key: 'TCK-1', status: 'deploying', bound_session_id: sid(1) }));
     const line = (o) => JSON.stringify(o);
     const tr = (n, recs) => write(path.join(cfg, 'projects', '-repo', `${sid(n)}.jsonl`), recs.map(line).join('\n') + '\n');
+    for (const n of [3, 4, 6, 8, 10, 11, 12, 13]) tr(n, [{ type: 'system' }]); // every session has a transcript
     tr(1, [
       { type: 'user', timestamp: iso(NOW - 3600_000), message: { content: 'ship it' } },
       { type: 'assistant', timestamp: iso(NOW - 3500_000), message: { content: [{ type: 'tool_use', name: 'mcp__noesis__backlog_set_status', input: { key: 'TCK-1', status: 'shipped' } }] } },
@@ -1615,6 +1677,91 @@ async function selftest() {
     fs.writeFileSync(path.join(closeDir(), `${sid(1)}.json`), JSON.stringify({ ...kept, askedAt: iso(NOW - 5000) }));
     record({ sessionId: sid(1), verdict: 'yes', now: NOW });
     eq('record keeps askedAt', readJson(path.join(closeDir(), `${sid(1)}.json`)).askedAt, iso(NOW - 5000));
+
+    // TCK-2193: a question in the last reply waits for the owner. The reply of TCK-2190 (2027-01-01), shortened.
+    const said = (text, ago = 100, extra = {}) => ({ type: 'assistant', timestamp: iso(NOW - ago), message: { content: [{ type: 'text', text }], ...extra } });
+    const notified = (ago) => ({ type: 'user', timestamp: iso(NOW - ago), message: { content: '<task-notification>done</task-notification>' } });
+    const shipped1 = { type: 'assistant', timestamp: iso(NOW - 3500_000), message: { content: [{ type: 'tool_use', name: 'mcp__noesis__backlog_set_status', input: { key: 'TCK-1', status: 'shipped' } }] } };
+    const ASK_TEXT = 'The ticket is Shipped.\n\nSay "run setup" and I do these steps:\n\n1. Update the main checkout.\n\nThey change your settings, so I wait for your yes.';
+    const checked = async (recs, args = {}) => { tr(1, [shipped1, notified(300), ...recs]); return (await check({ configRepo: null, repo, session: sid(1) }, deps({ cwds: () => cwds2, ...args }))).sessions[0]; };
+    const asksSession = await checked([said(ASK_TEXT)]);
+    eq('TCK-2193: a question in the last reply keeps the session open, as the first reason, also after a "yes"', [asksSession.verdict, asksSession.reasons, asksSession.asks],
+      ['no', [{ code: 'asks-owner', text: 'its last reply asks you: "Say "run setup" and I do these steps:"', fixer: 'owner' }], 'Say "run setup" and I do these steps:']);
+    eq('TCK-2193: close refuses it, and it is no candidate', [closeRefusal(asksSession, null), closable(asksSession, null), finishedState(asksSession, null)],
+      ['its check says no: its last reply asks you: "Say "run setup" and I do these steps:"', false, { kind: 'look', why: 'its last reply asks you: "Say "run setup" and I do these steps:"' }]);
+    record({ sessionId: sid(1), verdict: 'no', left: ['a tab'], now: NOW });
+    eq('TCK-2193: the question comes before every other reason', (await checked([said(ASK_TEXT)])).reasons.map((x) => x.code), ['asks-owner', 'answer-no']);
+    record({ sessionId: sid(1), verdict: 'yes', now: NOW });
+    const noAsk = async (recs) => (await checked(recs)).reasons.map((x) => x.code);
+    eq('TCK-2193: only the last reply counts: text before a tool call, an older turn, and a subagent\'s own text do not', [
+      await noAsk([said(ASK_TEXT, 100), { type: 'assistant', timestamp: iso(NOW - 90), message: { content: [{ type: 'tool_use', name: 'AskUserQuestion', id: 'a', input: {} }] } }, said('Done.', 80)]),
+      await noAsk([said(ASK_TEXT, 100), notified(90), said('The session can close.', 80)]),
+      await noAsk([said(ASK_TEXT, 100), notified(90)]),
+      await noAsk([said(ASK_TEXT, 100), { type: 'attachment', timestamp: iso(NOW - 90), attachment: { type: 'queued_command', origin: { kind: 'task-notification' }, prompt: 'x' } }]),
+      await noAsk([said(ASK_TEXT, 100), { type: 'system', subtype: 'scheduled_task_fire', timestamp: iso(NOW - 90) }]),
+      await noAsk([said('Done.', 100), { ...said(ASK_TEXT, 90), isSidechain: true }]),
+    ], [[], [], [], [], [], []]);
+    eq('TCK-2193: a reply written in two parts is read whole', await noAsk([said('Say "go" and I start.', 100), said('That is all.', 90)]), ['asks-owner']);
+    const user = (content, ago, extra = {}) => ({ type: 'user', timestamp: iso(NOW - ago), message: { content }, ...extra });
+    const answers = (recs) => noAsk(recs).then((codes) => codes.includes('asks-owner'));
+    eq('TCK-2193: a local command after the reply is no new turn, and the summary of a compaction is none; a skill is one', [
+      await answers([said(ASK_TEXT, 100), user('<local-command-stdout>ok</local-command-stdout>', 90)]),
+      await answers([said(ASK_TEXT, 100), user('<command-name>/model</command-name>\n<command-message>model</command-message>', 95), user('<local-command-stdout>ok</local-command-stdout>', 90)]),
+      await answers([said(ASK_TEXT, 100), user('This session is being continued from a previous conversation.', 90, { isCompactSummary: true })]),
+      await answers([said(ASK_TEXT, 100), user('<command-message>x</command-message>\n<command-name>/x</command-name>', 90)]),
+    ], [true, true, true, false]);
+    const stopped = (text, ago) => user(`Stop hook feedback:\n${text}`, ago, { isMeta: true });
+    eq('TCK-2193: after our Stop check, the next reply counts alone; after another hook\'s, or with no next reply, the question stays', [
+      await answers([said(ASK_TEXT, 100), stopped('[plain-question] Your reply asks', 95), said('That was no question.', 90)]),
+      await answers([said(ASK_TEXT, 100), stopped('[plain-question] Your reply asks', 95), said('Say "go" and I start.', 90)]),
+      await answers([said(ASK_TEXT, 100), stopped('[plain-question] Your reply asks', 95)]),
+      await answers([said(ASK_TEXT, 100), stopped('The banner is missing.', 95), said('The banner.', 90)]),
+      await answers([said('Done.', 100), stopped('[plain-question] Your reply asks', 95), said('Say "go" and I start.', 90), said('That is all.', 85)]),
+    ], [false, true, true, true, true]);
+    // The Chief never asks such a session: its answer would take the place of the question (TCK-2190).
+    fs.unlinkSync(path.join(closeDir(), `${sid(1)}.json`));
+    const open1 = await checked([said(ASK_TEXT)]);
+    const scan1 = forScan({ sessions: [open1], checkedAt: iso(NOW), main: null, tabs: null }, null).sessions[0];
+    eq('TCK-2193: a session that asks the owner and never answered is not asked "can I close?": the watcher and the scan agree', [open1.reasons.map((x) => x.code), askRefusal(open1, null), finishedState(open1, null).kind, scan1.askable],
+      [['asks-owner', 'answer-missing'], 'its last reply asks the owner something, and that comes first', 'look', false]);
+    const plain1 = await checked([said('Done.')]);
+    eq('TCK-2193: the same session without a question is asked', [askRefusal(plain1, null), finishedState(plain1, null).kind], [null, 'ask']);
+    record({ sessionId: sid(1), verdict: 'yes', now: NOW });
+    const lost = path.join(cfg, 'projects', '-repo', `${sid(1)}.jsonl`);
+    const unread = [];
+    for (const how of ['unreadable', 'gone']) {
+      fs.rmSync(lost, { recursive: true, force: true });
+      if (how === 'unreadable') fs.mkdirSync(lost); // a read fails, for every user
+      const s = (await check({ configRepo: null, repo, session: sid(1) }, deps({ cwds: () => cwds2 }))).sessions[0];
+      unread.push([s.reasons.filter((x) => x.code === 'facts-failed').map((x) => x.text), closable(s, null), finishedState(s, null)]);
+    }
+    fs.rmSync(lost, { recursive: true, force: true });
+    eq('TCK-2193: a transcript that cannot be read is no "it asks nothing": no close, no conclusion', unread, Array(2).fill([["the check could not read the session's transcript"], false, null]));
+    // What the watcher tells the Chief about a finished session.
+    const fs1 = (over, reasons = [], answer = null, askedAt = null) => finishedState({ sessionId: 's', pid: 7, state: 'idle', ticket: { key: 'TCK-1', status: 'shipped' }, verdict: reasons.length ? 'no' : 'yes', reasons, answer, askedAt, ...over }, 99);
+    const R = (code, fixer = 'session', text = `text of ${code}`) => ({ code, text, fixer });
+    const yesOld = { verdict: 'yes', at: iso(NOW - 5000), left: [], stale: true };
+    const noOld = { verdict: 'no', at: iso(NOW - 5000), left: ['waits for ship it', 'a tab'], stale: true };
+    const noNow = { ...noOld, stale: false };
+    eq('TCK-2193: finishedState: close, with what close fixes itself', [fs1({}), fs1({}, [R('process', 'chief'), R('port', 'chief')], { ...yesOld, stale: false })], [{ kind: 'close', why: '' }, { kind: 'close', why: '' }]);
+    eq('TCK-2193: finishedState: ask, when only the answer is missing or old; an old "no" gives its reason', [
+      fs1({}, [R('answer-missing', 'chief')]), fs1({}, [R('answer-missing', 'chief'), R('port', 'chief')]), fs1({}, [R('answer-stale', 'chief')], yesOld), fs1({}, [R('answer-no')], noOld), fs1({}, [R('answer-no')], { ...noOld, left: [] }),
+    ], [{ kind: 'ask', why: '' }, { kind: 'ask', why: '' }, { kind: 'ask', why: '' }, { kind: 'ask', why: 'before your last message it said no: waits for ship it; a tab' }, { kind: 'ask', why: 'before your last message it said no: no reason given' }]);
+    eq('TCK-2193: finishedState: look: what it asks first, then its own reason, then the first reason; and one that was asked and did not answer', [
+      fs1({}, [R('uncommitted'), R('answer-no'), R('asks-owner', 'owner')], noNow), fs1({}, [R('port', 'chief'), R('uncommitted'), R('answer-no')], noNow), fs1({}, [R('port', 'chief'), R('uncommitted'), R('answer-missing', 'chief')]),
+      fs1({}, [R('answer-missing', 'chief')], null, iso(NOW - 9000)), fs1({}, [R('answer-stale', 'chief')], yesOld, iso(NOW - 100)),
+      fs1({}, [R('port', 'chief'), R('tabs')], { ...yesOld, stale: false }), // a tab that only the session itself may close
+    ].map((x) => [x.kind, x.why]), [['look', 'text of asks-owner'], ['look', 'text of answer-no'], ['look', 'text of uncommitted'], ['look', 'text of answer-missing'], ['look', 'text of answer-stale'], ['look', 'text of tabs']]);
+    eq('TCK-2193: finishedState: nothing for an open ticket, no ticket, a busy or waiting one, the Chief, or unread facts', [
+      fs1({ ticket: { key: 'TCK-1', status: 'deploying' } }), fs1({ ticket: null }), fs1({ state: 'busy' }), fs1({ state: 'waiting' }), fs1({ pid: 99 }), fs1({}, [R('facts-failed', 'chief')]), fs1({}, [R('answer-no'), R('ticket-unknown', 'chief')], noNow), fs1({}, [R('mcp-npm-unknown', 'chief')]), finishedState(null, 1),
+    ], Array(9).fill(null));
+    eq('TCK-2193: the owner wrote after its answer: it may be asked once more, not twice', [
+      askRefusal({ pid: 7, state: 'idle', ticket: { key: 'TCK-1', status: 'shipped' }, reasons: [], answer: yesOld, askedAt: null }, 99),
+      askRefusal({ pid: 7, state: 'idle', ticket: { key: 'TCK-1', status: 'shipped' }, reasons: [], answer: yesOld, askedAt: iso(NOW - 9000) }, 99),
+      /already asked/.test(askRefusal({ pid: 7, state: 'idle', ticket: { key: 'TCK-1', status: 'shipped' }, reasons: [], answer: yesOld, askedAt: iso(NOW - 100) }, 99)),
+      askRefusal({ pid: 7, state: 'idle', ticket: { key: 'TCK-1', status: 'shipped' }, reasons: [], answer: { ...yesOld, stale: false }, askedAt: null }, 99),
+    ], [null, null, true, 'it has already answered']);
+    tr(1, [{ type: 'attachment', timestamp: iso(NOW - 100), attachment: { type: 'queued_command', origin: { kind: 'human' }, prompt: 'x' } }]); // as before these cases
     eq('sessionOfPid reads ~/.claude/sessions/<pid>.json first, then claude agents', [(() => { write(path.join(cfg, 'sessions', '104.json'), JSON.stringify({ sessionId: sid(4) })); return sessionOfPid(104, deps()); })(), sessionOfPid(103, deps())], [sid(4), sid(3)]);
 
     // A session with no ticket that said yes is still "maybe": only it can confirm, and its words are shown.
