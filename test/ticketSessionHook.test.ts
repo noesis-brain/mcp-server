@@ -3345,6 +3345,247 @@ describe('TCK-1926: the sessions that wait for the owner', () => {
   }, 30_000);
 });
 
+describe('TCK-2193: a session whose question stands only in its reply', () => {
+  const SAME = { ...BOUND, bound_session_id: HOOK_SID };
+  const ON = { COORD_INBOX: 'on', COORD_GUARD: 'off' };
+  const ASK = 'The ticket is shipped, and npm has the package.\n\nSay "run setup" and I do these steps:\n\n1. Update the main checkout.\n2. Run the setup.\n\nStep 2 changes your settings, so I wait for your yes.';
+  const DONE = 'The ticket is shipped. The tests pass, and the page shows the new text.';
+  const bindings = (home: string, name: string) => path.join(home, '.claude', 'tck-bindings', `${HOOK_SID}${name}.json`);
+  const closedFile = (home: string) => bindings(home, '.closed');
+  const beats = () => requests.filter((r) => r.url === '/api/mcp/coordination/sessions/heartbeat').map((r) => r.body.state);
+  /** A transcript whose owner typed this many minutes ago; a machine message came after it. */
+  const transcript = (minutes: number | null) => {
+    const file = path.join(sandbox(), 't.jsonl');
+    const line = (type: string, content: unknown, ago: number, extra = {}) => JSON.stringify({ type, timestamp: new Date(Date.now() - ago * 60_000).toISOString(), message: { role: type, content }, ...extra });
+    fs.writeFileSync(file, [
+      ...(minutes === null ? [] : [line('user', 'please go on', minutes)]),
+      line('assistant', [{ type: 'text', text: 'ok' }], 9),
+      line('user', '<task-notification>\n<task-id>x</task-id>\n</task-notification>', 1),
+      line('user', 'a skill text', 1, { isMeta: true }),
+      line('user', 'a subagent', 1, { isSidechain: true }),
+    ].join('\n'));
+    return file;
+  };
+  const stop = (text: string | undefined, extra: Record<string, unknown> = {}) => ({ hook_event_name: 'Stop', cwd: '/tmp', background_tasks: [], session_crons: [], transcript_path: transcript(45), ...(text === undefined ? {} : { last_assistant_message: text }), ...extra });
+  const home = (binding: Record<string, unknown> | null = SAME) => {
+    const h = sandbox();
+    if (binding) seed(h, binding);
+    return h;
+  };
+  beforeEach(() => {
+    respond = (_m, url) => {
+      if (url.startsWith('/api/mcp/coordination/inbox')) return { status: 200, body: { messages: [], cursor: 0, pause: { paused: false, since: null, message_id: null, body: null } } };
+      return { status: 200, body: { session: {} } };
+    };
+  });
+
+  it('RED: its turn end is stopped once, with its own words and what to do; the second end passes', async () => {
+    const h = home();
+    const r = await run(h, stop(ASK), ON);
+    expect(r.json.decision).toBe('block');
+    expect(r.json.reason).toBe(
+      '[plain-question] Your reply asks the owner something in plain text: "Say "run setup" and I do these steps:". The owner and the Chief of Staff do not see it there. ' +
+      'Ask it now with AskUserQuestion: it waits on the Chief of Staff page, and the owner gets a notification. When the owner has to do a step, ask whether it is done, with that as an option. ' +
+      'When it is no question to the owner, or a question about it is already open, end your turn again without a change. This check stops a turn once.',
+    );
+    expect(beats(), 'the turn goes on, so nothing says idle').toEqual([]);
+    const again = await run(h, stop(ASK), ON);
+    expect(again.json).toBeNull();
+    expect(beats()).toEqual(['idle']);
+    // Another hook refused the end before this one: its flag changes nothing.
+    await run(h, { hook_event_name: 'UserPromptSubmit', prompt: '<task-notification>x</task-notification>', cwd: '/tmp' }, ON);
+    expect((await run(h, stop(ASK, { stop_hook_active: true }), ON)).json?.decision).toBe('block');
+    // The session asked the right way and has its answer, and its next reply holds another question.
+    const asked = { hook_event_name: 'PostToolUse', tool_name: 'AskUserQuestion', tool_input: { questions: [] }, tool_response: { answers: {} }, cwd: '/tmp' };
+    await run(h, { ...asked, agent_id: 'a1' }, ON);
+    await run(h, { ...asked, hook_event_name: 'PreToolUse' }, ON);
+    expect((await run(h, stop(ASK), ON)).json, 'a question of a subagent, or one that was refused, settles nothing').toBeNull();
+    await run(h, asked, ON);
+    expect((await run(h, stop(ASK), ON)).json?.decision).toBe('block');
+    // Another tool does not count as asking.
+    await run(h, { hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: { file_path: '/a' }, cwd: '/tmp' }, ON);
+    expect((await run(h, stop(ASK), ON)).json).toBeNull();
+  });
+
+  it('a reply with no question, no reply at all, an owner who typed a moment ago, a pause, a Chief, no ticket ever, or the switch: the turn ends', async () => {
+    const paused = home();
+    fs.mkdirSync(path.join(paused, '.claude', 'coord-inbox'), { recursive: true });
+    fs.writeFileSync(path.join(paused, '.claude', 'coord-inbox', `${HOOK_SID}.json`), JSON.stringify({ paused: true, pause: { message_id: 3 } }));
+    const chief = home();
+    fs.writeFileSync(bindings(chief, '.chief'), JSON.stringify({ space: 'default', pid: 1 }));
+    const cases: Array<[string, string, Record<string, unknown>, Record<string, string>]> = [
+      ['no question', home(), stop(DONE), ON],
+      ['no reply', home(), stop(undefined), ON],
+      ['a reply that is no text', home(), stop(undefined, { last_assistant_message: 7 }), ON],
+      ['the owner typed 9 minutes ago', home(), stop(ASK, { transcript_path: transcript(9) }), ON],
+      ['a pause', paused, stop(ASK), ON],
+      ['a Chief', chief, stop(ASK), ON],
+      ['never a ticket', home(null), stop(ASK), ON],
+      ['the switch', home(), stop(ASK), { ...ON, PLAIN_ASK_CHECK: 'off' }],
+      ['questions stay in the terminal', home(), stop(ASK), { ...ON, COORD_REQUESTS: 'off' }],
+      ['the end of the session', home(), { ...stop(ASK), hook_event_name: 'SessionEnd', reason: 'other' }, ON],
+      ['a subagent', home(), stop(ASK, { agent_id: 'a1' }), ON],
+    ];
+    for (const [name, h, payload, env] of cases) expect((await run(h, payload, env)).json, name).toBeNull();
+    // 11 minutes ago, no owner in the transcript, or no transcript: it is stopped.
+    for (const t of [transcript(11), transcript(null), '/no/such/file']) expect((await run(home(), stop(ASK, { transcript_path: t }), ON)).json?.decision, t).toBe('block');
+  });
+
+  it('RED: the owner who typed a moment ago is here, also when a large tool result hides the words, or a turn ran while they were typed', async () => {
+    // The hook reads the last 256 KB of the transcript. Here 400 KB came after the owner's words.
+    const big = transcript(2);
+    fs.appendFileSync(big, `\n${JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: 'x'.repeat(400_000) }] } })}\n`);
+    const h = home();
+    expect((await run(h, stop(ASK, { transcript_path: big }), ON)).json?.decision, 'the transcript alone does not show the owner').toBe('block');
+    await run(h, { hook_event_name: 'UserPromptSubmit', prompt: 'what is left?', cwd: '/tmp' }, ON);
+    expect((await run(h, stop(ASK, { transcript_path: big }), ON)).json).toBeNull();
+    // A machine message after it is not the owner, and takes nothing away. 11 minutes later the owner has gone.
+    await run(h, { hook_event_name: 'UserPromptSubmit', prompt: '<task-notification>x</task-notification>', cwd: '/tmp' }, ON);
+    expect((await run(h, stop(ASK, { transcript_path: big }), ON)).json).toBeNull();
+    const spoke = path.join(h, '.claude', 'coord-inbox', `${HOOK_SID}.spoke.json`);
+    fs.writeFileSync(spoke, JSON.stringify({ at: Date.now() - 11 * 60_000 }));
+    expect((await run(h, stop(ASK, { transcript_path: big }), ON)).json?.decision).toBe('block');
+    // Typed while a turn ran: an attachment in the transcript. The same from a machine is not the owner.
+    for (const [kind, here] of [['human', true], ['task-notification', false]] as const) {
+      const file = transcript(45);
+      fs.appendFileSync(file, `\n${JSON.stringify({ type: 'attachment', timestamp: new Date().toISOString(), attachment: { type: 'queued_command', origin: { kind }, prompt: 'x' } })}\n`);
+      expect((await run(home(), stop(ASK, { transcript_path: file }), ON)).json === null, kind).toBe(here);
+    }
+  });
+
+  it('a note that cannot be written never stops a turn: it would stop every end', async () => {
+    const h = home();
+    const dir = path.join(h, '.claude', 'coord-inbox');
+    fs.writeFileSync(dir, 'a file where the folder should be');
+    for (let i = 0; i < 2; i++) expect((await run(h, stop(ASK), ON)).json, String(i)).toBeNull();
+  });
+
+  it('a closed ticket leaves a note, in each way it closes; an unbind or a reset by the owner leaves none, and the next binding removes it', async () => {
+    const post = (tool: string, issue: Record<string, unknown>) => ({ hook_event_name: 'PostToolUse', tool_name: `mcp__noesis__backlog_${tool}`, tool_response: [{ type: 'text', text: JSON.stringify({ issue }) }], cwd: '/tmp' });
+    const shipped = { key: 'TCK-12', work_status: 'shipped', bound_session_id: null };
+    for (const status of ['shipped', 'merged', 'dropped']) {
+      const h = home();
+      await run(h, post('set_status', { ...shipped, work_status: status }), ON);
+      expect(JSON.parse(fs.readFileSync(closedFile(h), 'utf8')), status).toEqual({ key: 'TCK-12', status });
+      expect(fs.existsSync(bindings(h, '')), status).toBe(false);
+    }
+    // Released while it is open, and another ticket's ship.
+    for (const payload of [post('unbind', { ...shipped, work_status: 'implementing' }), post('ship', { ...shipped, key: 'TCK-99' })]) {
+      const h = home();
+      await run(h, payload, ON);
+      expect(fs.existsSync(closedFile(h))).toBe(false);
+    }
+    // Closed on the page: the hook sees it when it reads the ticket again at a prompt.
+    for (const [status, note] of [['shipped', true], ['planning', false]] as const) {
+      const h = home({ ...SAME, checkedAt: Date.now() - 3_600_000 });
+      const before = respond;
+      respond = (m, url, ...rest) => (url.endsWith('/issues/TCK-12') ? { status: 200, body: { issue: { ...shipped, work_status: status } } } : before(m, url, ...rest));
+      await run(h, { hook_event_name: 'UserPromptSubmit', prompt: 'go on', cwd: '/tmp' }, ON);
+      respond = before;
+      expect(fs.existsSync(bindings(h, '')), status).toBe(false);
+      expect(fs.existsSync(closedFile(h)), status).toBe(note);
+    }
+    // The hook's own status calls: the server says that the ticket was closed, or that the owner reset it, or that another
+    // session has it. And the read before a plan's status.
+    const move = { hook_event_name: 'PreToolUse', tool_name: 'ExitPlanMode', permission_mode: 'plan' };
+    const approved = { hook_event_name: 'PostToolUse', tool_name: 'ExitPlanMode', permission_mode: 'default' };
+    const asked = respond;
+    for (const [name, payload, reply, status] of [
+      ['409 closed', move, { status: 409, body: { error_code: 'TICKET_CLOSED' } }, null],
+      ['409 reset', move, { status: 409, body: { error_code: 'NOT_BOUND' } }, undefined],
+      ['409 elsewhere', move, { status: 409, body: { error_code: 'BOUND_ELSEWHERE' } }, undefined],
+      ['an answer without a binding, closed', move, { status: 200, body: { issue: shipped } }, 'shipped'],
+      ['an answer without a binding, open', move, { status: 200, body: { issue: { ...shipped, work_status: 'planning' } } }, undefined],
+      ['read again: closed', approved, { status: 200, body: { issue: { ...shipped, work_status: 'dropped' } } }, 'dropped'],
+      ['read again: reset', approved, { status: 200, body: { issue: { ...shipped, work_status: 'planning' } } }, undefined],
+    ] as const) {
+      const h = home(BOUND);
+      respond = () => reply as Reply;
+      await run(h, payload);
+      expect(fs.existsSync(bindings(h, '')), name).toBe(false);
+      expect(fs.existsSync(closedFile(h)) ? JSON.parse(fs.readFileSync(closedFile(h), 'utf8')) : undefined, name).toEqual(status === undefined ? undefined : { key: 'TCK-12', status });
+    }
+    respond = asked;
+    // A closed ticket whose binding was never released counts too.
+    expect((await run(home({ ...SAME, status: 'shipped' }), stop(ASK), ON)).json?.decision).toBe('block');
+    const h = home();
+    await run(h, post('set_status', shipped), ON);
+    expect((await run(h, stop(ASK), ON)).json?.decision, 'the real case of TCK-2190: its ticket was Shipped').toBe('block');
+    await run(h, post('bind', { key: 'TCK-13', work_status: 'planning', bound_session_id: HOOK_SID }), ON);
+    expect(fs.existsSync(closedFile(h))).toBe(false);
+    expect(JSON.parse(fs.readFileSync(bindings(h, ''), 'utf8')).key).toBe('TCK-13');
+  });
+});
+
+describe('TCK-2193: asksOwner, the question in a reply', () => {
+  const ask = async (text: unknown) => ((await import(HOOK)) as { asksOwner: (t: unknown) => string | null }).asksOwner(text);
+
+  it('finds a question or a step for the owner', async () => {
+    for (const [text, said] of [
+      ['Done.\n\nSay "run setup" and I do these steps: a, b.', 'Say "run setup" and I do these steps: a, b.'],
+      ['It is ready. Then write "done" here, and I install it.', 'It is ready. Then write "done" here, and I install it.'],
+      ['- **Icons:** say "make the ticket" when you want it.', '- **Icons:** say "make the ticket" when you want it.'],
+      ['End the run on the page, or type "play it now" here.', 'End the run on the page, or type "play it now" here.'],
+      ['Two steps change your settings, so I wait for your yes.', 'Two steps change your settings, so I wait for your yes.'],
+      ['**Four points are open, and each needs your decision:**\n\n1. a', '**Four points are open, and each needs your decision:**'],
+      ['Now I need you for one step: the login.', 'Now I need you for one step: the login.'],
+      ['**One thing still needs you:** the time.', '**One thing still needs you:** the time.'],
+      ['I build nothing before your yes.', 'I build nothing before your yes.'],
+      ['Three drafts are ready. Please pick one.', 'Three drafts are ready. Please pick one.'],
+      ['The slow test has no ticket. Tell me if you want one.', 'The slow test has no ticket. Tell me if you want one.'],
+      ['It no longer selects both. If you want that back, tell me.', 'It no longer selects both. If you want that back, tell me.'],
+      ['1. May I merge the two branches and push them? They exist only here.', '1. May I merge the two branches and push them? They exist only here.'],
+      ['One thing is open: should TCK-7 be merged into this ticket? It asks for the same.', 'One thing is open: should TCK-7 be merged into this ticket? It asks for the same.'],
+      ['Do you want a ticket for it?\r\n\r\nThe rest is done.', 'Do you want a ticket for it?'],
+      ['測試都通過了。\n\n要我現在發布嗎？', '測試都通過了。\n\n要我現在發布嗎？'.split('\n\n')[1]],
+      ['All tests pass.\n\nWhich of the two names is better?', 'Which of the two names is better?'],
+    ] as const) expect(await ask(text), text).toBe(said);
+  });
+
+  it('leaves everything else alone', async () => {
+    for (const text of [
+      undefined, null, '', 42,
+      'The ticket is shipped. All tests pass.',
+      // A question that the reply answers itself, or quotes, or that stands in code, a quote, a table, a heading or the coaching block.
+      '**Can you close this session?** Yes. My servers are stopped.',
+      'The page now asks "Do you want to keep it?" before it deletes a note.',
+      'The dialog says `Shall I go on?` and waits.',
+      '```text\nDo you want a ticket for it?\n```\nDone.',
+      '> Shall I create one?\n\nI created it.',
+      '| Should I ask? | no |\n|---|---|\n\nDone.',
+      '## Shall we ship it?\n\nIt is shipped.',
+      '──────────────────────────────────────────────  English refinement\n\n> can you ship it\n\n`Better: Can you ship it?`\n\n- "ship" -> "release": tone\n\nIt is shipped.',
+      // Words for a product, a command, and the word that ends a pause.
+      'It now says "Nobody is here" when the list is empty.',
+      'Start Live, and then you can say "quiz me".',
+      'Ask Live for a ticket, or say "make a ticket" to Live.',
+      'Type `/mcp` and restart the server.',
+      'To go on, end the pause on the page, or type "continue" here.',
+      // A question that is open somewhere else, or a step that belongs to the ship.
+      'Card 1117 on the Chief view: may I spend more on tests?',
+      'Two decisions wait for your review, and each needs your decision on the Chief page.',
+      'The new table needs your yes for the production SQL at the ship.',
+      'You do not need to tell me when the install ends.',
+      'I asked that session to tell me if its merge changes.',
+      '⏳ STILL WORKING — Waiting on: your yes? · nothing needed from you.',
+    ]) expect(await ask(text), String(text)).toBeNull();
+  });
+
+  it('a long reply is read fast, and the words it gives are at most 300 characters', async () => {
+    const long = `${'word '.repeat(60_000)}\n\nShall I ${'go on '.repeat(40)}now?`;
+    const t0 = Date.now();
+    const said = await ask(long);
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(said!.length).toBeLessThanOrEqual(300);
+    expect(await ask(`Shall I go on?\n\n${'All is well. '.repeat(3000)}`), 'only the end of a very long reply is read').toBeNull();
+    for (const evil of ['\n\t'.repeat(15_000), '\n\u3000'.repeat(15_000), '─'.repeat(30_000), '"'.repeat(50_000), `${'say '.repeat(20_000)}"`, '('.repeat(50_000), '```'.repeat(20_000), `${'. '.repeat(40_000)}?`, '\n'.repeat(50_000)]) {
+      const t1 = Date.now();
+      await ask(evil);
+      expect(Date.now() - t1, evil.slice(0, 5)).toBeLessThan(1500);
+    }
+  });
+});
+
 describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner (--hold)', () => {
   const SAME = { ...BOUND, bound_session_id: HOOK_SID };
   const FAST = { COORD_INBOX: 'on', COORD_GUARD: 'off', COORD_WAIT_WATCH: 'off', COORD_HOLD_POLL_MS: '40', COORD_HOLD_LOST_MS: '600' };
@@ -3575,14 +3816,14 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
     expect(pollCalls()).toEqual([]);
   });
 
-  it('never held, with no network: an unbound session, a closed ticket, a subagent, another tool, the switches off', async () => {
+  it('never held, with no network: an unbound session, the plan of a closed ticket, a subagent, another tool, the switches off', async () => {
     const unbound = sandbox();
     const closed = sandbox();
     seed(closed, { ...SAME, status: 'shipped' });
     const home = boundHome();
     const cases: Array<[string, Record<string, unknown>, Record<string, string>]> = [
       [unbound, askQ(), FAST],
-      [closed, askQ(), FAST],
+      [closed, askPlan(), FAST], // TCK-2193: its question is held
       [home, askQ({ agent_id: 'a1', agent_type: 'Explore' }), FAST],
       [home, askQ({ hook_event_name: 'PermissionRequest' }), FAST],
       [home, { ...askQ(), tool_name: 'Bash', tool_input: { command: 'ls' } }, FAST],
@@ -3987,11 +4228,14 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
 
     it('Esc at the time limit prints nothing', async () => {
       const before = respond;
+      let hook = 0;
       respond = (method, url, ...rest) => {
         const res = before(method, url, ...rest);
-        return url.startsWith('/api/mcp/coordination/inbox') && res !== 'hang' ? { ...res, delayMs: 600 } : res;
+        if (!url.startsWith('/api/mcp/coordination/inbox') || res === 'hang') return res;
+        setTimeout(() => process.kill(hook, 'SIGTERM'), 200); // Esc comes while the pause is being asked
+        return { ...res, delayMs: 600 };
       };
-      const r = await runHold(onHome(), askLook(), LIMIT, 700); // the pause is being asked when Esc comes
+      const r = await runHold(onHome(), askLook(), LIMIT, undefined, (pid) => { hook = pid; });
       expect(r.json).toBeNull();
       expect(releaseCalls()).toHaveLength(1);
     });
@@ -4204,6 +4448,28 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
     expect(r.ms).toBeGreaterThan(3000);
     expect(r.json?.hookSpecificOutput?.permissionDecision).toBe('allow');
     expect(releaseCalls()).toEqual([]);
+  }, 30_000);
+
+  it('TCK-2193: after its ticket was closed, a question of the session still waits on the page; a plan, and a session that never had one, do not', async () => {
+    const closedHome = (over: Record<string, unknown> | string = { key: 'TCK-12', status: 'shipped' }) => {
+      const home = sandbox();
+      const dir = path.join(home, '.claude', 'tck-bindings');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, `${HOOK_SID}.closed.json`), typeof over === 'string' ? over : JSON.stringify(over));
+      return home;
+    };
+    polls = [{ status: 'answered', answered_by: 'chief', decision_id: 5, answer: { answers: { 'Which file first?': 'UpNext.tsx', 'Which checks?': 'tsc' }, notes: {} } }];
+    const r = await runHold(closedHome(), askQ(), FAST);
+    expect(createCalls().map((c) => c.body)).toEqual([{ session_id: HOOK_SID, ticket: 'TCK-12', kind: 'question', questions: QUESTIONS, can_talk: true }]);
+    expect(r.json?.hookSpecificOutput?.updatedInput?.answers).toEqual({ 'Which file first?': 'UpNext.tsx', 'Which checks?': 'tsc' });
+    requests.length = 0;
+    for (const [h, payload] of [[closedHome(), askPlan()], [sandbox(), askQ()], [closedHome('not json'), askQ()], [closedHome({ key: 'x/../y' }), askQ()], [closedHome(), askQ({ agent_id: 'a1' })]] as const) {
+      expect((await runHold(h, payload, FAST)).json).toBeNull();
+    }
+    expect(createCalls()).toEqual([]);
+    // Its dialog in the terminal is reported too, in a folder that the switch file does not list.
+    await run(closedHome(), { hook_event_name: 'PermissionRequest', tool_name: 'AskUserQuestion', tool_input: { questions: QUESTIONS }, cwd: '/tmp' }, FAST);
+    expect(requests.filter((q) => q.url.endsWith('/wait'))).toHaveLength(1);
   }, 30_000);
 
   it('TCK-2200: a poll that hangs has its own short timeout, so it is no lost server: the answer still applies', async () => {

@@ -442,7 +442,8 @@ export function gitCheckpoints(command, cwd) {
 
 // ── The commit trailer and the branch record ────────────────────────────────────────────
 
-const openEntry = (e) => !!e && typeof e.key === 'string' && /^TCK-\d+$/.test(e.key) && !isClosed(e.status);
+const TICKET_KEY_RE = /^TCK-\d+$/;
+const openEntry = (e) => !!e && typeof e.key === 'string' && TICKET_KEY_RE.test(e.key) && !isClosed(e.status);
 
 /** The key of the open ticket bound to this Claude Code session (CLAUDE_CODE_SESSION_ID), or null.
  *  Only in a repo the switch file lists: git runs the hook at the top of the working tree, so
@@ -1001,6 +1002,7 @@ function prune(keep) {
 
 function writeCache(sessionId, entry) {
   fs.mkdirSync(cacheDir(), { recursive: true });
+  fs.rmSync(closedPath(sessionId), { force: true });
   const file = cachePath(sessionId);
   fs.writeFileSync(file, JSON.stringify({ ...entry, checkedAt: Date.now() }));
   prune(file);
@@ -1011,6 +1013,32 @@ function dropCache(sessionId) {
     fs.unlinkSync(cachePath(sessionId));
   } catch {
     /* already gone */
+  }
+}
+
+// TCK-2193: a closed ticket releases its binding, so the cache above is dropped. This note keeps its key: the session's next
+// question still waits on the Chief view, and a question in plain text is still noticed. The next binding removes it. An
+// unbind, or a reset by the owner, leaves none.
+const closedPath = (sessionId) => path.join(cacheDir(), `${String(sessionId).replace(/[^A-Za-z0-9_-]/g, '')}.closed.json`);
+
+function noteClosed(sessionId, key, status) {
+  try {
+    fs.mkdirSync(cacheDir(), { recursive: true });
+    fs.writeFileSync(closedPath(sessionId), JSON.stringify({ key, status }));
+  } catch {
+    /* a read-only home: the question stays in the terminal, as before */
+  }
+}
+
+/** The ticket that this session held when it was closed, `{ key, status }`, or null. */
+function readClosed(sessionId) {
+  const bound = readCache(sessionId); // a closed ticket whose binding was not released
+  if (bound && TICKET_KEY_RE.test(String(bound.key)) && isClosed(bound.status)) return { key: bound.key, status: bound.status };
+  try {
+    const c = JSON.parse(fs.readFileSync(closedPath(sessionId), 'utf8'));
+    return c && typeof c.key === 'string' && TICKET_KEY_RE.test(c.key) ? c : null;
+  } catch {
+    return null;
   }
 }
 
@@ -1109,6 +1137,7 @@ async function setStatus(sessionId, entry, status, cwd) {
     const issue = res && res.issue;
     if (issue && !issue.bound_session_id) {
       dropCache(sessionId);
+      if (isClosed(issue.work_status)) noteClosed(sessionId, entry.key, issue.work_status);
       return null;
     }
     const now = (issue && issue.work_status) || status;
@@ -1116,7 +1145,10 @@ async function setStatus(sessionId, entry, status, cwd) {
     return now;
   } catch (e) {
     // The owner reset the binding, another session took the ticket over, or it was closed.
-    if (e && e.status === 409 && ['NOT_BOUND', 'BOUND_ELSEWHERE', 'TICKET_CLOSED'].includes(e.code)) dropCache(sessionId);
+    if (e && e.status === 409 && ['NOT_BOUND', 'BOUND_ELSEWHERE', 'TICKET_CLOSED'].includes(e.code)) {
+      dropCache(sessionId);
+      if (e.code === 'TICKET_CLOSED') noteClosed(sessionId, entry.key, null);
+    }
     return null;
   }
 }
@@ -1134,6 +1166,7 @@ async function reread(sessionId, entry, cwd) {
     const issue = res && res.issue;
     if (!issue || issue.bound_session_id !== entry.bound_session_id) {
       dropCache(sessionId);
+      if (issue && isClosed(issue.work_status)) noteClosed(sessionId, entry.key, issue.work_status);
       return null;
     }
     const fresh = movedSpace({ ...entry, status: issue.work_status, machine: issue.bound_machine ?? entry.machine }, issue);
@@ -1162,6 +1195,7 @@ async function recheck(sessionId, entry, cwd) {
     if (!issue || issue.bound_session_id !== entry.bound_session_id) {
       dropCache(sessionId);
       if (issue && isClosed(issue.work_status)) {
+        noteClosed(sessionId, entry.key, issue.work_status);
         return {
           entry: null,
           note: `[tck-session] ${entry.key} was closed (${closedLabel(issue.work_status)}), so its binding to this session was released. A closed ticket never moves: for new work, create a new ticket that names ${entry.key}.`,
@@ -2076,7 +2110,7 @@ async function reportWait(p, sw) {
   if (process.env.COORD_INBOX === 'off' || process.env.COORD_WAITS === 'off') return;
   const sid = String(p.session_id || '');
   if (!SESSION_ID_RE.test(sid)) return;
-  if (!(openEntry(readCache(sid)) || repoOf(p.cwd, sw))) return;
+  if (!(openEntry(readCache(sid)) || readClosed(sid) || repoOf(p.cwd, sw))) return;
   const cfg = loadConfig(p.cwd);
   if (!cfg) return;
   const agent = p.agent_id ? clean(p.agent_type || 'subagent', 100) || 'subagent' : null;
@@ -2499,6 +2533,7 @@ function dropNote(sessionId, name) {
 /** UserPromptSubmit: the owner typed to a session that is held. Files only, so it is done before any network call. */
 function noteOwnerWords(p) {
   if (p.agent_id || !ownerTyped(p.prompt)) return;
+  writeNote(p.session_id, 'spoke', { at: Date.now() }); // TCK-2193: the owner is here (plainAskBlock)
   const live = readNote(p.session_id, 'holding');
   if (!live || typeof live.id !== 'string') return;
   writeNote(p.session_id, 'typed', { id: live.id, text: Array.from(String(p.prompt).trim()).slice(0, OWNER_WORDS_MAX).join('') });
@@ -2738,10 +2773,13 @@ export async function hold(p) {
   if (!kind || !SESSION_ID_RE.test(sid) || !settings) return null;
   const entry = readCache(sid);
   const ti = p.tool_input && typeof p.tool_input === 'object' ? p.tool_input : {};
-  // Only a session bound to a ticket waits for the Chief, and (TCK-2000 AC12) a session with none that asks the hook's
+  // Only a session that has or had a ticket waits for the Chief, and (TCK-2000 AC12) a session with none that asks the hook's
   // own Ticket question at plan approval or a commit.
   const ticketMoment = !openEntry(entry) && kind === 'question' ? ticketAskMoment(sid, ti) : null;
-  if (!openEntry(entry) && !ticketMoment) return null;
+  // TCK-2193: a question of a session whose ticket was closed waits too. Not its plan: new work needs a ticket first, and the
+  // gate that says so runs beside this hold.
+  const closed = !openEntry(entry) && !ticketMoment && kind === 'question' ? readClosed(sid) : null;
+  if (!openEntry(entry) && !ticketMoment && !closed) return null;
   const cfg = loadConfig(p.cwd);
   if (!cfg) return null;
   const again = askOnceMore(p, kind);
@@ -2750,7 +2788,7 @@ export async function hold(p) {
   const tail = transcriptTail(p.transcript_path);
   const ask = {
     session_id: sid,
-    ...(ticketMoment ? { ticket_moment: ticketMoment } : { ticket: entry.key }),
+    ...(ticketMoment ? { ticket_moment: ticketMoment } : { ticket: closed ? closed.key : entry.key }),
     kind,
     ...(kind === 'question' ? { questions: ti.questions } : { plan: String(ti.plan || '') }),
     ...(tail ? { tail } : {}),
@@ -2928,6 +2966,124 @@ async function holdRequest({ p, kind, sid, cfg, ask, talk, words, goOn = null, e
   return null;
 }
 
+// ── A question in plain text (TCK-2193) ─────────────────────────────────────────────────
+// A session that ends its turn with a question in its reply waits for the owner, but nobody sees it: only AskUserQuestion
+// and a plan approval reach the Chief view and the Chief of Staff. The session of TCK-2190 waited like that on 2027-01-01
+// ("Say "run setup" and I do these steps"). So the Stop hook sends the session back once, and the close check
+// (coord-close.mjs) reads the last reply of a finished session with the same rule.
+// Measured on 3185 last replies of real ticket sessions (2027-01-02): it finds 66, and about 7 of these are no question.
+// It reads English. In any language, a last paragraph that ends with a question mark counts. Kill switch: PLAIN_ASK_CHECK=off.
+
+/** The start of a sentence or of a list item. */
+const SENTENCE = '(?:^|[.!?:;)]\\**\\s+|\\n)\\s*(?:[-*]\\s+|\\d+[.)]\\s+)?\\**';
+/** A quoted word to answer with: no slash command, no "continue" (that is how a pause ends), no words for Live. */
+const ANSWER_WORD = '["“\'‘`*]{1,3}(?![/\\s]|continue\\b)[^"“”\\n]{1,60}?["”\'’`*]{1,3}(?! to Live)';
+const ASKS = [
+  // Say "run setup" and I do these steps.
+  [false, new RegExp(`(?:${SENTENCE}|(?<!\\b(?:you|can|could|may|will|they|users?) )\\b(?:or|then) |, )(?:please |just )?(?:say|reply(?: with)?|answer(?: with)?|type|write|send(?: me)?|tell me)\\s+${ANSWER_WORD}`, 'gim')],
+  // I wait for your yes. Each point needs your decision. I need you for one step. One thing still needs you.
+  [true, /\b(?:I(?: now| still)?(?:'m| am)? wait(?:ing)? for (?:your|you to)|waiting for your (?:yes|go|ok(?:ay)?|decision|answer)|needs? your (?:yes|decision|ok(?:ay)?|answer|approval|choice|go)|I(?: still| now)? need you (?:for|to)|(?:one|two|three|four|five|\d+) (?:things?|steps?|decisions?|questions?|points?)(?: still)? needs? you|before your (?:yes|go|ok(?:ay)?))\b/gi],
+  // Please confirm that. Tell me if you want a ticket for it. If you want it back, tell me.
+  [true, new RegExp(`${SENTENCE}(?:please (?:confirm|decide|choose|pick|tell|answer|reply|approve)|let me know)\\b|(?<!\\b(?:to|not) )\\btell me (?:if|when|whether|which|what)\\b|\\bif you want [^.?!\\n]{0,80}, tell me\\b`, 'gim')],
+  // Shall I create one? Should TCK-2172 be merged into this ticket?
+  [true, /\b(?:do you want|would you like|should I|shall I|may I|can I|want me to|(?:can|could|will|would) you|(?:should|may) (?:the|this|that|it|we|TCK-\d+)|is (?:it|that|this) (?:ok|okay|fine|all right)(?: with you)?|ok(?:ay)? (?:to|if I))\b[^\n?？]{0,300}[?？](?!["”)*\s]*(?:yes|no)\b)/gi],
+];
+/** A line about a question that the owner already has somewhere else, or about a step at the ship. */
+const ASKED_ALREADY = /\bcards?\b|judg(?:e)?ment call|chief view|chief page|review list|for your review|\bat (?:the )?ship\b|\bship time\b/i;
+const withoutQuotes = (t) => t.replace(/"[^"\n]{0,300}"|“[^”\n]{0,300}”|`[^`\n]{0,300}`/g, '""');
+/** A reply longer than this is read from its end. */
+const REPLY_READ_MAX = 30_000;
+/** The reply's own sentences: no code, no quotes of others, no tables, headings, status lines, or English coaching. */
+function sentencesOf(text) {
+  const kept = [];
+  let fence = null;
+  let coaching = false;
+  for (const line of (typeof text === 'string' ? text : '').slice(-REPLY_READ_MAX).split(/\r\n?|\n/)) {
+    const mark = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fence) {
+      if (mark && mark[1].startsWith(fence)) fence = null;
+      continue;
+    }
+    if (mark) {
+      fence = mark[1];
+      continue;
+    }
+    if (line.startsWith('──────────') && line.includes('English refinement')) coaching = true;
+    // The coaching block: the owner's message, its better version, and up to two notes on it.
+    else if (coaching && /^(?:\s*$|>|`Better:|- ")/.test(line)) continue;
+    else {
+      coaching = false;
+      if (!/^\s*(?:>|\||⏳|🔄|#)/u.test(line) && !/nothing needed from you/i.test(line)) kept.push(line.trim() ? line : '');
+    }
+  }
+  // Long runs of blanks would make the expressions slow.
+  return kept.join('\n').replace(/[^\S\n]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n');
+}
+
+/** The question that a reply asks the owner in plain text, as one line, or null. */
+export function asksOwner(text) {
+  const plain = sentencesOf(text);
+  const bare = withoutQuotes(plain);
+  for (const [unquoted, re] of ASKS) {
+    const src = unquoted ? bare : plain;
+    for (const m of src.matchAll(re)) {
+      // A match may begin with the end of the line before it, and it never holds another line break.
+      const end = m.index + m[0].length;
+      const to = src.indexOf('\n', end);
+      const said = src.slice(src.lastIndexOf('\n', end - 1) + 1, to < 0 ? src.length : to).trim();
+      if (!ASKED_ALREADY.test(said)) return said.replace(/\s+/g, ' ').slice(0, 300);
+    }
+  }
+  const last = (bare.trim().split(/\n\s*\n/).at(-1) ?? '').trim();
+  return /[?？]["”)*_\s]*$/.test(last) && !ASKED_ALREADY.test(last) ? last.replace(/\s+/g, ' ').slice(-300) : null;
+}
+
+/** The owner typed this recently: a talk in the terminal goes on, and the owner reads the reply there. */
+const OWNER_HERE_MS = 10 * 60 * 1000;
+
+/**
+ * Whether the owner typed to this session a moment ago. The note of UserPromptSubmit says it. The end of the transcript is
+ * the second source, for a hook that was installed during the session: one large tool result can push the owner's words out
+ * of the part that is read. Words typed while a turn ran are a `queued_command` there.
+ */
+function ownerIsHere(p, now = Date.now()) {
+  const recent = (t) => Number.isFinite(t) && now - t < OWNER_HERE_MS;
+  const note = readNote(p.session_id, 'spoke');
+  if (note && recent(note.at)) return true;
+  return transcriptEnd(p.transcript_path).some((e) => {
+    if (!e || e.isMeta || e.isSidechain || !recent(Date.parse(e.timestamp))) return false;
+    const a = e.attachment;
+    if (a && a.type === 'queued_command') return !!a.origin && a.origin.kind === 'human';
+    if (e.type !== 'user') return false;
+    const c = e.message && e.message.content;
+    return ownerTyped(typeof c === 'string' ? c : Array.isArray(c) ? c.filter((b) => b && b.type === 'text').map((b) => b.text).join('\n') : '');
+  });
+}
+
+/**
+ * Stop: a session that has or had a ticket, and whose last reply asks the owner something in plain text, goes on once and
+ * asks with AskUserQuestion. Once for each message that starts a turn, and for each question asked the right way: the note is its own,
+ * because `stop_hook_active` is also true after another hook's refusal. Never on a Chief (an open question would stop its
+ * wakes), never during a pause, and never when the reply cannot be read.
+ */
+function plainAskBlock(p) {
+  if (process.env.PLAIN_ASK_CHECK === 'off' || process.env.COORD_REQUESTS === 'off') return null;
+  const sid = p.session_id;
+  if (!openEntry(readCache(sid)) && !readClosed(sid)) return null;
+  if (fs.existsSync(chiefPath(sid)) || readCoord(sid).paused === true) return null;
+  const question = asksOwner(p.last_assistant_message);
+  if (!question || readNote(sid, 'asked') !== null || ownerIsHere(p)) return null;
+  writeNote(sid, 'asked', { at: Date.now() });
+  if (readNote(sid, 'asked') === null) return null; // a read-only or full disk: without the note, every turn end would be stopped
+  return {
+    decision: 'block',
+    reason:
+      `[plain-question] Your reply asks the owner something in plain text: "${oneLine(question, 200)}". The owner and the Chief of Staff do not see it there. ` +
+      'Ask it now with AskUserQuestion: it waits on the Chief of Staff page, and the owner gets a notification. When the owner has to do a step, ask whether it is done, with that as an option. ' +
+      'When it is no question to the owner, or a question about it is already open, end your turn again without a change. This check stops a turn once.',
+  };
+}
+
 // ── The watcher of a Chief of Staff (TCK-2175) ──────────────────────────────────────────
 // Only the watcher (coord-watch.mjs) wakes an idle Chief for a message, a question or a card. A Chief that ends its turn
 // without one hears nobody: on 2026-12-30 Winter promised an answer, ended its turn, and missed every message after it.
@@ -3071,6 +3227,8 @@ export async function decide(p) {
   const event = p.hook_event_name;
   // TCK-2074: before anything that takes time, because a hold waits for these words.
   if (event === 'UserPromptSubmit') noteOwnerWords(p);
+  // TCK-2193: a new turn, or a question that was asked the right way and has its answer: the next reply is checked again.
+  if (!p.agent_id && (event === 'UserPromptSubmit' || (event === 'PostToolUse' && p.tool_name === 'AskUserQuestion'))) dropNote(p.session_id, 'asked');
   // The waits (TCK-1926) cover subagents too; everything below is the session's own.
   if (event === 'PermissionRequest') {
     // A held plan that was just answered: approve it in its build mode, or send it back.
@@ -3083,7 +3241,9 @@ export async function decide(p) {
   if (p.agent_id) return null;
   if (event === 'Stop' || event === 'SessionEnd') {
     // TCK-2175: a Chief with no watcher does not end its turn yet, so no "idle" is reported either.
-    const block = event === 'Stop' ? await chiefWatchBlock(p).catch(() => null) : null;
+    let block = event === 'Stop' ? await chiefWatchBlock(p).catch(() => null) : null;
+    // TCK-2193: nor does a session whose question only stands in its reply.
+    if (!block && event === 'Stop') block = plainAskBlock(p);
     if (block) return block;
     // The session's state at a turn's end or its end (TCK-2000), for the same sessions the Chief hears from.
     const ended = readCache(p.session_id);
@@ -3342,6 +3502,7 @@ async function decideTicket(p, sw) {
         if (handOff) return out(event, handOffNote(issue.key, kind === 'study'));
       } else if (entry && entry.key === issue.key) {
         dropCache(sid);
+        if (isClosed(issue.work_status)) noteClosed(sid, issue.key, issue.work_status);
       }
     }
     return null;
