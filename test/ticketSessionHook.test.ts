@@ -3894,7 +3894,7 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
     };
   });
 
-  /** The hook with `--hold`; `kill` sends SIGTERM after that many ms (Esc while held). */
+  /** The hook with `--hold`; `kill` sends SIGTERM that many ms after its first poll (Esc while held): on a busy computer the start alone can take longer than any fixed time. */
   function runHold(home: string, payload: Record<string, unknown>, extraEnv: Record<string, string | undefined> = {}, kill?: number, onStart?: (pid: number) => void): Promise<Run> {
     return new Promise((resolve) => {
       const env: Record<string, string | undefined> = { ...process.env, HOME: home, USERPROFILE: home, NOESIS_API_URL: baseUrl(), NOESIS_API_TOKEN: 'noe_test_token', ...extraEnv };
@@ -3906,7 +3906,14 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
       onStart?.(child.pid!);
       let out = '';
       child.stdout.on('data', (c) => (out += c));
-      if (kill !== undefined) setTimeout(() => child.kill('SIGTERM'), kill);
+      if (kill !== undefined) {
+        const held = setInterval(() => {
+          if (!pollCalls().length) return;
+          clearInterval(held);
+          setTimeout(() => child.kill('SIGTERM'), kill);
+        }, 5);
+        child.on('close', () => clearInterval(held));
+      }
       child.on('close', (code) => {
         let json: any = null;
         try {
@@ -4504,7 +4511,7 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
 
   it('Esc while held (SIGTERM): the request is released and nothing is printed', async () => {
     const home = boundHome();
-    const r = await runHold(home, askQ(), FAST, 400);
+    const r = await runHold(home, askQ(), FAST, 100);
     expect(r.json).toBeNull();
     expect(r.code).toBe(0);
     expect(releaseCalls().map((c) => c.body)).toEqual([{ session_id: HOOK_SID }]);
@@ -4516,7 +4523,7 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
     for (let i = 0; i < 3; i++) {
       requests.length = 0;
       const home = boundHome();
-      const r = await runHold(home, askQ(), { ...FAST, COORD_HOLD_POLL_MS: '1' }, 300 + i * 37);
+      const r = await runHold(home, askQ(), { ...FAST, COORD_HOLD_POLL_MS: '1' }, 20 + i * 37);
       expect(r.json, `run ${i}`).toBeNull();
       expect(releaseCalls().map((c) => c.body), `run ${i}`).toEqual([{ session_id: HOOK_SID }]);
     }

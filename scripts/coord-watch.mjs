@@ -304,10 +304,16 @@ export function watchReads(call, sessionOf, space, now = () => Date.now()) {
   let oldUntil = 0;
   // The Chief's session is looked up once a tick: a lookup runs `claude agents` until the session is listed.
   let session = null;
+  // Whose inbox answered last (TCK-2193): the session of this tick's one read, which can be older than a lookup made now.
+  let inboxOf = null;
   const watched = async (method, p, body) => {
     const part = method === 'GET' ? watchPart(p) : null;
     if (part) session ??= sessionOf();
-    if (!part || !session || now() < oldUntil) return call(method, p, body);
+    const direct = () => {
+      if (part === 'inbox') inboxOf = decodeURIComponent(/[?&]session=([^&]+)/.exec(String(p))[1]);
+      return call(method, p, body);
+    };
+    if (!part || !session || now() < oldUntil) return direct();
     read ??= call('GET', `${WATCH_PATH}?session=${encodeURIComponent(session)}&space=${encodeURIComponent(space)}`);
     let all;
     try {
@@ -315,13 +321,15 @@ export function watchReads(call, sessionOf, space, now = () => Date.now()) {
     } catch (e) {
       if (!/HTTP 404\b/.test(String(e && e.message))) throw e;
       oldUntil = now() + CHAT_FALLBACK_MS;
-      return call(method, p, body);
+      return direct();
     }
     if (!all || all[part] === null || all[part] === undefined) throw new Error(`the watch read has no ${part}`);
+    if (part === 'inbox') inboxOf = session;
     return all[part];
   };
   return {
     call: watched,
+    inboxOf: () => inboxOf,
     newTick: () => {
       read = null;
       session = null;
@@ -343,6 +351,7 @@ export function changesOf(out) {
   if (out.answered) c.push(`${out.answered.fresh.length} card(s) answered by the owner`);
   if (out.pause) c.push(out.pause.paused ? `the sessions were paused (by ${out.pause.by || 'the owner'})` : `the pause ended (by ${out.pause.by || 'the owner'})`);
   if (out.runningWhilePaused) c.push(`${out.runningWhilePaused.length} session(s) run although the pause stands: ${out.runningWhilePaused.join(', ')}`);
+  if (out.stopped) c.push(out.stopped.minutes === null ? `every session with a ticket has stopped for the pause (${pauseWake(out.stopped.rows)})` : `sessions still work ${out.stopped.minutes} minutes after the pause (${pauseWake(out.stopped.rows)})`);
   if (out.waits) c.push(`${out.waits.length} session(s) started waiting: ${out.waits.join(', ')}`);
   if (out.statuses) c.push(`a ticket's status changed: ${out.statuses.join(', ')}`);
   if (out.main) c.push(`${out.mainRef || 'origin/main'} moved to ${out.main.slice(0, 8)}`);
@@ -358,18 +367,22 @@ export const REMOTE_TICKS = 6;
  * Chief. While the pause stands, a session that reports `running` and was not running at the last read wakes it too (the
  * owner restarted it by hand, or it ignores the pause). Each list is read on its own: a failed read of one changes
  * nothing, and never hides the other. The first read sets the baseline.
+ * TCK-2193: while the Chief's session is not known, the server answers with the pause of the default space. For a Chief of
+ * another space that is a failed read (`ownPause`, which speaks of the read just made).
  */
 export async function checkPause(deps, state) {
   if (!deps.pause || !deps.sessions) return null;
   const [pr, sr] = await Promise.allSettled([deps.pause(), deps.sessions()]);
-  const pause = pr.status === 'fulfilled' ? pr.value : null;
+  const pause = pr.status === 'fulfilled' && (!deps.ownPause || deps.ownPause()) ? pr.value : null;
   const sessions = sr.status === 'fulfilled' ? sr.value : null;
+  state.pauseRead = Boolean(pause) && typeof pause === 'object'; // of this tick, never saved
   const out = {};
   if (pause && typeof pause === 'object') {
     const id = Number.isInteger(pause.message_id) ? pause.message_id : 0;
     const known = state.pauseId;
     state.pauseId = id;
     state.paused = pause.paused === true;
+    state.pauseSince = state.paused && Number.isFinite(Date.parse(pause.since)) ? Date.parse(pause.since) : null;
     if (Number.isInteger(known) && id !== known && id > 0) out.pause = { paused: pause.paused === true, by: pause.by === 'chief' ? 'the Chief of Staff' : 'the owner' };
   }
   if (Array.isArray(sessions)) {
@@ -390,6 +403,136 @@ export async function checkPause(deps, state) {
     }
   }
   return Object.keys(out).length ? out : null;
+}
+
+// ---- How far a pause is (TCK-2193) ----
+// "Pause all" reaches a session at its next prompt or tool call. Before TCK-2193 nothing told the owner when the last one
+// had stopped: the Chief runs only when something wakes it, and no wake said so. So the watcher follows the pause to its
+// end, tells the owner itself, and then wakes the Chief.
+
+/** When the owner hears which sessions still work, in minutes after the pause. */
+export const PAUSE_NEWS_MIN = [5, 60];
+/** A session of another computer that has not reported for this long is left out: its computer is off, or it has crashed. */
+const REMOTE_OLD_S = 6 * 60 * 60;
+
+/**
+ * Where each live session of the space stands while a pause is in force:
+ *  - stopped: its turn has ended, or it waits at a question, a plan or a prompt (also one that waits on the Chief view);
+ *  - background: its turn has ended, and a background task or a wakeup of it is still alive;
+ *  - finishing: it has read the pause, and finishes its step;
+ *  - unread: it has not read the pause yet (it is in a long step);
+ *  - unknown: a session of another computer that works, or says that it paused (it says so in the middle of its step too).
+ * On this computer `claude agents` and the hook's own note decide, never the server's state alone. A session of this
+ * computer that `claude agents` does not list is no live session. `notes(sid)` is the hook's file of that session.
+ */
+export function pauseGroups(sessions, agents, notes, pcId, hasTicket = () => false) {
+  const live = new Map((Array.isArray(agents) ? agents : []).filter((a) => a && typeof a.sessionId === 'string').map((a) => [a.sessionId, a]));
+  const rows = [];
+  for (const s of Array.isArray(sessions) ? sessions : []) {
+    if (!s || typeof s.session_id !== 'string' || s.role === 'chief' || s.state === 'gone') continue;
+    const agent = live.get(s.session_id) ?? null;
+    const row = { sid: s.session_id, name: s.name || s.ticket || s.session_id.slice(0, 8), waits: Boolean(s.held || s.waiting), tasks: [] };
+    const here = agent !== null || (Boolean(pcId) && s.machine_id === pcId);
+    if (!here) {
+      if (row.waits || s.state === 'idle' || s.state === 'waiting') rows.push({ ...row, group: 'stopped' });
+      else if (!(s.age_seconds > REMOTE_OLD_S)) rows.push({ ...row, group: 'unknown', computer: s.computer || s.machine || 'another computer' });
+      continue;
+    }
+    if (!agent) continue;
+    const note = notes(s.session_id) ?? {};
+    const turn = note.turn && typeof note.turn === 'object' ? note.turn : null;
+    const tasks = turn && Array.isArray(turn.tasks) ? turn.tasks.filter((t) => typeof t === 'string') : [];
+    const waits = row.waits || agent.status === 'waiting';
+    const group = waits ? 'stopped'
+      : tasks.length || (turn && turn.crons > 0) ? 'background'
+        : agent.status !== 'busy' ? 'stopped'
+          : note.paused === true ? 'finishing' : 'unread';
+    rows.push({ ...row, waits, tasks: group === 'background' ? tasks : [], group });
+  }
+  // A session with no ticket reports nothing and gets no pause. One that works here is only named, so "stopped" claims no more
+  // than it knows. A session with a ticket that the list does not have belongs to another space.
+  const listed = new Set((Array.isArray(sessions) ? sessions : []).map((s) => s && s.session_id));
+  for (const a of live.values()) {
+    if (a.kind === 'background' || a.status !== 'busy' || listed.has(a.sessionId) || hasTicket(a.sessionId)) continue;
+    rows.push({ sid: a.sessionId, name: a.name || a.sessionId.slice(0, 8), waits: false, tasks: [], group: 'outside' });
+  }
+  return rows;
+}
+
+const named = (rows) => rows.map((r) => r.name).join(', ');
+const count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** What the owner reads, in the Chief's chat and in the notification. `minutes` null: every session has stopped. */
+export function pauseNews(rows, minutes) {
+  const of = (g) => rows.filter((r) => r.group === g);
+  const [stopped, background, finishing, unread, unknown, outside] = ['stopped', 'background', 'finishing', 'unread', 'unknown', 'outside'].map(of);
+  const lines = [];
+  if (minutes === null) {
+    const here = stopped.length + background.length;
+    lines.push(here ? `Pause: every session with a ticket has stopped (${count(here, 'session')}).` : 'Pause: no session with a ticket works.');
+  } else lines.push(`Pause: after ${minutes} minutes, ${count(finishing.length + unread.length, 'session still works', 'sessions still work')}.`);
+  if (finishing.length) lines.push(`Finishing its step: ${named(finishing)}.`);
+  if (unread.length) lines.push(`In a long step, the pause is not read yet: ${named(unread)}.`);
+  if (background.length) lines.push(`Its turn has ended, but something of it still runs: ${background.map((r) => `${r.name} (${r.tasks.join('; ') || 'a wakeup'})`).join(', ')}.`);
+  const waits = stopped.filter((r) => r.waits);
+  if (waits.length) lines.push(`Waiting for an answer: ${named(waits)}.`);
+  if (unknown.length) lines.push(`I cannot tell: ${unknown.map((r) => `${r.name} (on ${r.computer})`).join(', ')}.`);
+  if (outside.length) lines.push(`Not reached by the pause, because it has no ticket: ${named(outside)}.`);
+  return lines.join('\n').slice(0, 1900);
+}
+
+/** The same for the Chief's wake line, with every session by its group. */
+export const pauseWake = (rows) => ['unread', 'finishing', 'background', 'unknown', 'outside', 'stopped']
+  .map((g) => [g, rows.filter((r) => r.group === g)]).filter(([, r]) => r.length).map(([g, r]) => `${g}: ${named(r)}`).join('; ') || 'no session';
+
+/**
+ * Follows a pause to its end. `state.pauseTold` = { id, at, all }: the pause that it is about, the last of PAUSE_NEWS_MIN
+ * that was told, and whether "every session has stopped" was told. Saved between watchers, so nothing is told twice.
+ *  - Every session has stopped, seen on two ticks in a row (a turn that has just ended may go on): told once. When a session
+ *    works again after that, also on two ticks, the next end is told again.
+ *  - After 5 and after 60 minutes, when sessions still work: told once each; only the later one when both are due.
+ * A read that failed concludes nothing: no session list, no list of this computer's sessions (an empty one too: the Chief
+ * itself is in it), no pause. Without the pause of this tick, `state.paused` may be old, or of another Chief's space, because
+ * watch-state.json is one file for all of them: then the marks stay as they are.
+ */
+export async function checkStopped(deps, state, now = Date.now()) {
+  if (!deps.sessions || !deps.agents) return null;
+  if (state.pauseRead === false) {
+    state.pauseSeen = null;
+    return null;
+  }
+  if (state.paused !== true) {
+    delete state.pauseTold;
+    state.pauseSeen = null;
+    return null;
+  }
+  let sessions = null;
+  let agents = null;
+  try {
+    [sessions, agents] = [await deps.sessions(), await deps.agents()];
+  } catch { /* concluded below */ }
+  if (!Array.isArray(sessions) || !Array.isArray(agents) || !agents.length) {
+    state.pauseSeen = null;
+    return null;
+  }
+  if (!state.pauseTold || state.pauseTold.id !== state.pauseId) state.pauseTold = { id: state.pauseId, at: 0, all: false };
+  const told = state.pauseTold;
+  const rows = pauseGroups(sessions, agents, deps.notes ?? (() => null), deps.pcId ?? null, deps.hasTicket);
+  const works = rows.some((r) => r.group === 'finishing' || r.group === 'unread');
+  const again = state.pauseSeen === works; // the same on two ticks in a row
+  state.pauseSeen = works;
+  if (!works) {
+    if (!again || told.all) return null;
+    told.all = true;
+    return { rows, minutes: null };
+  }
+  if (!again && told.all) return null; // one tick of work after "stopped" is no news
+  told.all = false;
+  const minutes = Number.isFinite(state.pauseSince) ? (now - state.pauseSince) / 60_000 : 0;
+  const due = PAUSE_NEWS_MIN.filter((m) => minutes >= m).at(-1) ?? 0;
+  if (due <= told.at) return null;
+  told.at = due;
+  return { rows, minutes: due };
 }
 
 /**
@@ -519,6 +662,8 @@ export async function tick(deps, state, every) {
   if (answered) out.answered = answered;
   const paused = await checkPause(deps, state);
   if (paused) Object.assign(out, paused);
+  const stopped = await checkStopped(deps, state, deps.now ? deps.now() : Date.now());
+  if (stopped) out.stopped = stopped;
   const changes = changesOf(out);
   if (changes.length) out.changes = changes;
   return out;
@@ -580,6 +725,32 @@ export function saveState(state, file = stateFile(), now = Date.now()) {
     pauseId: state.pauseId ?? null, paused: state.paused ?? null, running: state.running ?? null, waits: state.waits ?? null,
     statuses: state.statuses ?? null, main: state.main ?? null, chat: state.chat ?? null, chatWoke: state.chatWoke ?? null,
   }));
+  fs.renameSync(tmp, file);
+  return true;
+}
+
+/**
+ * What the Chief or the owner was told (TCK-2193), kept between watchers in a file per Jot space: a second Chief on this
+ * computer runs another space, and its watcher writes watch-state.json too. '' (COORD_WATCH_MARKS) keeps nothing.
+ */
+export const marksFile = (space) => (process.env.COORD_WATCH_MARKS !== undefined
+  ? process.env.COORD_WATCH_MARKS
+  : path.join(os.homedir(), '.claude', 'coord', `watch-marks-${encodeURIComponent(isDefaultSpace(space) ? 'default' : String(space).trim().toLowerCase()).replace(/[^\w%.-]/g, '_')}.json`));
+
+/** The marks a watcher starts from; a part that is not as it was written is left out. */
+export function startMarks(saved) {
+  const s = saved && typeof saved === 'object' ? saved : {};
+  const out = {};
+  const told = s.pauseTold;
+  if (told && Number.isInteger(told.id) && Number.isFinite(told.at) && typeof told.all === 'boolean') out.pauseTold = { id: told.id, at: told.at, all: told.all };
+  return out;
+}
+
+export function saveMarks(state, file) {
+  if (!file) return false;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ pauseTold: state.pauseTold ?? null }));
   fs.renameSync(tmp, file);
   return true;
 }
@@ -732,7 +903,14 @@ async function realDeps(args, cfg, io = { fetch: (...a) => fetch(...a), agents: 
     answeredDecisions: decisionsReader(reads.call),
     // TCK-2000 (AC16): the pause the Chief's inbox reports, the sessions, origin/main, and a fetch before each scan.
     pause: pauseReader(reads.call, chiefSession),
+    ownPause: () => isDefaultSpace(args.space) || !String(reads.inboxOf() ?? 'chief-pid-').startsWith('chief-pid-'),
     sessions: sessionsReader(reads.call),
+    // TCK-2193: what runs on this computer, asked only while a pause stands, and the ticket hook's own note of a session.
+    agents: async () => io.agents(),
+    // The ticket hook's own files: the ticket of a session, and the mark of a Chief of Staff.
+    hasTicket: (sid) => ['.json', '.chief.json'].some((end) => fs.existsSync(path.join(process.env.TCK_BINDINGS_DIR || path.join(os.homedir(), '.claude', 'tck-bindings'), `${String(sid).replace(/[^A-Za-z0-9_-]/g, '')}${end}`))),
+    notes: (sid) => readSaved(path.join(process.env.COORD_STATE_DIR || path.join(os.homedir(), '.claude', 'coord-inbox'), `${sid.replace(/[^A-Za-z0-9_-]/g, '')}.json`)),
+    pcId: machineId(),
     // TCK-2065: the unread messages that wake this Chief (no time window), and its key in the saved chat state.
     chat: chatReader(reads.call, chiefSession),
     chatKey: chatKey(args.name),
@@ -807,8 +985,8 @@ const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
  * `--wake`: watch until something changes, then print one line that names it and exit 0. The lines that are not the
  * answer (the start, a failed scan) go to stderr, so the Chief reads the change as the last line of the output.
  */
-export async function watch(args, deps, io = { alive, now: () => Date.now(), sleep, save: saveState, read: readSaved, log: (l) => console.error(l), out: (l) => console.log(l) }) {
-  const state = startState(io.read());
+export async function watch(args, deps, io = { alive, now: () => Date.now(), sleep, save: saveState, read: readSaved, log: (l) => console.error(l), out: (l) => console.log(l), marks: marksFile(args.space) }) {
+  const state = { ...startState(io.read()), ...startMarks(io.marks ? readSaved(io.marks) : null) };
   const every = ticksPerScan(args.interval);
   io.log(`${stamp()} watching Chief pid ${args.chiefPid}, a scan every ${every * (TICK_MS / 1000)} s${state.last ? ' (from the saved state)' : ''}`);
   let beatAt = null;
@@ -837,6 +1015,7 @@ export async function watch(args, deps, io = { alive, now: () => Date.now(), sle
     }
     try {
       io.save(state);
+      saveMarks(state, io.marks);
     } catch (e) {
       io.log(`${stamp()} could not save what it saw: ${(e && e.message) || e}`);
     }
@@ -1320,6 +1499,279 @@ async function selftest() {
     const both = { pauseId: 4, paused: false, running: ['s1'], waits: [] };
     eq('pause: a pause and a session that starts running in the same read: both are named', await checkPause({ pause: async () => ({ paused: true, message_id: 5, by: 'owner' }), sessions: async () => [sess('s1', 'running'), sess('s4', 'running')] }, both), { pause: { paused: true, by: 'the owner' }, runningWhilePaused: ['s4'] });
   }
+  // TCK-2193: the watcher follows a pause to its end.
+  {
+    const S = (id, state, extra = {}) => ({ session_id: id, state, name: id, role: null, machine_id: 'pc-1', age_seconds: 5, held: null, waiting: null, ...extra });
+    const A = (id, status) => ({ sessionId: id, pid: 1, status });
+    const note = { ended: { paused: true, turn: { endedAt: 1, tasks: [], crons: 0 } }, tests: { paused: true, turn: { endedAt: 1, tasks: ['Run the tests', 'Build'], crons: 0 } }, wake: { paused: true, turn: { endedAt: 1, tasks: [], crons: 2 } }, read: { paused: true }, old: { paused: false } };
+    const groups = (sessions, agents, notes = {}) => pauseGroups(sessions, agents, (id) => notes[id] ?? null, 'pc-1').map((r) => `${r.sid} ${r.group}`);
+    eq('pause groups: on this computer `claude agents` and the hook\'s note decide, never the server\'s state alone', groups(
+      ['idle', 'says-paused', 'says-running', 'unread', 'tests', 'wake', 'just-ended', 'at-a-dialog', 'held', 'held-with-task', 'waits'].map((id) => S(id, id === 'says-paused' ? 'paused' : 'running', id === 'held' || id === 'held-with-task' ? { held: 'question' } : id === 'waits' ? { waiting: { kind: 'plan', since: 't' } } : {})),
+      [A('idle', 'idle'), A('says-paused', 'busy'), A('says-running', 'idle'), A('unread', 'busy'), A('tests', 'busy'), A('wake', 'idle'), A('just-ended', 'busy'), A('at-a-dialog', 'waiting'), A('held', 'busy'), A('held-with-task', 'busy'), A('waits', 'busy')],
+      { 'says-paused': note.read, unread: note.old, tests: note.tests, wake: note.wake, 'just-ended': note.ended, 'held-with-task': note.tests },
+    ), ['idle stopped', 'says-paused finishing', 'says-running stopped', 'unread unread', 'tests background', 'wake background', 'just-ended finishing', 'at-a-dialog stopped', 'held stopped', 'held-with-task stopped', 'waits stopped']);
+    eq('pause groups: the Chief, a gone session, and one of this computer that no process runs are left out', groups([S('chief', 'running', { role: 'chief' }), S('gone', 'gone'), S('crashed', 'running'), { state: 'running' }, null], [A('chief', 'busy'), A('gone', 'busy')]), []);
+    eq('pause groups: a session of another computer: idle, waiting or held has stopped; else the watcher cannot tell; silent for 6 hours is left out', groups([
+      S('r-idle', 'idle', { machine_id: 'pc-2' }), S('r-wait', 'waiting', { machine_id: 'pc-2' }), S('r-held', 'running', { machine_id: 'pc-2', held: 'plan' }), S('r-paused', 'paused', { machine_id: 'pc-2' }), S('r-run', 'running', { machine_id: null }),
+      S('r-long', 'running', { machine_id: 'pc-2', age_seconds: 5 * 3600 }), S('r-off', 'running', { machine_id: 'pc-2', age_seconds: 7 * 3600 }),
+    ], []), ['r-idle stopped', 'r-wait stopped', 'r-held stopped', 'r-paused unknown', 'r-run unknown', 'r-long unknown']);
+    eq('pause groups: with no id of this computer, a session that `claude agents` lists is still here', pauseGroups([S('a', 'running', { machine_id: null })], [A('a', 'busy')], () => null, null).map((r) => r.group), ['unread']);
+    eq('pause groups: a name, else the ticket, else the start of the id; the computer of the others', pauseGroups([S('x', 'idle', { name: null, ticket: 'TCK-5' }), S('abcdefghijk', 'idle', { name: null }), S('y', 'paused', { machine_id: 'pc-2', computer: 'WORKPC', machine: 'w.local' })], [A('x', 'idle'), A('abcdefghijk', 'idle')], () => null, 'pc-1').map((r) => [r.name, r.computer ?? null]), [['TCK-5', null], ['abcdefgh', null], ['y', 'WORKPC']]);
+
+    const row = (name, group, extra = {}) => ({ sid: name, name, group, waits: false, tasks: [], ...extra });
+    eq('pause news: every session has stopped, with what still runs, what waits and what it cannot tell', pauseNews([row('a', 'stopped'), row('b', 'stopped', { waits: true }), row('c', 'background', { tasks: ['Run the tests', 'Build'] }), row('d', 'background'), row('e', 'unknown', { computer: 'WORKPC' })], null),
+      'Pause: every session with a ticket has stopped (4 sessions).\nIts turn has ended, but something of it still runs: c (Run the tests; Build), d (a wakeup).\nWaiting for an answer: b.\nI cannot tell: e (on WORKPC).');
+    eq('pause news: one session, and none', [pauseNews([row('a', 'stopped')], null), pauseNews([], null), pauseNews([row('e', 'unknown', { computer: 'WORKPC' })], null)], ['Pause: every session with a ticket has stopped (1 session).', 'Pause: no session with a ticket works.', 'Pause: no session with a ticket works.\nI cannot tell: e (on WORKPC).']);
+    eq('pause news: who still works', [pauseNews([row('a', 'finishing'), row('b', 'unread'), row('c', 'unread'), row('d', 'stopped')], 5), pauseNews([row('a', 'finishing')], 60)],
+      ['Pause: after 5 minutes, 3 sessions still work.\nFinishing its step: a.\nIn a long step, the pause is not read yet: b, c.', 'Pause: after 60 minutes, 1 session still works.\nFinishing its step: a.']);
+    eq('pause groups: a working session with no ticket is named, and never delays the end; an idle one, a background agent, a listed one and the Chief are not', [
+      pauseGroups([S('a', 'idle'), S('boss', 'paused', { role: 'chief' }), S('off', 'gone')], [A('a', 'idle'), A('boss', 'busy'), A('off', 'busy'), { ...A('loose', 'busy'), name: 'loose-1' }, A('abcdefghijk', 'busy'), A('calm', 'idle'), A('other-space', 'busy'), { ...A('bg', 'busy'), kind: 'background' }], () => null, 'pc-1', (id) => id === 'other-space').map((r) => `${r.name} ${r.group}`),
+      pauseNews([row('a', 'stopped'), row('loose-1', 'outside')], null), pauseNews([row('loose-1', 'outside')], null), pauseWake([row('a', 'stopped'), row('loose-1', 'outside')]),
+    ], [['a stopped', 'loose-1 outside', 'abcdefgh outside'], 'Pause: every session with a ticket has stopped (1 session).\nNot reached by the pause, because it has no ticket: loose-1.', 'Pause: no session with a ticket works.\nNot reached by the pause, because it has no ticket: loose-1.', 'outside: loose-1; stopped: a']);
+    eq('pause wake: every session by its group', [pauseWake([row('a', 'stopped'), row('b', 'unread'), row('c', 'background'), row('d', 'stopped')]), pauseWake([])], ['unread: b; background: c; stopped: a, d', 'no session']);
+
+    // The whole course of a pause, one tick after the other.
+    const MIN = 60_000;
+    const SINCE = Date.parse('2027-01-02T04:00:00Z');
+    let now = SINCE;
+    let list = [S('a', 'running'), S('b', 'running')];
+    let agents = [A('a', 'busy'), A('b', 'busy')];
+    let notes = {};
+    let fail = null;
+    let standing = { paused: true, message_id: 9, since: '2027-01-02T04:00:00Z', by: 'owner' };
+    let asked = 0;
+    const read = (name, v) => async () => { if (fail === name) throw new Error('HTTP 503'); return v(); };
+    const pd = { pause: read('pause', () => standing), sessions: read('sessions', () => list), agents: async () => { asked++; if (fail === 'agents') return null; return agents; }, notes: (id) => notes[id] ?? null, pcId: 'pc-1' };
+    const step1 = async (st, minutes) => { now = SINCE + minutes * MIN; await checkPause(pd, st); const r = await checkStopped(pd, st, now); return r ? [r.minutes, r.rows.map((x) => `${x.sid} ${x.group}`).join(', ')] : null; };
+    const st = {};
+    eq('pause end: nothing while they work, before 5 minutes', [await step1(st, 0), await step1(st, 4.9)], [null, null]);
+    eq('pause end: after 5 minutes, who still works; once', [await step1(st, 5), await step1(st, 6)], [[5, 'a unread, b unread'], null]);
+    notes = { a: note.read };
+    agents = [A('a', 'busy'), A('b', 'idle')];
+    eq('pause end: one still works: nothing new until 60 minutes', [await step1(st, 7), await step1(st, 59.9), await step1(st, 60), await step1(st, 61)], [null, null, [60, 'a finishing, b stopped'], null]);
+    agents = [A('a', 'idle'), A('b', 'idle')];
+    eq('pause end: every session has stopped, on the second tick that sees it; once', [await step1(st, 62), await step1(st, 62.2), await step1(st, 62.4)], [null, [null, 'a stopped, b stopped'], null]);
+    agents = [A('a', 'busy'), A('b', 'idle')];
+    eq('pause end: a session that works again for one tick is no news', [await step1(st, 63), (agents = [A('a', 'idle'), A('b', 'idle')], await step1(st, 63.2)), await step1(st, 63.4)], [null, null, null]);
+    agents = [A('a', 'busy'), A('b', 'idle')];
+    eq('pause end: one that really works again, and stops again, is told once more', [await step1(st, 64), await step1(st, 64.2), (agents = [A('a', 'idle'), A('b', 'idle')], await step1(st, 65)), await step1(st, 65.2), await step1(st, 65.4)], [null, null, null, [null, 'a stopped, b stopped'], null]);
+    // A new watcher starts from the marks.
+    const keep = startMarks(JSON.parse(JSON.stringify({ pauseTold: st.pauseTold })));
+    eq('pause end: the next watcher tells nothing twice', [JSON.stringify(keep), await step1(keep, 66), await step1(keep, 66.2)], [JSON.stringify({ pauseTold: { id: 9, at: 60, all: true } }), null, null]);
+    eq('pause end: marks that are not as they were written are left out', [startMarks(null), startMarks({ pauseTold: { id: 'x', at: 5, all: true } }), startMarks({ pauseTold: { id: 1, at: 5 } }), startMarks({ pauseTold: 7 })], [{}, {}, {}, {}]);
+    // Background work never delays the end.
+    agents = [A('a', 'busy'), A('b', 'idle')];
+    notes = { a: note.tests };
+    const bg = {};
+    eq('pause end: a session with only a background task has stopped', [await step1(bg, 1), await step1(bg, 1.2)], [null, [null, 'a background, b stopped']]);
+    // No watcher ran for 70 minutes: only the later message is due.
+    agents = [A('a', 'busy'), A('b', 'idle')];
+    notes = {};
+    const lateSt = {};
+    eq('pause end: both times are over: one message', [await step1(lateSt, 70), await step1(lateSt, 70.2)], [[60, 'a unread, b stopped'], null]);
+    // A failed read concludes nothing, and starts the two ticks again.
+    agents = [A('a', 'idle'), A('b', 'idle')];
+    for (const what of ['sessions', 'agents']) {
+      const f = {};
+      const seen = [await step1(f, 1)];
+      fail = what;
+      seen.push(await step1(f, 1.2));
+      fail = null;
+      seen.push(await step1(f, 1.4), await step1(f, 1.6));
+      eq(`pause end: a failed read of the ${what} never counts as stopped`, seen, [null, null, null, [null, 'a stopped, b stopped']]);
+    }
+    {
+      const f = {};
+      const seen = [await step1(f, 1)];
+      const kept2 = list;
+      list = undefined; // a reply without `sessions`
+      seen.push(await step1(f, 1.2), await step1(f, 1.4));
+      list = kept2;
+      seen.push(await step1(f, 1.6), (await step1(f, 1.8)) !== null);
+      eq('pause end: a reply without the list of sessions never counts as stopped', seen, [null, null, null, null, true]);
+    }
+    {
+      const f = {};
+      list = [...list, S('far', 'running', { machine_id: 'pc-2' })];
+      const seen = [await step1(f, 1), await step1(f, 1.2)];
+      list = list.slice(0, -1);
+      eq('pause end: a session of another computer that it cannot tell never delays the end, and is named', seen, [null, [null, 'a stopped, b stopped, far unknown']]);
+    }
+    const noPauseRead = {};
+    fail = 'pause';
+    {
+      // A pause that stands, told before; the next watcher starts with an old or a foreign state, and its first reads fail.
+      const keepFail = fail;
+      const marks = { pauseTold: { id: 9, at: 60, all: true } };
+      const r = [];
+      for (const paused of [false, undefined, true]) {
+        const s2 = { pauseId: 9, paused, ...startMarks(marks) };
+        if (paused === undefined) { delete s2.paused; delete s2.pauseId; }
+        fail = 'pause';
+        const seen = [await step1(s2, 70), await step1(s2, 70.2)];
+        fail = '';
+        seen.push(await step1(s2, 70.4), await step1(s2, 70.6), s2.pauseTold);
+        r.push(seen);
+      }
+      eq('pause end: RED: a failed read of the pause tells nothing and keeps the marks, whatever an older state says', r, Array(3).fill([null, null, null, null, { id: 9, at: 60, all: true }]));
+      const s3 = { pauseId: 9, paused: true };
+      fail = 'pause';
+      eq('pause end: RED: never "all stopped" from an old pause', [await step1(s3, 1), await step1(s3, 1.2), await step1(s3, 1.4)], [null, null, null]);
+      fail = '';
+      eq('pause end: and the first two good reads tell it', [await step1(s3, 1.6), (await step1(s3, 1.8)) !== null], [null, true]);
+      const s7 = { pauseId: 9, paused: true };
+      const broken = [await step1(s7, 2)];
+      fail = 'pause';
+      broken.push(await step1(s7, 2.2));
+      fail = '';
+      broken.push(await step1(s7, 2.4), (await step1(s7, 2.6)) !== null);
+      eq('pause end: a failed read between two good ones starts the count again', broken, [null, null, null, true]);
+      // The Chief's own session is not known yet: the answer is the default space's.
+      // Through the real readers: the session is unknown at the tick's one read (the chat asks first) and known after the
+      // scan. The answer of that read is the default space's, so the next watcher must still know what was told.
+      const P = { paused: true, message_id: 9, since: '2027-01-02T04:00:00Z', by: 'owner' };
+      const wroot = fs.mkdtempSync(path.join(os.tmpdir(), 'coord-watch-own-'));
+      const keepEnv = [process.env.HOME, process.env.USERPROFILE];
+      process.env.HOME = wroot;
+      process.env.USERPROFILE = wroot;
+      try {
+        const world = async ({ space, late, oldServer }) => {
+          const marksAt = path.join(wroot, `m-${space}-${late}-${oldServer}.json`);
+          fs.writeFileSync(marksAt, JSON.stringify({ pauseTold: { id: 9, at: 5, all: true } }));
+          let scanned = !late;
+          const io = {
+            agents: () => (scanned ? [{ pid: 42, sessionId: 'chief-sid', status: 'busy' }, { pid: 43, sessionId: 'a', status: 'idle' }] : null),
+            fetch: async (u) => {
+              const url = new URL(u);
+              const own = url.searchParams.get('session') === 'chief-sid';
+              const inbox = { pause: own || space === 'default' ? P : { paused: false, since: null, message_id: null } };
+              const part = { sessions: { sessions: [S('a', 'idle')] }, inbox, requests: { requests: [] }, decisions: { decisions: [] }, chat: { count: 0, newest_id: 0 } };
+              const last = url.pathname.split('/').pop();
+              if (last === 'watch') return oldServer ? { ok: false, status: 404, json: async () => ({}) } : { ok: true, status: 200, json: async () => part };
+              return { ok: true, status: 200, json: async () => part[last] ?? part[last === 'wake' ? 'chat' : last] ?? { issues: [], leases: [] } };
+            },
+          };
+          const d = { ...(await realDeps(parseArgs(['--chief-pid', '42', '--space', space, '--repo', wroot]), { baseUrl: 'http://x', token: 't' }, io)), heartbeat: async () => null, fetch: async () => null, remoteHead: async () => null, now: () => SINCE + 7 * MIN, scan: async () => { scanned = true; return { conflicts: [], tickets: [] }; } };
+          const saved = { last: [], requests: [], answered: [], running: [], waits: [], pauseId: 9, paused: true };
+          const said2 = [];
+          for (let w = 0; w < 2; w++) {
+            let n = 0;
+            await watch({ chiefPid: 42, interval: 300, space }, d, { alive: () => n++ < 4, now: () => 0, sleep: async () => null, save: () => null, read: () => saved, log: () => null, out: (l) => said2.push(l), marks: marksAt });
+          }
+          return [said2.filter((l) => l.startsWith('CHANGE')), JSON.parse(fs.readFileSync(marksAt, 'utf8')).pauseTold];
+        };
+        const unknown = async (space) => {
+          const d = await realDeps(parseArgs(['--chief-pid', '42', '--space', space]), { baseUrl: 'http://x', token: 't' }, { agents: () => null, fetch: async () => ({ ok: true, status: 200, json: async () => ({ inbox: { pause: P } }) }) });
+          await d.pause();
+          return d.ownPause();
+        };
+        eq('pause end: with no session yet, the inbox speaks for the default space, and for no other', [await unknown('default'), await unknown('Shop')], [true, false]);
+        const told2 = [[], { id: 9, at: 5, all: true }];
+        eq('pause end: RED: a Chief of another space whose session is found in the middle of a tick tells nothing twice, with an old server too', [
+          await world({ space: 'Shop', late: false }), await world({ space: 'Shop', late: true }), await world({ space: 'Shop', late: true, oldServer: true }), await world({ space: 'default', late: true }),
+        ], Array(4).fill(told2));
+      } finally {
+        process.env.HOME = keepEnv[0];
+        if (keepEnv[1] === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = keepEnv[1];
+      }
+      const s4 = { pauseId: 9, paused: true, ...startMarks(marks) };
+      let knows = false;
+      const mine = standing;
+      standing = { paused: false, message_id: 3, since: null };
+      const wake4 = await checkPause({ ...pd, ownPause: () => knows }, s4);
+      const first4 = [await checkStopped(pd, s4, now), s4.pauseTold, wake4, s4.pauseId, s4.paused];
+      standing = mine;
+      knows = true;
+      const back4 = await checkPause({ ...pd, ownPause: () => knows }, s4);
+      eq('pause end: RED: the pause of the default space changes nothing for a Chief of another one', [first4, back4, s4.pauseRead, s4.pauseTold], [[null, { id: 9, at: 60, all: true }, null, 9, true], null, true, { id: 9, at: 60, all: true }]);
+      const keepAgents = agents;
+      agents = [];
+      const s5 = {};
+      eq('pause end: an empty list of this computer is a failed one: the Chief itself is always in it', [await step1(s5, 1), await step1(s5, 1.2), await step1(s5, 1.4)], [null, null, null]);
+      agents = [A('a', 'busy')];
+      const s6 = { ...startMarks({ pauseTold: { id: 9, at: 5, all: true } }) };
+      eq('pause end: after "stopped", one tick of work is no news, also after 60 minutes; two are', [await step1(s6, 61), (await step1(s6, 61.2))?.[0]], [null, 60]);
+      agents = keepAgents;
+      fail = keepFail;
+    }
+    eq('pause end: without the pause itself, nothing is told', [await step1(noPauseRead, 9), await step1(noPauseRead, 9.2)], [null, null]);
+    fail = null;
+    const odd = { ...standing };
+    standing = { ...standing, since: 'soon' };
+    agents = [A('a', 'busy'), A('b', 'idle')];
+    const noStart = {};
+    eq('pause end: a start that cannot be read gives no "after 5 minutes"', [await step1(noStart, 90), await step1(noStart, 90.2)], [null, null]);
+    standing = odd;
+    // The pause ends, and the next one is a new story.
+    agents = [A('a', 'idle'), A('b', 'idle')];
+    const two = {};
+    await step1(two, 1);
+    const first = await step1(two, 1.2);
+    standing = { paused: false, message_id: 10, since: 'x', by: 'owner' };
+    asked = 0;
+    const none = await step1(two, 2);
+    eq('pause end: when the pause is over, this computer is not asked any more, and the marks go', [first && first[0], none, asked, two.pauseTold === undefined], [null, null, 0, true]);
+    standing = { paused: true, message_id: 11, since: '2027-01-02T04:00:00Z', by: 'owner' };
+    eq('pause end: a new pause is told again', [await step1(two, 3), (await step1(two, 3.2)) !== null], [null, true]);
+    standing = { ...standing, message_id: 12 }; // pressed again while no watcher ran: no tick saw the time between
+    eq('pause end: the marks of an older pause do not count for a newer one', [(await step1(two, 4)) !== null, two.pauseTold.id], [true, 12]);
+    standing = { ...standing, message_id: 11 };
+    eq('pause end: an old deps without the readers tells nothing', await checkStopped({ sessions: async () => [] }, { paused: true }), null);
+
+    // In a tick, and in the wake line.
+    agents = [A('a', 'idle'), A('b', 'busy')];
+    notes = { b: note.tests };
+    const tk = { ticks: 1, last: [], pauseId: 11, paused: true, pauseSeen: false };
+    const whoIs = async (hasTicket) => {
+      const s2 = { paused: true, pauseId: 5, pauseSince: null };
+      const d2 = { sessions: async () => [S('a', 'idle')], agents: async () => [A('a', 'idle'), A('far', 'busy')], pcId: 'pc-1', hasTicket };
+      await checkStopped(d2, s2, 1);
+      return (await checkStopped(d2, s2, 2)).rows.map((r) => r.name);
+    };
+    eq('pause end: the tickets of this computer say which working session has none', [await whoIs(undefined), await whoIs((id) => id === 'far')], [['a', 'far'], ['a']]);
+    eq('pause end: the tick wakes the Chief with every session by its group', (await tick({ ...pd, now: () => SINCE + MIN }, tk, 1000)).changes, ['every session with a ticket has stopped for the pause (background: b; stopped: a)']);
+    notes = {};
+    const tk5 = { ticks: 1, last: [], pauseId: 11, paused: true };
+    eq('pause end: and after 5 minutes', (await tick({ ...pd, now: () => SINCE + 5 * MIN }, tk5, 1000)).changes, ['sessions still work 5 minutes after the pause (unread: b; stopped: a)']);
+
+    eq('marks: a file per space; the default space has one name', [marksFile(undefined), marksFile(' Default '), marksFile('Shop'), marksFile('my space/x*')].map((f) => path.basename(f)), ['watch-marks-default.json', 'watch-marks-default.json', 'watch-marks-shop.json', 'watch-marks-my%20space%2Fx_.json']);
+    const mroot = fs.mkdtempSync(path.join(os.tmpdir(), 'coord-watch-marks-'));
+    try {
+      const file = path.join(mroot, 'coord', 'm.json');
+      eq('marks: written whole and read back; no file name, no file', [saveMarks({ pauseTold: { id: 3, at: 5, all: false } }, file), startMarks(readSaved(file)), saveMarks({}, ''), fs.readdirSync(path.join(mroot, 'coord'))], [true, { pauseTold: { id: 3, at: 5, all: false } }, false, ['m.json']]);
+      // The watcher itself: it starts from the marks, saves them on each tick, and ends with the line.
+      const said = [];
+      fs.writeFileSync(file, JSON.stringify({ pauseTold: { id: 11, at: 5, all: false } }));
+      let n = 0;
+      await watch({ chiefPid: 42, interval: 300 }, { ...deps, ...pd, heartbeat: async () => null, openRequests: async () => [], answeredDecisions: async () => [], now: () => SINCE + 7 * MIN },
+        { alive: () => n++ < 5, now: () => 0, sleep: async () => null, save: () => null, read: () => ({ last: fingerprint(scanResult), requests: [], answered: [], pauseId: 11, paused: true, running: ['a', 'b'], waits: [] }), log: () => null, out: (l) => said.push(l), marks: file });
+      eq('marks: a new watcher does not say "5 minutes" again, and the marks are saved', [said, JSON.parse(fs.readFileSync(file, 'utf8')).pauseTold], [['GONE: the Chief (pid 42) has ended'], { id: 11, at: 5, all: false }]);
+      fs.rmSync(file);
+      said.length = 0;
+      await watch({ chiefPid: 42, interval: 300 }, { ...deps, ...pd, heartbeat: async () => null, openRequests: async () => [], answeredDecisions: async () => [], now: () => SINCE + 7 * MIN },
+        { alive: () => true, now: () => 0, sleep: async () => null, save: () => null, read: () => ({ last: fingerprint(scanResult), requests: [], answered: [], pauseId: 11, paused: true, running: ['a', 'b'], waits: [] }), log: () => null, out: (l) => said.push(l), marks: file });
+      eq('marks: what the Chief is woken for is saved before the watcher ends', [said, JSON.parse(fs.readFileSync(file, 'utf8')).pauseTold], [['CHANGE: sessions still work 5 minutes after the pause (unread: b; stopped: a)'], { id: 11, at: 5, all: false }]);
+      // The real watcher's readers: this computer's sessions, and the ticket hook's note of one.
+      const stateDir = path.join(mroot, 'inbox');
+      fs.mkdirSync(stateDir);
+      fs.writeFileSync(path.join(stateDir, 'sess-1.json'), JSON.stringify({ paused: true }));
+      const keepDir = process.env.COORD_STATE_DIR;
+      process.env.COORD_STATE_DIR = stateDir;
+      const keepTickets = process.env.TCK_BINDINGS_DIR;
+      process.env.TCK_BINDINGS_DIR = stateDir;
+      fs.writeFileSync(path.join(stateDir, 'boss.chief.json'), '{}');
+      try {
+        const d = await realDeps(parseArgs(['--chief-pid', '42']), { baseUrl: 'http://x', token: 't' }, { fetch: async () => { throw new Error('no network'); }, agents: () => [{ pid: 42, sessionId: 'c' }] });
+        eq('marks: the real watcher reads this computer\'s sessions, the hook\'s note and this computer\'s id', [await d.agents(), d.notes('sess-1'), d.notes('../sess-1'), d.notes('none'), typeof d.pcId], [[{ pid: 42, sessionId: 'c' }], { paused: true }, { paused: true }, null, 'string']);
+        eq('marks: the real watcher knows a session with a ticket, and a Chief, by the hook\'s files', ['sess-1', 'boss', 'none'].map(d.hasTicket), [true, true, false]);
+      } finally {
+        if (keepDir === undefined) delete process.env.COORD_STATE_DIR; else process.env.COORD_STATE_DIR = keepDir;
+        if (keepTickets === undefined) delete process.env.TCK_BINDINGS_DIR; else process.env.TCK_BINDINGS_DIR = keepTickets;
+      }
+    } finally {
+      fs.rmSync(mroot, { recursive: true, force: true });
+    }
+  }
   {
     let board = { implementing: [{ key: 'TCK-1', work_status: 'implementing' }] };
     let reads = 0;
@@ -1378,6 +1830,26 @@ async function selftest() {
     eq("readers: then by the Chief's session id, looked up once and kept", [calls.splice(0).map((c) => c[1]), listed], [['/api/mcp/coordination/inbox?session=chief-sid-1&limit=1', '/api/mcp/coordination/inbox?session=chief-sid-1&limit=1'], 2]);
     eq('readers: a reply with no pause is no pause', [await pauseReader(async () => ({ messages: [] }), () => 's')(), await pauseReader(async () => ({ pause: 'x' }), () => 's')()], [null, null]);
     eq('readers: the sessions list', [await sessionsReader(fakeCall)(), calls.splice(0)], [[{ session_id: 's1' }], [['GET', SESSIONS_PATH]]]);
+    {
+      // Whose inbox answered: the session of the tick's one read, not of a lookup made later; on the old routes, the one in the path.
+      const seen = [];
+      let sid = 'chief-pid-42';
+      let gone = false;
+      const r = watchReads(async (m, p) => { if (gone && p.includes('/watch?')) throw new Error('GET x -> HTTP 404'); return { inbox: { pause: {} }, requests: {} }; }, () => sid, 'Shop');
+      seen.push(r.inboxOf());
+      await r.call('GET', REQUESTS_PATH);
+      sid = 'chief-sid';
+      await r.call('GET', '/api/mcp/coordination/inbox?session=chief-sid&limit=1');
+      seen.push(r.inboxOf());
+      r.newTick();
+      await r.call('GET', '/api/mcp/coordination/inbox?session=chief-sid&limit=1');
+      seen.push(r.inboxOf());
+      gone = true;
+      r.newTick();
+      await r.call('GET', '/api/mcp/coordination/inbox?session=old%20route&limit=1');
+      seen.push(r.inboxOf());
+      eq('readers: whose inbox answered', seen, [null, 'chief-pid-42', 'chief-sid', 'old route']);
+    }
     eq('readers: the real watcher uses these readers', [code.includes('const chiefSession = chiefSessionOf(args.chiefPid, io.agents);') && code.includes('pause: pauseReader(reads.call, chiefSession),'), code.includes('sessions: sessionsReader(reads.call),')], [true, true]);
   }
   // TCK-1907 (INC-5 round 2): the real calls, with fetch and the agents list injected. Every list GET names the Chief's
