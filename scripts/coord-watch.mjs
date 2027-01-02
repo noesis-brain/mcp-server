@@ -858,6 +858,50 @@ export function watchedBranch(repo, space, loaded = loadProfiles()) {
   return kind === 'plain' ? defaultBranch(repo) : { branch: 'main', remote: true };
 }
 
+/** A refused call, with the code and the details of the server's answer (TCK-2193: what a refused message must not hide). */
+async function httpError(text, res) {
+  const e = new Error(text);
+  try {
+    const body = await res.json();
+    if (body && typeof body.error_code === 'string') e.code = body.error_code;
+    if (body && body.details && typeof body.details === 'object') e.details = body.details;
+  } catch { /* no JSON: the status says enough */ }
+  return e;
+}
+
+/**
+ * Sends the owner a message in the Chief's own chat with the owner (TCK-2193), which also gives the notification of the
+ * messenger: `{ sent: true, chat }`, or `{ sent: false, why }`. It looks first: a refused send would mark the owner's unread
+ * messages as read, and the Chief would never see them. When messages wait there, nothing is sent. A message that arrives
+ * between the look and the send is refused with its text (NEW_MESSAGES), so the text goes into `why`.
+ */
+export const ownerTeller = (call, sessionOf) => async (text) => {
+  // Only a code of the server is a word: a time-out of fetch has the number 23.
+  const reason = (e) => (e && typeof e.code === 'string' && e.code ? e.code : String((e && e.message) || e).slice(0, 200));
+  const failed = (e) => ({ sent: false, why: reason(e) });
+  let chat;
+  const session = sessionOf();
+  try {
+    const { chats } = await call('GET', `/api/mcp/coordination/chats?session=${encodeURIComponent(session)}`);
+    chat = (Array.isArray(chats) ? chats : []).find((c) => c && c.kind === 'direct' && Number.isInteger(c.id));
+  } catch (e) {
+    return failed(e);
+  }
+  if (!chat) return { sent: false, why: 'the Chief has no chat with the owner' };
+  if (chat.unread > 0) return { sent: false, why: `${count(chat.unread, 'message')} of the owner wait${chat.unread === 1 ? 's' : ''} unread in chat ${chat.id}` };
+  try {
+    await call('POST', `/api/mcp/coordination/chats/${chat.id}/messages`, { session_id: session, body: text });
+    return { sent: true, chat: chat.id };
+  } catch (e) {
+    const news = e && e.code === 'NEW_MESSAGES' && e.details && Array.isArray(e.details.messages) ? e.details.messages : [];
+    // With no answer at all, the server may have stored it. It is never sent again from here.
+    if (!news.length) return /HTTP \d/.test(String(e && e.message)) ? failed(e) : { sent: false, why: `no answer to the message: ${reason(e)}. It may have arrived: look in chat ${chat.id} first` };
+    // Whole, because the server counts them as read now: nobody is woken for them again.
+    const lines = news.map((m) => `#${m && m.id} from ${m && m.from}${m && m.reply && m.reply.body ? ` (a reply to "${String(m.reply.body).replace(/\s+/g, ' ')}")` : ''}: "${String((m && m.body) || '').replace(/\s+/g, ' ')}"${m && Array.isArray(m.files) && m.files.length ? ` (with ${count(m.files.length, 'file')}: read chat ${chat.id})` : ''}`);
+    return { sent: false, why: `new messages came in chat ${chat.id}, and they count as read now, so read them here: ${lines.join(' ')}${e.details.more === true ? ' (more wait in that chat)' : ''}` };
+  }
+};
+
 async function realDeps(args, cfg, io = { fetch: (...a) => fetch(...a), agents: () => agentsList() }) {
   const base = watchedBranch(args.repo, args.space);
   // TCK-1907: every list the watcher reads is of the Chief's space ("default" for a Chief that names none). `io` lets
@@ -870,7 +914,7 @@ async function realDeps(args, cfg, io = { fetch: (...a) => fetch(...a), agents: 
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(20_000),
     });
-    if (!res.ok) throw new Error(`${method} ${p} -> HTTP ${res.status}`);
+    if (!res.ok) throw await httpError(`${method} ${p} -> HTTP ${res.status}`, res);
     return res.json();
   };
   const dir = path.join(os.homedir(), '.claude', 'coord');
@@ -911,6 +955,7 @@ async function realDeps(args, cfg, io = { fetch: (...a) => fetch(...a), agents: 
     hasTicket: (sid) => ['.json', '.chief.json'].some((end) => fs.existsSync(path.join(process.env.TCK_BINDINGS_DIR || path.join(os.homedir(), '.claude', 'tck-bindings'), `${String(sid).replace(/[^A-Za-z0-9_-]/g, '')}${end}`))),
     notes: (sid) => readSaved(path.join(process.env.COORD_STATE_DIR || path.join(os.homedir(), '.claude', 'coord-inbox'), `${sid.replace(/[^A-Za-z0-9_-]/g, '')}.json`)),
     pcId: machineId(),
+    tellOwner: args.dryRun ? async (text) => (console.error(`[dry-run] would tell the owner: ${text}`), { sent: false, why: 'dry run' }) : ownerTeller(call, chiefSession),
     // TCK-2065: the unread messages that wake this Chief (no time window), and its key in the saved chat state.
     chat: chatReader(reads.call, chiefSession),
     chatKey: chatKey(args.name),
@@ -981,6 +1026,18 @@ export function parseArgs(argv) {
 const stamp = () => new Date().toISOString().slice(11, 19) + 'Z';
 const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 
+/** Tells the owner, and says for the Chief whether it arrived. Never throws. */
+export async function tellNews(deps, text) {
+  let r;
+  try {
+    r = deps.tellOwner ? await deps.tellOwner(text) : { sent: false, why: 'this watcher cannot send messages' };
+  } catch (e) {
+    r = { sent: false, why: String((e && e.message) || e) };
+  }
+  if (r && r.sent) return `the owner was told this in chat ${r.chat}`;
+  return `the owner was NOT told (${(r && r.why) || 'unknown'}): tell the owner now with PushNotification and in your report: ${text.replace(/\s*\n\s*/g, ' ')}`;
+}
+
 /**
  * `--wake`: watch until something changes, then print one line that names it and exit 0. The lines that are not the
  * answer (the start, a failed scan) go to stderr, so the Chief reads the change as the last line of the output.
@@ -1021,7 +1078,10 @@ export async function watch(args, deps, io = { alive, now: () => Date.now(), sle
     }
     if (r.scan && r.scan.error) io.log(`${stamp()} scan failed, kept the old baseline: ${r.scan.error}`);
     if (r.changes) {
-      io.out(`CHANGE: ${r.changes.join('; ')}`);
+      // TCK-2193: the owner hears it from here, before the Chief is woken: a Chief's turn can fail or take long. What was
+      // told is saved above, so a watcher that ends in this moment never tells it twice.
+      const told = r.stopped ? await tellNews(deps, pauseNews(r.stopped.rows, r.stopped.minutes)) : null;
+      io.out(`CHANGE: ${[...r.changes, ...(told ? [told] : [])].join('; ')}`);
       return 0;
     }
     if (args.once && r.scan) return 0;
@@ -1734,6 +1794,61 @@ async function selftest() {
     const tk5 = { ticks: 1, last: [], pauseId: 11, paused: true };
     eq('pause end: and after 5 minutes', (await tick({ ...pd, now: () => SINCE + 5 * MIN }, tk5, 1000)).changes, ['sessions still work 5 minutes after the pause (unread: b; stopped: a)']);
 
+    // The message to the owner (TCK-2193): it looks first, and it never hides what the owner wrote.
+    const route = [];
+    const teller = (answers) => ownerTeller(async (method, p, body) => { route.push([method, p, body]); const a = answers[method]; if (a instanceof Error) throw a; return a; }, () => 'chief 1');
+    const refusal = (code, details) => Object.assign(new Error('POST x -> HTTP 409'), code ? { code, details } : {});
+    const chats = (direct) => ({ me: {}, people: [], chats: [{ id: 1, kind: 'group', unread: 3 }, direct, { id: 9, kind: 'direct', unread: 0 }] });
+    eq('owner: sent into the direct chat, with the Chief\'s session', [await teller({ GET: chats({ id: 7, kind: 'direct', unread: 0 }), POST: { message: { id: 1 } } })('Hello.'), route.splice(0)],
+      [{ sent: true, chat: 7 }, [['GET', '/api/mcp/coordination/chats?session=chief%201', undefined], ['POST', '/api/mcp/coordination/chats/7/messages', { session_id: 'chief 1', body: 'Hello.' }]]]);
+    eq('owner: unread messages of the owner: nothing is sent, so they stay unread', [await teller({ GET: chats({ id: 7, kind: 'direct', unread: 1 }), POST: {} })('x'), await teller({ GET: chats({ id: 7, kind: 'direct', unread: 2 }), POST: {} })('x'), route.splice(0).map((r) => r[0])],
+      [{ sent: false, why: '1 message of the owner waits unread in chat 7' }, { sent: false, why: '2 messages of the owner wait unread in chat 7' }, ['GET', 'GET']]);
+    const long = `${'x'.repeat(3900)} the end`;
+    const late = await teller({ GET: chats({ id: 7, kind: 'direct', unread: 0 }), POST: refusal('NEW_MESSAGES', { messages: [{ id: 31, from: 'Alex', body: 'Stop\n the tests,  please', reply: { id: 30, body: 'Shall I\n stop b?' } }, { id: 32, from: 'Alex', body: long, files: [{ id: 1 }] }], more: true }) })('x');
+    eq('owner: a message that came in between is read now, so its whole text is in the answer, with its files and whether more wait', [late.sent, late.why],
+      [false, `new messages came in chat 7, and they count as read now, so read them here: #31 from Alex (a reply to "Shall I stop b?"): "Stop the tests, please" #32 from Alex: "${long}" (with 1 file: read chat 7) (more wait in that chat)`]);
+    {
+      // A real time-out of fetch: its code is a number, not a word of the server.
+      const awake = setTimeout(() => null, 30_000); // the timer of AbortSignal alone does not keep the process
+      const timeOut = await new Promise((done) => { const sig = AbortSignal.timeout(1); sig.addEventListener('abort', () => done(sig.reason)); });
+      clearTimeout(awake);
+      const cases = [
+        [{ GET: refusal('CHIEF_NAME_NEEDED') }, 'CHIEF_NAME_NEEDED', 0], [{ GET: new Error('fetch failed') }, 'fetch failed', 0], [{ GET: timeOut }, timeOut.message, 0],
+        [{ GET: { chats: [] } }, 'the Chief has no chat with the owner', 0], [{ GET: {} }, 'the Chief has no chat with the owner', 0],
+        [{ GET: chats(null), POST: refusal('CHANNEL_BUSY') }, 'CHANNEL_BUSY', 1], [{ GET: chats(null), POST: new Error('POST x -> HTTP 500') }, 'POST x -> HTTP 500', 1],
+        [{ GET: chats(null), POST: refusal('NEW_MESSAGES', { messages: [] }) }, 'NEW_MESSAGES', 1],
+        [{ GET: chats(null), POST: timeOut }, `no answer to the message: ${timeOut.message}. It may have arrived: look in chat 9 first`, 1],
+      ];
+      route.splice(0);
+      const got = [];
+      for (const [answers] of cases) {
+        const r = await teller(answers)('x');
+        got.push([r.sent, r.why, route.splice(0).filter(([m]) => m === 'POST').length]);
+      }
+      eq('owner: every other failure says why, and the message goes out at most once', [timeOut.code, got], [23, cases.map(([, why, posts]) => [false, why, posts])]);
+    }
+    eq('owner: what the Chief reads when the message did not arrive: why, what to do, and the whole text', [
+      await tellNews({ tellOwner: async () => ({ sent: false, why: 'CHANNEL_BUSY' }) }, 'Pause: a.\nb.'), await tellNews({ tellOwner: async () => { throw new Error('boom'); } }, 't'), await tellNews({}, 't'), await tellNews({ tellOwner: async () => null }, 't'), await tellNews({ tellOwner: async () => ({ sent: true, chat: 3 }) }, 't'),
+    ], ['the owner was NOT told (CHANNEL_BUSY): tell the owner now with PushNotification and in your report: Pause: a. b.', 'the owner was NOT told (boom): tell the owner now with PushNotification and in your report: t', 'the owner was NOT told (this watcher cannot send messages): tell the owner now with PushNotification and in your report: t', 'the owner was NOT told (unknown): tell the owner now with PushNotification and in your report: t', 'the owner was told this in chat 3']);
+    {
+      // Through the real watcher's own calls: the server's refusal keeps its code and its details.
+      const answers = [[200, { chats: [{ id: 4, kind: 'direct', unread: 0 }] }], [409, { error: 'no', error_code: 'NEW_MESSAGES', details: { messages: [{ id: 5, from: 'Alex', body: 'wait' }] } }], [502, null]];
+      const sent = [];
+      const fakeFetch = async (url, init) => { const [status, body] = answers.shift(); sent.push([init.method, new URL(url).pathname]); return { ok: status < 400, status, json: async () => { if (body === null) throw new Error('no JSON'); return body; } }; };
+      const io = { fetch: fakeFetch, agents: () => [{ pid: 42, sessionId: 'c' }] };
+      const d = await realDeps(parseArgs(['--chief-pid', '42']), { baseUrl: 'http://x', token: 't' }, io);
+      eq('owner: the real watcher sends it, and keeps the code and the details of a refusal', [(await d.tellOwner('x')).why, (await d.tellOwner('x')).why, sent], ['new messages came in chat 4, and they count as read now, so read them here: #5 from Alex: "wait"', 'GET /api/mcp/coordination/chats?session=c -> HTTP 502', [['GET', '/api/mcp/coordination/chats'], ['POST', '/api/mcp/coordination/chats/4/messages'], ['GET', '/api/mcp/coordination/chats']]]);
+      const keepErr = console.error;
+      console.error = () => null;
+      try {
+        answers.push([200, { chats: [{ id: 4, kind: 'direct', unread: 0 }] }], [200, {}]);
+        const dry = await realDeps(parseArgs(['--chief-pid', '42', '--dry-run']), { baseUrl: 'http://x', token: 't' }, io);
+        eq('owner: a dry run sends nothing', [(await dry.tellOwner('x')).sent, sent.length], [false, 3]);
+      } finally {
+        console.error = keepErr;
+      }
+    }
+
     eq('marks: a file per space; the default space has one name', [marksFile(undefined), marksFile(' Default '), marksFile('Shop'), marksFile('my space/x*')].map((f) => path.basename(f)), ['watch-marks-default.json', 'watch-marks-default.json', 'watch-marks-shop.json', 'watch-marks-my%20space%2Fx_.json']);
     const mroot = fs.mkdtempSync(path.join(os.tmpdir(), 'coord-watch-marks-'));
     try {
@@ -1748,9 +1863,17 @@ async function selftest() {
       eq('marks: a new watcher does not say "5 minutes" again, and the marks are saved', [said, JSON.parse(fs.readFileSync(file, 'utf8')).pauseTold], [['GONE: the Chief (pid 42) has ended'], { id: 11, at: 5, all: false }]);
       fs.rmSync(file);
       said.length = 0;
-      await watch({ chiefPid: 42, interval: 300 }, { ...deps, ...pd, heartbeat: async () => null, openRequests: async () => [], answeredDecisions: async () => [], now: () => SINCE + 7 * MIN },
+      const order = [];
+      const tellOwner = async (text) => { order.push(['told', text, fs.existsSync(file) && JSON.parse(fs.readFileSync(file, 'utf8')).pauseTold.at]); return { sent: true, chat: 12 }; };
+      await watch({ chiefPid: 42, interval: 300 }, { ...deps, ...pd, tellOwner, heartbeat: async () => null, openRequests: async () => [], answeredDecisions: async () => [], now: () => SINCE + 7 * MIN },
         { alive: () => true, now: () => 0, sleep: async () => null, save: () => null, read: () => ({ last: fingerprint(scanResult), requests: [], answered: [], pauseId: 11, paused: true, running: ['a', 'b'], waits: [] }), log: () => null, out: (l) => said.push(l), marks: file });
-      eq('marks: what the Chief is woken for is saved before the watcher ends', [said, JSON.parse(fs.readFileSync(file, 'utf8')).pauseTold], [['CHANGE: sessions still work 5 minutes after the pause (unread: b; stopped: a)'], { id: 11, at: 5, all: false }]);
+      eq('marks: what the Chief is woken for is saved before the watcher ends', [said, JSON.parse(fs.readFileSync(file, 'utf8')).pauseTold], [['CHANGE: sessions still work 5 minutes after the pause (unread: b; stopped: a); the owner was told this in chat 12'], { id: 11, at: 5, all: false }]);
+      eq('owner: the message goes out once, after the marks are saved, with the names', order, [['told', 'Pause: after 5 minutes, 1 session still works.\nIn a long step, the pause is not read yet: b.', 5]]);
+      // No other change sends the owner a message.
+      order.length = 0;
+      await watch({ chiefPid: 42, interval: 300 }, { ...deps, tellOwner, heartbeat: async () => null, openRequests: async () => [{ id: 77, route: 'chief', status: 'open' }], answeredDecisions: async () => [] },
+        { alive: () => true, now: () => 0, sleep: async () => null, save: () => null, read: () => ({ last: fingerprint(scanResult), requests: [], answered: [] }), log: () => null, out: () => null, marks: '' });
+      eq('owner: another change tells the owner nothing', order, []);
       // The real watcher's readers: this computer's sessions, and the ticket hook's note of one.
       const stateDir = path.join(mroot, 'inbox');
       fs.mkdirSync(stateDir);
