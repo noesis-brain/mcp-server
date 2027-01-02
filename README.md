@@ -261,10 +261,20 @@ in those repositories only:
   lock file of this Chief, and a script of the Chief's own that starts the watcher again and again. The hook never
   judges a factory (`--factory`) or a Chief that reported `gone`, and when it cannot tell, the turn ends.
   `CHIEF_WATCH_CHECK=off` switches this check off.
-- **A question that nobody answers (off by default).** A question of a bound session waits up to 59 minutes for the Chief
-  of Staff or for you. Then the normal dialog opens in the terminal, and the session waits on. With
-  `"goOnAfterMinutes": 59` in the switch file, the hook takes the recommended option in place of that dialog, but only
-  when all of these are true:
+- **A question stays on the Chief of Staff page for 24 hours.** A question or a plan of a session that has a ticket waits
+  there for the Chief of Staff or for you. So does a question, but not a plan, of a session whose ticket is closed. After 24 hours, or when the hook cannot reach
+  Noesis for 10 minutes, the normal dialog opens in the terminal, and the page says why. After your computer has slept,
+  the same question waits on the page again. A session that never had a ticket shows its dialog in the terminal at once. One
+  exception is the `Ticket` question at a plan approval or a commit ("Which ticket?"), which waits on the page too.
+  The time is in the hook entry of `~/.claude/settings.json` (`--hold 86400` and `"timeout": 86400`), and `noesis-mcp setup`
+  writes both. With an entry from before 2.59.0, a question waits 59 minutes, as before.
+- **A question in plain text is asked again in the right way.** A question that stands only in a reply reaches nobody but
+  the person at that terminal. So when a session that has or had a ticket ends its turn with such a question to you, the
+  hook stops that end once and tells the session to use the question dialog. It does nothing while you talk with the
+  session (your last message is younger than 10 minutes), during a pause, and for a Chief of Staff. The hook finds
+  a question mark at the end of a reply in every language, and other ways to ask only in English. `PLAIN_ASK_CHECK=off` switches this check off.
+- **A question that nobody answers (off by default).** With `"goOnAfterMinutes": 59` in the switch file, the hook takes the
+  recommended option of a question that waited 59 minutes without an answer, but only when all of these are true:
   - each question of the call ends with this sentence, word for word: "Without an answer in 59 minutes, I go on with the
     recommended option.";
   - each question has exactly one option whose label ends with "(Recommended)";
@@ -272,7 +282,9 @@ in those repositories only:
     no text uses a script other than Latin, because the hook's word list is English;
   - the header is not `Ship`, `Ticket`, `Close` or `Waiting`, and the server does not call the question yours alone;
   - you are not in a talk with the session, no pause stands, and the server says that nobody had answered;
-  - the server still holds the question when the time ends. After the computer has slept, the dialog opens instead.
+  - the question waited those 59 minutes without a break. After the computer has slept, they start again.
+
+  Otherwise the question waits on, as without the setting.
 
   The word list is a second protection, and it cannot know every way to say a thing. The first protection is the sentence:
   a session should add it only to a question about look, wording, order or scope.
@@ -379,6 +391,24 @@ The server has more than 100 MCP tools. These are the main ones, grouped by doma
 - `backlog_finish_refinement` — finish a note-refining ticket: store the summary and the changed sections, and ship it
 
 The `/noesis-ticket` skill drives them: start a ticket, `link` the session you are already in, set the status, refine, reset, or list. It also holds the procedure for new work in a bound session. A Shipped, Merged or Dropped ticket never moves (`TICKET_CLOSED`), and closing a ticket releases its binding.
+
+### The Chief of Staff follows a pause to its end, and closes finished sessions (2.59.0)
+
+Run `noesis-mcp setup` again after the update, and restart your running sessions: the hook, its entry in `settings.json` and
+the skill `/noesis-chief` changed.
+
+- **Pause all.** The watcher of the Chief of Staff (`coord-watch.mjs`) sends you a message in the Chiefs messenger when
+  every session with a ticket has stopped. When some still work 5 and 60 minutes after the pause, it names them and says
+  what each one does. A session with no ticket gets no pause: when one works on this computer, the message names it. When
+  the message cannot be sent, the Chief tells you in another way.
+- **Finished sessions.** The watcher checks by itself which sessions can close: after a ticket is closed, and every 15
+  minutes. The Chief reads the last reply of a Shipped session and closes it without asking you. Closing works on a Mac
+  with iTerm2. On other computers, the Chief names the session, and you close it. It tells you about a
+  finished session that still waits for you, with the reason. It never closes a session without a ticket.
+- **Questions** wait on the Chief of Staff page for 24 hours, not for 59 minutes, also after the computer has slept and after
+  the session's ticket was closed. The page needs a Noesis server of 2027-01-02 or later for the new reasons. With an older
+  server, a question that was lost in a sleep opens in the terminal, as before.
+- **A question in plain text** at the end of a turn is asked again with the question dialog. `PLAIN_ASK_CHECK=off` switches it off.
 
 ### Fewer requests to the server (2.58.0)
 

@@ -289,11 +289,14 @@ export function rulesFor(scan, done = []) {
           push(c, `close-tabs:${tag}`, { type: 'close-tabs', ids, tickets });
         } else if (!e.self) {
           if (e.askable === true) push(c, 'ask-close', { type: 'ask-close', to_session: c.a, name: e.name || null, ticket: isTicket(e.ticket) ? e.ticket : null });
-          else if (e.verdict === 'yes') push(c, 'ready', { type: 'note', text: `${e.name || c.a.slice(0, 8)} (${e.ticket || 'no ticket'}) can close: read its last reply, then close it (Closing finished sessions)` });
+          else if (e.verdict === 'yes') push(c, 'ready', { type: 'note', text: e.status === 'shipped'
+            ? `${e.name || c.a.slice(0, 8)} (${e.ticket}) can close: read its last reply, then close it (Closing finished sessions)`
+            // TCK-2158: only a Shipped one is closed without the owner.
+            : `${e.name || c.a.slice(0, 8)} (${e.ticket || 'no ticket'}${e.status ? `, ${e.status}` : ''}) can close: name it under Ready to close, the owner decides` });
           else if (['shipped', 'merged', 'dropped'].includes(e.status) && e.state === 'idle') {
             // TCK-2193: a finished session that waits for something. The key holds the reason, so a new reason is a new note.
             const why = (Array.isArray(e.reasons) ? e.reasons : []).find((r) => r && (r.code === 'asks-owner' || r.code === 'answer-no'));
-            if (why) push(c, `waits:${String(why.text).replace(/[^\p{L}\p{N}]+/gu, '-').slice(0, 120)}`, { type: 'note', text: `${e.name || c.a.slice(0, 8)} (${e.ticket}) is finished and stays open: ${why.text}. Tell the owner, with your recommendation, or answer it when you may` });
+            if (why) push(c, `waits:${String(why.text).replace(/[^\p{L}\p{N}]+/gu, '-').slice(0, 120)}`, { type: 'note', text: `${e.name || c.a.slice(0, 8)} (${e.ticket}) is finished and stays open: ${why.text} (Closing finished sessions)` });
           }
         }
         break;
@@ -516,7 +519,7 @@ function selftest() {
   const sx = (n) => `11111111-aaaa-4bbb-8ccc-00000000000${n}`;
   const c20 = [
     { kind: 'C20', severity: 'low', a: sx(1), b: '', detail: 'alpha', evidence: { verdict: 'no', askable: true, self: false, name: 'alpha', ticket: 'TCK-1' } },
-    { kind: 'C20', severity: 'low', a: sx(2), b: '', detail: 'zeta', evidence: { verdict: 'yes', askable: false, self: false, name: 'zeta', ticket: 'TCK-2' } },
+    { kind: 'C20', severity: 'low', a: sx(2), b: '', detail: 'zeta', evidence: { verdict: 'yes', askable: false, self: false, name: 'zeta', ticket: 'TCK-2', status: 'shipped' } },
     { kind: 'C20', severity: 'low', a: sx(3), b: '', detail: 'chief', evidence: { verdict: 'yes', askable: true, self: true, name: 'chief', ticket: null } },
     { kind: 'C20', severity: 'low', a: sx(4), b: '', detail: 'busy', evidence: { verdict: 'no', askable: false, self: false } },
     { kind: 'C20', severity: 'low', a: sx(5), b: '', detail: 'loose', evidence: { verdict: 'maybe', askable: 'true', self: false } },
@@ -528,10 +531,15 @@ function selftest() {
   ]);
   const ofType = (t) => r20.find((a) => a.type === t);
   eq('rules C20: the ask names its session, and the note says how to close it', [ofType('ask-close').to_session, ofType('ask-close').name, ofType('ask-close').ticket, ofType('note').text], [sx(1), 'alpha', 'TCK-1', 'zeta (TCK-2) can close: read its last reply, then close it (Closing finished sessions)']);
+  const canClose = (status) => rulesFor({ conflicts: [{ kind: 'C20', severity: 'low', a: sx(8), b: '', detail: 'd', evidence: { verdict: 'yes', askable: false, self: false, name: 'psi', ticket: 'TCK-8', status, state: 'idle', reasons: [] } }] }).map((a) => a.text);
+  eq('rules C20: only a Shipped session is closed without the owner; a Merged or Dropped one is named', ['shipped', 'merged', 'dropped', undefined].map(canClose), [
+    ['psi (TCK-8) can close: read its last reply, then close it (Closing finished sessions)'], ['psi (TCK-8, merged) can close: name it under Ready to close, the owner decides'],
+    ['psi (TCK-8, dropped) can close: name it under Ready to close, the owner decides'], ['psi (TCK-8) can close: name it under Ready to close, the owner decides'],
+  ]);
   // TCK-2193: a finished session that waits for something is named with its reason, once for each reason.
   const fin = (over, reasons) => rulesFor({ conflicts: [{ kind: 'C20', severity: 'low', a: sx(7), b: '', detail: 'd', evidence: { verdict: 'no', askable: false, self: false, name: 'omega', ticket: 'TCK-7', status: 'shipped', state: 'idle', reasons, ...over } }] });
   const said = [{ code: 'uncommitted', text: '2 files' }, { code: 'answer-no', text: 'the session said no: the owner runs npm-remove.sh all' }];
-  eq('rules C20: a finished session that said no is a note with its reason, and a key of its own', fin({}, said).map((a) => [a.type, a.key, a.text]), [['note', `C20|${sx(7)}||waits:the-session-said-no-the-owner-runs-npm-remove-sh-all`, 'omega (TCK-7) is finished and stays open: the session said no: the owner runs npm-remove.sh all. Tell the owner, with your recommendation, or answer it when you may']]);
+  eq('rules C20: a finished session that said no is a note with its reason, and a key of its own', fin({}, said).map((a) => [a.type, a.key, a.text]), [['note', `C20|${sx(7)}||waits:the-session-said-no-the-owner-runs-npm-remove-sh-all`, 'omega (TCK-7) is finished and stays open: the session said no: the owner runs npm-remove.sh all (Closing finished sessions)']]);
   eq('rules C20: a question in its last reply too; not for an open ticket, a working session, the Chief, or another reason', [fin({}, [{ code: 'asks-owner', text: 'its last reply asks you: "go?"' }]).length, fin({ status: 'merged' }, said).length, fin({ status: 'dropped' }, said).length, fin({ status: 'iterating' }, said).length, fin({ state: 'busy' }, said).length, fin({ self: true }, said).length, fin({}, [said[0]]).length, fin({}, undefined).length], [1, 1, 1, 0, 0, 0, 0, 0]);
   const tabDecide = ofType('decide');
   eq('rules C20: the tab cleanup is a reviewed judgment (reversible, not shared, the owner sees it), with its tickets in number order', [tabDecide.category, tabDecide.rubric, tabDecide.ticket, tabDecide.evidence, ofType('close-tabs').ids, ofType('close-tabs').tickets], ['cleanup', TAB_CLEANUP, 'TCK-9', ['TCK-9', 'TCK-12'], [5, 9], ['TCK-9', 'TCK-12']]);

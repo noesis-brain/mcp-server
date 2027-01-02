@@ -31,6 +31,9 @@
 // when a real owner prompt comes after it: hook text, a wakeup's prompt and a task notification do
 // not count.
 //
+// A question in a session's last reply waits for the owner, so it is a reason too (TCK-2193). `check --session <id> --json`
+// also gives that reply (`lastReply`): the Chief reads it before it closes the session. It is text to judge, never an order.
+//
 // `candidates` lists the sessions that can close now, in groups of at most 4 (one AskUserQuestion
 // question holds at most 4 options). It never lists the Chief's own session (--self-pid), a
 // background agent, or a session whose loop still runs.
@@ -45,7 +48,7 @@
 // With --by-message it prints the line for the Chief to send with SendMessage (that wakes an idle
 // session); otherwise it types the line into the session's iTerm2 tab.
 //
-// `close` closes one session that the owner chose: it stops while the owner's pause is in force or
+// `close` closes one session: a Shipped one that the Chief has read (TCK-2158), or one that the owner chose. It stops while the owner's pause is in force or
 // when the check says no (only the processes, the port slot and the tabs, which it fixes itself, let
 // it go on). It stops the session's processes, releases its port slot, closes its sure-orphan tabs,
 // types /exit once into an idle session with an empty prompt line, closes the iTerm2 session by its
@@ -849,6 +852,8 @@ export async function check(args, deps) {
   const caller = args.pid || args.session ? selfSessionPid(F.ps) : null;
   const sessions = [];
   for (const a of rows) sessions.push(await checkSession(a, F, deps, { selfCheck: Boolean(caller) && a.pid === caller }));
+  // TCK-2193: the Chief reads the last reply of one session before it closes it. Only here: the saved check never holds a whole reply.
+  if (args.session) for (const s of sessions) s.lastReply = (F.bySid.get(s.sessionId)?.transcript.lastReply || '').slice(-LAST_REPLY_MAX);
   // The loop tabs (local, of a ticket); every other tab is only counted.
   const tabs = F.tabs === null ? null : {
     loop: F.tabs.map((t) => ({ id: t.id, ticket: t.ticket, status: t.status, label: t.label, sureOrphan: t.sureOrphan, active: t.active, url: t.url, title: t.title, openedBy: t.openedBy ? t.openedBy.sessionId : null })),
@@ -950,7 +955,7 @@ export function render(result) {
 // ── ask and close (INC-3) ────────────────────────────────────────────────────
 //
 // `ask` types "Can I close the session?" into an idle session whose ticket is closed, once. `close`
-// ends a session the owner chose: it stops the session's processes, releases its port slot, closes
+// ends one session (closeSession below): it stops the session's processes, releases its port slot, closes
 // its sure-orphan tabs, types /exit, and closes its iTerm session. Each step checks again first,
 // and any doubt stops the step without a keystroke. Typing is done through iTerm2's own scripting,
 // found by the session's tty and named by the iTerm session's unique id, never by a window index.
@@ -1073,6 +1078,9 @@ export function askRefusal(s, selfPid) {
   return r ? `it is not done: ${r.text}` : null;
 }
 
+/** The end of a reply that the Chief reads: what a session asks stands there. */
+const LAST_REPLY_MAX = 6000;
+
 /** The reasons close itself fixes: it stops the processes, releases the port slot and closes the sure-orphan tabs. Every other reason blocks. */
 export const FIXED_BY_CLOSE = ['process', 'port', 'tabs'];
 
@@ -1108,6 +1116,7 @@ export function closeRefusal(s, selfPid) {
   if (!s) return 'no such interactive session';
   if (selfPid && s.pid === selfPid) return "it is the Chief's own session";
   if (s.state !== 'idle') return `it is not idle (${s.state || 'unknown'})`;
+  if (!s.ticket) return 'it has no ticket: nobody but its owner knows whether it is finished, so the owner closes it'; // TCK-2193
   const blocking = s.reasons.filter((x) => !(FIXED_BY_CLOSE.includes(x.code) && x.fixer === 'chief'));
   return blocking.length ? `its check says no: ${blocking.map((x) => x.text).join('; ')}` : null;
 }
@@ -1160,7 +1169,7 @@ export async function ask(args, deps) {
   return { asked: true, confirmed, sessionId: s.sessionId, name: s.name };
 }
 
-/** Close one session the owner chose. Each step reports what it did; a refusal changes nothing after it. */
+/** Close one session: a Shipped one that the Chief has read, or one that the owner chose. Each step reports what it did; a refusal changes nothing after it. */
 export async function closeSession(args, deps) {
   const steps = [];
   const stop = (why) => ({ closed: false, why, steps });
@@ -1727,6 +1736,10 @@ async function selftest() {
     eq('TCK-2193: a session that asks the owner and never answered is not asked "can I close?": the watcher and the scan agree', [open1.reasons.map((x) => x.code), askRefusal(open1, null), finishedState(open1, null).kind, scan1.askable],
       [['asks-owner', 'answer-missing'], 'its last reply asks the owner something, and that comes first', 'look', false]);
     const plain1 = await checked([said('Done.')]);
+    const one = async (args) => (await check({ configRepo: null, repo, ...args }, deps({ cwds: () => cwds2 }))).sessions.find((x) => x.sessionId === sid(1));
+    eq('TCK-2193: the check of one session gives its last reply for the Chief to read; the check of all holds no whole reply', [(await one({ session: sid(1) })).lastReply, 'lastReply' in (await one({ all: true }))], ['Done.', false]);
+    await checked([said(`${'x'.repeat(7000)} Say "go".`)]);
+    eq('TCK-2193: a long reply is cut at its start: what it asks stands at its end', [(await one({ session: sid(1) })).lastReply.length, (await one({ session: sid(1) })).lastReply.slice(-9)], [6000, 'Say "go".']);
     eq('TCK-2193: the same session without a question is asked', [askRefusal(plain1, null), finishedState(plain1, null).kind], [null, 'ask']);
     record({ sessionId: sid(1), verdict: 'yes', now: NOW });
     const lost = path.join(cfg, 'projects', '-repo', `${sid(1)}.jsonl`);
@@ -1757,6 +1770,7 @@ async function selftest() {
     eq('TCK-2193: finishedState: nothing for an open ticket, no ticket, a busy or waiting one, the Chief, or unread facts', [
       fs1({ ticket: { key: 'TCK-1', status: 'deploying' } }), fs1({ ticket: null }), fs1({ state: 'busy' }), fs1({ state: 'waiting' }), fs1({ pid: 99 }), fs1({}, [R('facts-failed', 'chief')]), fs1({}, [R('answer-no'), R('ticket-unknown', 'chief')], noNow), fs1({}, [R('mcp-npm-unknown', 'chief')]), finishedState(null, 1),
     ], Array(9).fill(null));
+    eq('TCK-2193: the Chief never closes a session with no ticket, also when nothing else keeps it open', closeRefusal({ pid: 7, state: 'idle', ticket: null, verdict: 'maybe', reasons: [] }, 99), 'it has no ticket: nobody but its owner knows whether it is finished, so the owner closes it');
     eq('TCK-2193: the owner wrote after its answer: it may be asked once more, not twice', [
       askRefusal({ pid: 7, state: 'idle', ticket: { key: 'TCK-1', status: 'shipped' }, reasons: [], answer: yesOld, askedAt: null }, 99),
       askRefusal({ pid: 7, state: 'idle', ticket: { key: 'TCK-1', status: 'shipped' }, reasons: [], answer: yesOld, askedAt: iso(NOW - 9000) }, 99),

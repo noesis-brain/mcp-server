@@ -22,7 +22,7 @@ These are the conditions that come up when several Claude Code sessions build ti
 | C17 | A session waits, is idle, is paused, stopped at a usage limit, or is gone | Show its state. Mark a dead session of this computer as gone (`coord-close.mjs gone`), and order the queue around it. | Stopping a session |
 | C18 | The shared settings of Claude Code changed: a hook, a skill, `noesis-mcp setup` | Tell the sessions | Nothing |
 | C19 | A question to the owner blocks sessions | Show what each card blocks and for how long. The card that blocks the most goes first. | The card |
-| C20 | A finished session is still open, or its Chrome tabs are | Ask it once "Can I close the session?". Close only tabs that surely belong to nobody. | Closing a session: the yes in `/noesis-chief close` |
+| C20 | A finished session is still open, or its Chrome tabs are | Ask it "Can I close the session?". Read its last reply, and close it when its ticket is Shipped and the check says yes. Close only tabs that surely belong to nobody. | The answer, when a session asks something. The yes in `/noesis-chief close`, for a ticket that was Merged or Dropped. A session without a ticket: you close it |
 | C21 | A process without a parent has used half a CPU or more for 15 minutes, in a ticket's worktree or in a scratch folder of Claude Code, and serves no port | Stop it with `coord-hot.mjs stop`, which reads each fact again. Then record it. | Nothing |
 
 ## The conditions of the repository of Noesis
@@ -56,7 +56,7 @@ A ticket whose only match is the main checkout has no worktree of its own. The s
 
 ### What the answers mean
 
-- **No** has reasons, and each reason names who repairs it: the Chief, the session or the owner. Examples are an open ticket, uncommitted work, a running process, a port, a lease and a missing answer.
+- **No** has reasons, and each reason names who repairs it: the Chief, the session or the owner. Examples are an open ticket, uncommitted work, a running process, a port, a lease, a question to the owner in the last reply, and a missing answer.
 - **Maybe** is a session without a ticket. Only the session itself can say more.
 - **After you close** lists what this session did not cause. It blocks nothing.
 - A fact that the check could not read is a reason too. So a failure never looks like a yes.
