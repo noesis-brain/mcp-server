@@ -31,14 +31,17 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runTool } from './coord-platform.mjs';
 import { defaultBranch, kindIn, loadProfiles, profileFor } from './coord-profile.mjs';
 import { computerName, fitsLine, machineId } from './machine-id.mjs';
+import { CLOSED_STATUSES, finishedState } from './coord-close.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const ACTIVE_STATUSES = ['planning', 'ready_to_implement', 'implementing', 'iterating', 'ready_to_merge', 'deploying'];
+/** What checkBoard says of a ticket that has left these statuses: it was closed. */
+const NOT_ACTIVE = 'not active';
 export const TICK_MS = 10_000;
 /** How often the watcher reports the Chief's heartbeat: the server shows a Chief as stale after 10 minutes. */
 export const HEARTBEAT_MS = 5 * 60 * 1000;
@@ -225,6 +228,16 @@ export async function readScanInputs(call) {
 
 /** The scan's command line: the board, the main checkout and the saved requests. C20 reads the Chief's saved check from its default file. */
 export const scanArgv = (here, boardFile, repo, requestsFile, space = null) => [path.join(here, 'coord-scan.mjs'), '--board', boardFile, '--repo', repo, '--requests', requestsFile, ...(space ? ['--space', space] : []), '--json'];
+/** The command line of "can this session close?" for every session of the Chief's space, into the watcher's own file (TCK-2193). */
+export const closeArgv = (here, args, file) => [path.join(here, 'coord-close.mjs'), 'check', '--all', '--json', '--save-to', file, '--self-pid', String(args.chiefPid), '--repo', args.repo, ...(args.space ? ['--space', args.space] : [])];
+
+/** Starts a process that outlives this one; its output goes nowhere. */
+function startDetached(argv, program = process.execPath) {
+  const child = spawn(program, argv, { detached: true, stdio: 'ignore', windowsHide: true });
+  child.on('error', () => null);
+  child.unref();
+}
+
 /** The pause the Chief's inbox reports (TCK-2000): one message of the Chief's own inbox, which reading never changes. */
 export const pauseReader = (call, sessionOf) => async () => {
   const r = await call('GET', `/api/mcp/coordination/inbox?session=${encodeURIComponent(sessionOf())}&limit=1`);
@@ -352,6 +365,7 @@ export function changesOf(out) {
   if (out.pause) c.push(out.pause.paused ? `the sessions were paused (by ${out.pause.by || 'the owner'})` : `the pause ended (by ${out.pause.by || 'the owner'})`);
   if (out.runningWhilePaused) c.push(`${out.runningWhilePaused.length} session(s) run although the pause stands: ${out.runningWhilePaused.join(', ')}`);
   if (out.stopped) c.push(out.stopped.minutes === null ? `every session with a ticket has stopped for the pause (${pauseWake(out.stopped.rows)})` : `sessions still work ${out.stopped.minutes} minutes after the pause (${pauseWake(out.stopped.rows)})`);
+  if (out.finished) c.push(finishedLine(out.finished));
   if (out.waits) c.push(`${out.waits.length} session(s) started waiting: ${out.waits.join(', ')}`);
   if (out.statuses) c.push(`a ticket's status changed: ${out.statuses.join(', ')}`);
   if (out.main) c.push(`${out.mainRef || 'origin/main'} moved to ${out.main.slice(0, 8)}`);
@@ -535,6 +549,88 @@ export async function checkStopped(deps, state, now = Date.now()) {
   return { rows, minutes: due };
 }
 
+// ---- Finished sessions (TCK-2193) ----
+// Only a whole pass of the Chief ran "can this session close?". So the finished session of TCK-2175 stayed open for 10
+// hours, and nobody saw that the one of TCK-2190 waited for an answer. Now the watcher runs that check: after a ticket is
+// closed, and at least every CLOSE_EVERY_MS. The check is a process of its own, because it takes some seconds and a tick
+// must not wait, and because the closed ticket ends this watcher: the next one reads the result.
+
+export const CLOSE_EVERY_MS = 15 * 60_000;
+/** A session that can close, or that must answer, is named again after this long, this often at most. */
+export const CLOSE_AGAIN_MS = 30 * 60_000;
+export const CLOSE_AGAIN_TIMES = 3;
+/** An older result says nothing about now (no watcher ran). */
+const CLOSE_RESULT_MAX_MS = 20 * 60_000;
+
+/**
+ * What a new result has to say: `{ fresh, closeTold }`. A session is named when what the Chief has to do about it is new
+ * (finishedState), and a "close" or an "ask" again after CLOSE_AGAIN_MS while it stands. A session that the check could not
+ * read, or that works just now, keeps its mark, so the same answer later is not new. A closed session loses it, and so does
+ * one that works on another ticket: a session can finish a second ticket, and that is news of its own.
+ */
+const WORDS_COUNT = ['asks-owner', 'answer-no']; // what the session says itself: other words are another reason
+export function finishedNews(saved, told, now) {
+  const fresh = [];
+  const closeTold = {};
+  for (const s of saved.sessions) {
+    if (!s || typeof s.sessionId !== 'string' || !Array.isArray(s.reasons)) continue;
+    const prev = told[s.sessionId];
+    const f = finishedState(s, s.self === true ? s.pid : null);
+    const status = s.ticket ? s.ticket.status : null;
+    if (!f) {
+      if (prev && !(status && status !== 'not-on-board' && !CLOSED_STATUSES.includes(status))) closeTold[s.sessionId] = prev;
+      continue;
+    }
+    const why = f.code && !WORDS_COUNT.includes(f.code) ? f.code : f.why;
+    const key = [s.ticket.key, f.kind, ...(why ? [why] : [])].join('|');
+    const same = prev && prev.key === key;
+    const again = same && f.kind !== 'look' && prev.times < CLOSE_AGAIN_TIMES && now - prev.at >= CLOSE_AGAIN_MS;
+    closeTold[s.sessionId] = same && !again ? prev : { key, at: now, times: same ? prev.times + 1 : 0 };
+    if (!same || again) fresh.push({ ...f, name: s.name || s.sessionId.slice(0, 8), ticket: s.ticket.status === 'shipped' ? s.ticket.key : `${s.ticket.key}, ${s.ticket.status}`, again: again ? prev.times + 1 : 0 });
+  }
+  return { fresh, closeTold };
+}
+
+/** The same as a phrase for the Chief's wake line. */
+export function finishedLine(fresh) {
+  // One line: the Chief reads the last line of the watcher's output.
+  const said = (why) => { const t = why.replace(/\s+/g, ' ').trim(); return t.length > 400 ? `${t.slice(0, 399)}…` : t; };
+  const one = (f) => `${f.name} (${f.ticket}${f.why ? `: ${said(f.why)}` : ''}${f.again ? `; reminder ${f.again} of ${CLOSE_AGAIN_TIMES}` : ''})`;
+  const of = (kind) => fresh.filter((f) => f.kind === kind).map(one).join(', ');
+  return [['close', 'finished, can close'], ['ask', 'finished, must say whether it can close'], ['look', 'finished, but stays open']]
+    .map(([kind, text]) => [text, of(kind)]).filter(([, list]) => list).map(([text, list]) => `${text}: ${list}`).join('; ');
+}
+
+const noClose = () => ({ due: false, at: 0, seen: null, told: {} });
+
+/**
+ * Starts the check when it is due, and reads its result. `state.close` = { due, at, seen, told }: a ticket was closed, when
+ * the last check was started, which result was read, and what was told; saved between watchers. During a pause nothing is
+ * started and nothing is read: no session is closed then. The same in a tick that could not read the pause (checkStopped).
+ */
+export async function checkFinished(deps, state, now = Date.now()) {
+  if (!deps.startClose || !deps.closeResult || state.paused === true || state.pauseRead === false) return null;
+  const c = (state.close ??= noClose());
+  if (c.due || now - c.at >= CLOSE_EVERY_MS || now < c.at) {
+    c.due = false;
+    c.at = now;
+    try {
+      await deps.startClose();
+    } catch { /* the next one is due in CLOSE_EVERY_MS */ }
+  }
+  let saved = null;
+  try {
+    saved = await deps.closeResult();
+  } catch { /* none yet */ }
+  const at = saved && Array.isArray(saved.sessions) ? Date.parse(saved.checkedAt) : NaN;
+  // Two checks can overlap, and the slower one writes last: an older result than the one read says nothing new.
+  if (!Number.isFinite(at) || at <= (Date.parse(c.seen ?? '') || 0) || now - at > CLOSE_RESULT_MAX_MS) return null;
+  c.seen = saved.checkedAt;
+  const { fresh, closeTold } = finishedNews(saved, c.told, now);
+  c.told = closeTold;
+  return fresh.length ? fresh : null;
+}
+
 /**
  * The tickets' statuses (TCK-2000): on every scan tick (from the board the scan read), and every DEPLOY_BOARD_TICKS while
  * a ticket is at Deploying, so the Chief verifies a deploy within half a minute. A changed status wakes the Chief. The
@@ -561,7 +657,7 @@ export async function checkBoard(deps, state, scanTick) {
   state.statuses = statuses;
   if (!known || typeof known !== 'object') return null;
   const changed = [...new Set([...Object.keys(known), ...Object.keys(statuses)])].filter((k) => known[k] !== statuses[k]).sort();
-  return changed.length ? changed.map((k) => `${k} ${known[k] || 'new'} -> ${statuses[k] || 'not active'}`) : null;
+  return changed.length ? changed.map((k) => `${k} ${known[k] || 'new'} -> ${statuses[k] || NOT_ACTIVE}`) : null;
 }
 
 /** origin/main (TCK-2000): `git ls-remote` every REMOTE_TICKS; a new commit wakes the Chief. A failed read changes nothing. */
@@ -652,7 +748,10 @@ export async function tick(deps, state, every) {
     out.scan = await step(deps, state);
   }
   const statuses = await checkBoard(deps, state, scanTick);
-  if (statuses) out.statuses = statuses;
+  if (statuses) {
+    out.statuses = statuses;
+    if (statuses.some((s) => s.endsWith(`-> ${NOT_ACTIVE}`))) (state.close ??= noClose()).due = true; // its session may be finished
+  }
   const main = await checkMain(deps, state);
   if (main) { out.main = main; out.mainRef = deps.mainRef; }
   state.ticks++;
@@ -664,6 +763,8 @@ export async function tick(deps, state, every) {
   if (paused) Object.assign(out, paused);
   const stopped = await checkStopped(deps, state, deps.now ? deps.now() : Date.now());
   if (stopped) out.stopped = stopped;
+  const finished = await checkFinished(deps, state, deps.now ? deps.now() : Date.now());
+  if (finished) out.finished = finished;
   const changes = changesOf(out);
   if (changes.length) out.changes = changes;
   return out;
@@ -743,6 +844,11 @@ export function startMarks(saved) {
   const out = {};
   const told = s.pauseTold;
   if (told && Number.isInteger(told.id) && Number.isFinite(told.at) && typeof told.all === 'boolean') out.pauseTold = { id: told.id, at: told.at, all: told.all };
+  const c = s.close;
+  if (c && typeof c === 'object' && typeof c.due === 'boolean' && Number.isFinite(c.at) && c.told && typeof c.told === 'object' && !Array.isArray(c.told)) {
+    const ok = (v) => v && typeof v.key === 'string' && Number.isFinite(v.at) && Number.isInteger(v.times);
+    out.close = { due: c.due, at: c.at, seen: typeof c.seen === 'string' ? c.seen : null, told: Object.fromEntries(Object.entries(c.told).filter(([, v]) => ok(v))) };
+  }
   return out;
 }
 
@@ -750,7 +856,7 @@ export function saveMarks(state, file) {
   if (!file) return false;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ pauseTold: state.pauseTold ?? null }));
+  fs.writeFileSync(tmp, JSON.stringify({ pauseTold: state.pauseTold ?? null, close: state.close ?? null }));
   fs.renameSync(tmp, file);
   return true;
 }
@@ -902,7 +1008,9 @@ export const ownerTeller = (call, sessionOf) => async (text) => {
   }
 };
 
-async function realDeps(args, cfg, io = { fetch: (...a) => fetch(...a), agents: () => agentsList() }) {
+/** What the watcher reaches outside itself. A test gives its own, and without `start` nothing is started. */
+const REAL_IO = { fetch: (...a) => fetch(...a), agents: () => agentsList(), start: (argv) => startDetached(argv) };
+async function realDeps(args, cfg, io = REAL_IO) {
   const base = watchedBranch(args.repo, args.space);
   // TCK-1907: every list the watcher reads is of the Chief's space ("default" for a Chief that names none). `io` lets
   // the self-test record the real calls.
@@ -922,6 +1030,7 @@ async function realDeps(args, cfg, io = { fetch: (...a) => fetch(...a), agents: 
   const boardFile = path.join(dir, `watch-board-${args.chiefPid}.json`); // one file per Chief
   const chiefSession = chiefSessionOf(args.chiefPid, io.agents);
   const requestsFile = path.join(dir, `watch-requests-${args.chiefPid}.json`);
+  const closeFile = path.join(dir, `watch-finished-${args.chiefPid}.json`);
   const reads = watchReads(call, chiefSession, args.space ?? 'default');
   return {
     listIssues: async (status) => (await call('GET', `/api/mcp/backlog/issues?status=${status}`)).issues || [],
@@ -955,6 +1064,8 @@ async function realDeps(args, cfg, io = { fetch: (...a) => fetch(...a), agents: 
     hasTicket: (sid) => ['.json', '.chief.json'].some((end) => fs.existsSync(path.join(process.env.TCK_BINDINGS_DIR || path.join(os.homedir(), '.claude', 'tck-bindings'), `${String(sid).replace(/[^A-Za-z0-9_-]/g, '')}${end}`))),
     notes: (sid) => readSaved(path.join(process.env.COORD_STATE_DIR || path.join(os.homedir(), '.claude', 'coord-inbox'), `${sid.replace(/[^A-Za-z0-9_-]/g, '')}.json`)),
     pcId: machineId(),
+    startClose: async () => io.start?.(closeArgv(HERE, args, closeFile)),
+    closeResult: async () => readSaved(closeFile),
     tellOwner: args.dryRun ? async (text) => (console.error(`[dry-run] would tell the owner: ${text}`), { sent: false, why: 'dry run' }) : ownerTeller(call, chiefSession),
     // TCK-2065: the unread messages that wake this Chief (no time window), and its key in the saved chat state.
     chat: chatReader(reads.call, chiefSession),
@@ -1558,6 +1669,151 @@ async function selftest() {
     eq('waits: on the first read, a session already waiting is the baseline, not a change', [await checkPause({ pause: async () => ({ paused: false, message_id: null }), sessions: async () => [sess('s7', 'waiting', { waiting: { kind: 'question', since: 't0' } })] }, cold), cold.waits], [null, ['s7|t0']]);
     const both = { pauseId: 4, paused: false, running: ['s1'], waits: [] };
     eq('pause: a pause and a session that starts running in the same read: both are named', await checkPause({ pause: async () => ({ paused: true, message_id: 5, by: 'owner' }), sessions: async () => [sess('s1', 'running'), sess('s4', 'running')] }, both), { pause: { paused: true, by: 'the owner' }, runningWhilePaused: ['s4'] });
+  }
+  // TCK-2193: the watcher runs "can this session close?" itself, and names the finished sessions.
+  {
+    const MIN = 60_000;
+    const T0 = Date.parse('2027-01-02T04:00:00Z');
+    const R = (code, fixer = 'session', text = `text of ${code}`) => ({ code, text, fixer });
+    const F = (id, reasons = [], over = {}) => ({ sessionId: id, name: id, pid: 7, state: 'idle', self: false, ticket: { key: 'TCK-1', status: 'shipped' }, verdict: reasons.length ? 'no' : 'yes', reasons, answer: null, askedAt: null, ...over });
+    const news = (sessions, told = {}, now = T0) => finishedNews({ sessions }, told, now);
+    const first = news([F('a'), F('b', [R('answer-missing', 'chief')]), F('c', [R('answer-no')]), F('open', [], { ticket: { key: 'TCK-2', status: 'iterating' } }), F('me', [], { self: true }), F('busy', [R('busy')], { state: 'busy' }), { sessionId: 'odd' }, null]);
+    eq('finished: what the Chief has to do about each: close, ask, look; nothing for an open ticket, the Chief or a working session', [first.fresh.map((f) => `${f.name} ${f.kind} ${f.why}`), first.closeTold], [
+      ['a close ', 'b ask ', 'c look text of answer-no'],
+      { a: { key: 'TCK-1|close', at: T0, times: 0 }, b: { key: 'TCK-1|ask', at: T0, times: 0 }, c: { key: 'TCK-1|look|text of answer-no', at: T0, times: 0 } },
+    ]);
+    eq('finished: the line names each with its ticket and its reason', finishedLine(first.fresh), 'finished, can close: a (TCK-1); finished, must say whether it can close: b (TCK-1); finished, but stays open: c (TCK-1: text of answer-no)');
+    eq('finished: a session with no name is named by its id', finishedLine(news([F('abcdefghijkl', [], { name: null })]).fresh), 'finished, can close: abcdefgh (TCK-1)');
+    eq('finished: a ticket that was merged or dropped is named so: the Chief closes only a Shipped one by itself', finishedLine(news([F('a', [], { ticket: { key: 'TCK-1', status: 'merged' } })]).fresh), 'finished, can close: a (TCK-1, merged)');
+    const at = (told, sessions, min) => news(sessions, told, T0 + min * MIN);
+    eq('finished: the same answer is not new; a new reason is', [at(first.closeTold, [F('a'), F('c', [R('answer-no')])], 15).fresh, at(first.closeTold, [F('c', [R('answer-no', 'session', 'another reason')])], 15).fresh.map((f) => f.why)], [[], ['another reason']]);
+    {
+      // One session, two tickets: TCK-1 was told as often as it may be; then the session works on TCK-2, which is closed too.
+      const T = (key, status) => ({ ticket: { key, status } });
+      const kinds = [['close', []], ['ask', [R('answer-missing', 'chief')]], ['look', [R('answer-no')]]];
+      const second = kinds.map(([kind, reasons]) => {
+        const worn = { s: { key: ['TCK-1', kind, ...(kind === 'look' ? ['text of answer-no'] : [])].join('|'), at: T0, times: 3 } };
+        const open = at(worn, [F('s', [R('ticket-open')], T('TCK-2', 'iterating'))], 100);
+        return [open.closeTold, at(worn, [F('s', reasons, T('TCK-2', 'shipped'))], 100).fresh.map((f) => [f.kind, f.ticket, f.again]), at(worn, [F('s', reasons)], 100).fresh.length];
+      });
+      eq('finished: RED: a session that finished a second ticket is named for it, as new', second, kinds.map(([kind]) => [{}, [[kind, 'TCK-2', 0]], 0]));
+      // A ticket whose status could not be read, or that is not on the board, is no other ticket.
+      eq('finished: a ticket that cannot be read keeps the mark', [null, 'not-on-board'].map((st) => Object.keys(at(first.closeTold, [F('a', [R('ticket-unknown', 'chief')], T('TCK-1', st))], 5).closeTold)), [['a'], ['a']]);
+      // The words of a reason can change by themselves.
+      const w1 = news([F('w', [R('wakeup', 'session', 'a wakeup is armed for 04:10 UTC')])]);
+      eq('finished: RED: another time in the same reason is no news; another reason is', [w1.fresh.length, at(w1.closeTold, [F('w', [R('wakeup', 'session', 'a wakeup is armed for 04:25 UTC')])], 15).fresh.length, at(w1.closeTold, [F('w', [R('uncommitted')])], 15).fresh.length], [1, 0, 1]);
+      eq('finished: the line stays one line, and a long reason is cut', [finishedLine([{ kind: 'look', name: 'n', ticket: 'TCK-1', why: 'one\n two', again: 0 }]), finishedLine([{ kind: 'ask', name: 'n', ticket: 'TCK-1', why: 'x'.repeat(900), again: 0 }]).length < 500], ['finished, but stays open: n (TCK-1: one two)', true]);
+    }
+    // Reminders: after 30 minutes, three times, for "close" and "ask"; never for "look".
+    let told = first.closeTold;
+    const seen = [];
+    for (const min of [29, 30, 45, 60, 90, 120, 180]) {
+      const r = at(told, [F('a'), F('b', [R('answer-missing', 'chief')]), F('c', [R('answer-no')])], min);
+      told = r.closeTold;
+      seen.push([min, r.fresh.map((f) => `${f.name}${f.again}`).join(' ')]);
+    }
+    eq('finished: reminded after 30 minutes, three times', seen, [[29, ''], [30, 'a1 b1'], [45, ''], [60, 'a2 b2'], [90, 'a3 b3'], [120, ''], [180, '']]);
+    eq('finished: the reminder is in the line', finishedLine(at(first.closeTold, [F('a')], 30).fresh), 'finished, can close: a (TCK-1; reminder 1 of 3)');
+    eq('finished: a check that could not read a fact, or a moment of work, is no new "can close" afterwards', (() => {
+      const unread = at(first.closeTold, [F('a', [R('facts-failed', 'chief')])], 5);
+      const busy = at(unread.closeTold, [F('a', [R('busy')], { state: 'busy' })], 10);
+      return [unread.fresh, busy.fresh, at(busy.closeTold, [F('a')], 15).fresh];
+    })(), [[], [], []]);
+    eq('finished: a closed session loses its mark, so the same id later is new', (() => { const gone = at(first.closeTold, [], 5); return [gone.closeTold, at(gone.closeTold, [F('a')], 10).fresh.length]; })(), [{}, 1]);
+
+    // When it runs, and which result counts.
+    let result = null;
+    let starts = [];
+    let broken = false;
+    const fd = { startClose: async () => { starts.push((clock - T0) / MIN); if (broken) throw new Error('spawn'); }, closeResult: async () => { if (broken) throw new Error('read'); return result; } };
+    let clock = T0;
+    const go = async (st, min) => { clock = T0 + min * MIN; const r = await checkFinished(fd, st, clock); return r && r.map((f) => f.name); };
+    const iso = (min) => new Date(T0 + min * MIN).toISOString();
+    const st = {};
+    eq('finished: the first tick starts a check, then every 15 minutes', [await go(st, 0), await go(st, 1), await go(st, 14.9), await go(st, 15), await go(st, 16), starts], [null, null, null, null, null, [0, 15]]);
+    result = { checkedAt: iso(15.1), sessions: [F('a')] };
+    eq('finished: a result is read once', [await go(st, 16.2), await go(st, 16.4), st.close.seen], [['a'], null, iso(15.1)]);
+    result = { checkedAt: iso(16.5), sessions: [F('a')] };
+    eq('finished: a second check with the same answer wakes nobody', [await go(st, 16.6), st.close.seen, st.close.told.a.times], [null, iso(16.5), 0]);
+    st.close.due = true;
+    starts = [];
+    eq('finished: after a ticket was closed it starts at once, and only once', [await go(st, 17), await go(st, 17.2), starts], [null, null, [17]]);
+    eq('finished: an old result, or one that is no check, says nothing', [
+      await go({ close: { due: false, at: T0 + 60 * MIN, seen: null, told: {} } }, 60), (result = { checkedAt: 'soon', sessions: [F('a')] }, await go({}, 60)), (result = { checkedAt: iso(60) }, await go({}, 60)), (result = { checkedAt: iso(41), sessions: [F('a')] }, await go({}, 60)),
+    ], [null, null, null, ['a']]);
+    starts = [];
+    result = { checkedAt: iso(61), sessions: [F('a')] };
+    const resting = { paused: true, close: { due: true, at: T0, seen: null, told: {} } };
+    eq('finished: nothing during a pause; after it, what was due starts', [await go(resting, 61), starts.length, resting.close.due, (resting.paused = false, await go(resting, 62)), starts], [null, 0, true, ['a'], [62]]);
+    broken = true;
+    starts = [];
+    const bad1 = {};
+    eq('finished: a check that cannot start is tried again 15 minutes later, and never ends the watcher', [await go(bad1, 0), await go(bad1, 1), await go(bad1, 15), starts], [null, null, null, [0, 15]]);
+    broken = false;
+    {
+      // The pause could not be read in this tick: an old "no pause" may be wrong.
+      starts = [];
+      result = { checkedAt: iso(60), sessions: [F('a')] };
+      const blind = { paused: false, pauseRead: false, close: { due: true, at: T0, seen: null, told: {} } };
+      const got = [await go(blind, 61), starts.length, blind.close.due];
+      blind.pauseRead = true;
+      eq('finished: RED: nothing in a tick that could not read the pause; the next one goes on', [got, await go(blind, 61.2), starts.length], [[null, 0, true], ['a'], 1]);
+      // Two checks overlapped: the slower one wrote last.
+      result = { checkedAt: iso(59), sessions: [F('b')] };
+      eq('finished: an older result than the one that was read says nothing; one of 21 minutes ago neither', [await go(blind, 61.4), (result = { checkedAt: iso(70), sessions: [F('b')] }, await go(blind, 91.1)), await go(blind, 89.9)], [null, null, ['b']]);
+    }
+    eq('finished: a clock that went back does not stop it', (starts = [], await go({ close: { due: false, at: T0 + 999 * MIN, seen: null, told: {} } }, 1), starts), [1]);
+    eq('finished: an old deps without the readers does nothing', await checkFinished({}, {}), null);
+
+    // In the tick: a closed ticket makes it due, in the next watcher too.
+    const board = (key, status) => async (s) => (s === status ? [{ key, work_status: status }] : []);
+    const quiet = { scan: async () => ({ conflicts: [], tickets: [] }), postReport: async () => null, newTick: () => null };
+    const closing = async (statuses, now) => { const ts = { ticks: 0, last: [], statuses }; await tick({ ...quiet, listIssues: board('TCK-9', now) }, ts, 1000); return ts.close ? ts.close.due : null; };
+    eq('finished: a ticket that leaves the active ones makes a check due; another change does not', [await closing({ 'TCK-1': 'deploying', 'TCK-9': 'planning' }, 'planning'), await closing({ 'TCK-9': 'planning' }, 'implementing'), await closing({ 'TCK-9': 'planning' }, 'planning')], [true, null, null]);
+    result = { checkedAt: iso(1), sessions: [F('a')] };
+    eq('finished: the tick wakes the Chief with the line', (await tick({ ...quiet, ...fd, now: () => T0 + MIN }, { ticks: 1, last: [] }, 1000)).changes, ['finished, can close: a (TCK-1)']);
+    const froot = fs.mkdtempSync(path.join(os.tmpdir(), 'coord-watch-finished-'));
+    try {
+      const file = path.join(froot, 'm.json');
+      const close = { due: true, at: T0, seen: iso(1), told: { a: { key: 'close', at: T0, times: 2 } } };
+      saveMarks({ close }, file);
+      eq('finished: due, the last start, the result that was read and what was told are kept for the next watcher', startMarks(readSaved(file)), { close });
+      eq('finished: marks that are not as they were written are left out', [startMarks({ close: { due: 1, at: 2, told: {} } }), startMarks({ close: { due: true, at: 2, told: [] } }), startMarks({ close: { due: true, at: 2, seen: 5, told: { a: { key: 'x' }, b: 7 } } })], [{}, {}, { close: { due: true, at: 2, seen: null, told: {} } }]);
+      // The real command: the whole check, into a file of its own, for this Chief and its space.
+      eq('finished: the command line', [closeArgv('/h', { chiefPid: 42, repo: '/r' }, '/f.json'), closeArgv('/h', { chiefPid: 42, repo: '/r', space: 'Shop' }, '/f.json').slice(-2)], [[path.join('/h', 'coord-close.mjs'), 'check', '--all', '--json', '--save-to', '/f.json', '--self-pid', '42', '--repo', '/r'], ['--space', 'Shop']]);
+      const keepHome = process.env.HOME;
+      const keepUser = process.env.USERPROFILE;
+      process.env.HOME = froot;
+      process.env.USERPROFILE = froot;
+      try {
+        const d = await realDeps(parseArgs(['--chief-pid', '42', '--repo', froot]), { baseUrl: 'http://x', token: 't' }, { fetch: async () => { throw new Error('no network'); }, agents: () => [] });
+        fs.writeFileSync(path.join(froot, '.claude', 'coord', 'watch-finished-42.json'), JSON.stringify({ checkedAt: 'x', sessions: [] }));
+        eq('finished: the real watcher reads its own file, one per Chief, never the one that the scan posts', await d.closeResult(), { checkedAt: 'x', sessions: [] });
+        const started = [];
+        const d3 = await realDeps(parseArgs(['--chief-pid', '42', '--repo', froot, '--space', 'Shop']), { baseUrl: 'http://x', token: 't' }, { fetch: null, agents: () => [], start: (argv) => started.push(argv) });
+        await d3.startClose();
+        eq('finished: the real watcher starts the check of its space into that file', started, [closeArgv(HERE, { chiefPid: 42, repo: froot, space: 'Shop' }, path.join(froot, '.claude', 'coord', 'watch-finished-42.json'))]);
+        eq('finished: only the program itself starts it: a test without `start` starts nothing', [fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').includes('startClose: async () => io.start?.(' + 'closeArgv('), typeof REAL_IO.start], [true, 'function']);
+      } finally {
+        process.env.HOME = keepHome;
+        if (keepUser === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = keepUser;
+      }
+      // The check as a process of its own: it outlives its starter and writes the file whole.
+      // The child waits for a file that this process writes only after the start: a start that blocks would wait in vain.
+      const [out, goFile] = [path.join(froot, 'child.json'), path.join(froot, 'go')];
+      const childCode = `const fs = require('fs'); let n = 0; const t = setInterval(() => { const free = fs.existsSync(${JSON.stringify(goFile)}); if (!free && n++ < 200) return; clearInterval(t);
+        const group = process.platform === 'win32' ? process.pid : Number(require('child_process').execFileSync('ps', ['-o', 'pgid=', '-p', String(process.pid)]));
+        fs.writeFileSync(${JSON.stringify(`${out}.tmp`)}, JSON.stringify({ free, ownGroup: group === process.pid, quiet: process.platform === 'win32' || fs.fstatSync(1).isCharacterDevice() })); fs.renameSync(${JSON.stringify(`${out}.tmp`)}, ${JSON.stringify(out)}); }, 20);`;
+      startDetached(['-e', childCode]);
+      fs.writeFileSync(goFile, '');
+      for (let i = 0; i < 400 && !fs.existsSync(out); i++) await sleep(50);
+      eq('finished: the check runs as a process of its own: the tick goes on at once, nothing ends it with the watcher, and it prints nothing here', readSaved(out), { free: true, ownGroup: true, quiet: true });
+      startDetached([], path.join(froot, 'no-such-program'));
+      await sleep(300);
+      eq('finished: a check that cannot start does not end the watcher', true, true);
+    } finally {
+      fs.rmSync(froot, { recursive: true, force: true });
+    }
   }
   // TCK-2193: the watcher follows a pause to its end.
   {

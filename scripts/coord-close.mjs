@@ -2,7 +2,7 @@
 // coord-close.mjs — "Can this session close?" for the Chief of Staff (TCK-1930).
 // The rules are in references/chief-conflict-catalogue.md, row C20.
 //
-//   node coord-close.mjs check [--session <id> | --pid <pid> | --all [--save]] [--closed <file>] [--repo <main checkout>]
+//   node coord-close.mjs check [--session <id> | --pid <pid> | --all [--save | --save-to <file>]] [--closed <file>] [--repo <main checkout>]
 //                              [--agents <agents.json>] [--npm-latest <version>] [--config-repo <claude-config>] [--json]
 //   node coord-close.mjs record (--pid <pid> | --session <id>) --verdict yes|no [--left <text>]...
 //   node coord-close.mjs candidates [--self-pid <pid>] [same options as check] [--json]
@@ -38,6 +38,7 @@
 // `check --all --save` also writes the result to ~/.claude/coord/close-check.json, with whether
 // the Chief may ask each session now and which loop tabs no session owns. coord-scan.mjs reads that
 // file and posts one C20 row per session, so the Chief's pass and the watcher's scan post the same rows.
+// --save-to <file> (TCK-2193) writes the same to another file: the watcher's own check, which must not change those rows.
 //
 // `ask` asks "Can I close the session?" once, only of an idle session whose ticket is Shipped, Merged
 // or Dropped and that has not answered. It writes askedAt first, so a session is never asked twice.
@@ -61,7 +62,7 @@
 // It only reads: `claude agents --json`, `ps`, `lsof`, git (with GIT_OPTIONAL_LOCKS=0), the files
 // named above, the installed hook and skills, and `npm view`. Its API calls are GETs. Check and
 // candidates write nothing; `record` and `ask` write only the session's file under
-// ~/.claude/coord/close/, and --save only ~/.claude/coord/close-check.json. A fact it cannot read is a
+// ~/.claude/coord/close/, --save only ~/.claude/coord/close-check.json, and --save-to only its file. A fact it cannot read is a
 // reason of its own, so a failure never reads as "yes": ps, lsof, `claude agents`, git, the ticket
 // lists, the port slots and leases, and npm's version when the session's own commits changed the MCP.
 // --prove-read-only (check and candidates) shows it: every side effect then throws and is listed
@@ -809,7 +810,7 @@ export async function checkSession(agent, F, deps, { selfCheck = false } = {}) {
 
   // TCK-2193: a question in its last reply waits for the owner, and nobody sees it there (a session's Stop hook asks for a
   // real dialog, but an older hook does not, and it stops a turn only once). It counts also when the session said that it
-  // can close: "Tell me if you want a ticket for it. You can close this session." Its next reply without one settles it.
+  // can close: "Tell me if you want a ticket for it. You can close this session." The next turn without one settles it.
   const asks = selfCheck || !key ? null : asksOwner(transcript.lastReply);
   // The first reason: the scan shows the first one, and keeps only eight.
   if (asks) reasons.unshift({ code: 'asks-owner', text: `its last reply asks you: "${short(asks, 200)}"`, fixer: 'owner' });
@@ -876,7 +877,7 @@ export function forScan(result, selfPid) {
 /** check --all --save: the check, saved for the scan, with the Chief's own session marked (self), so the rules never ask it. */
 export async function checkAndSave(args, deps) {
   const r = await check(args, deps);
-  if (!r.error) r.savedTo = saveCheck(forScan(r, chiefPid(args, deps)));
+  if (!r.error) r.savedTo = saveCheck(forScan(r, chiefPid(args, deps)), args.saveTo);
   return r;
 }
 
@@ -1084,7 +1085,8 @@ const UNANSWERED = ['answer-missing', 'answer-stale'];
  * What the Chief has to do about a finished session (TCK-2193), for the watcher: `{ kind, why }`, or null.
  *  - close: it can close now (closable);
  *  - ask: only its answer is missing, or older than the owner's last message (an old "no" too: `why` has its reason);
- *  - look: something else keeps it open. `why` is what it asks the owner, else its recorded reason, else the first reason.
+ *  - look: something else keeps it open. `why` is what it asks the owner, else its recorded reason, else the first reason;
+ *    `code` says which reason it is, because the words of some change by themselves (a time, a count).
  * Null for a session with no ticket or an open one, the Chief's own, one that is not idle, or a check that could not read
  * every fact.
  */
@@ -1098,7 +1100,7 @@ export function finishedState(s, selfPid) {
     return { kind: 'ask', why: oldNo ? `before your last message it said no: ${s.answer.left.join('; ') || 'no reason given'}` : '' };
   }
   const first = ['asks-owner', 'answer-no'].map((code) => blocking.find((x) => x.code === code)).find(Boolean) || blocking[0];
-  return { kind: 'look', why: first.text };
+  return { kind: 'look', why: first.text, code: first.code };
 }
 
 /** Why the Chief may not close this session, or null. Only a reason close fixes itself (FIXED_BY_CLOSE, fixer chief) lets it go on. */
@@ -1688,7 +1690,7 @@ async function selftest() {
     eq('TCK-2193: a question in the last reply keeps the session open, as the first reason, also after a "yes"', [asksSession.verdict, asksSession.reasons, asksSession.asks],
       ['no', [{ code: 'asks-owner', text: 'its last reply asks you: "Say "run setup" and I do these steps:"', fixer: 'owner' }], 'Say "run setup" and I do these steps:']);
     eq('TCK-2193: close refuses it, and it is no candidate', [closeRefusal(asksSession, null), closable(asksSession, null), finishedState(asksSession, null)],
-      ['its check says no: its last reply asks you: "Say "run setup" and I do these steps:"', false, { kind: 'look', why: 'its last reply asks you: "Say "run setup" and I do these steps:"' }]);
+      ['its check says no: its last reply asks you: "Say "run setup" and I do these steps:"', false, { kind: 'look', why: 'its last reply asks you: "Say "run setup" and I do these steps:"', code: 'asks-owner' }]);
     record({ sessionId: sid(1), verdict: 'no', left: ['a tab'], now: NOW });
     eq('TCK-2193: the question comes before every other reason', (await checked([said(ASK_TEXT)])).reasons.map((x) => x.code), ['asks-owner', 'answer-no']);
     record({ sessionId: sid(1), verdict: 'yes', now: NOW });
@@ -1762,6 +1764,11 @@ async function selftest() {
       askRefusal({ pid: 7, state: 'idle', ticket: { key: 'TCK-1', status: 'shipped' }, reasons: [], answer: { ...yesOld, stale: false }, askedAt: null }, 99),
     ], [null, null, true, 'it has already answered']);
     tr(1, [{ type: 'attachment', timestamp: iso(NOW - 100), attachment: { type: 'queued_command', origin: { kind: 'human' }, prompt: 'x' } }]); // as before these cases
+    const ownFile = path.join(root, 'own', 'finished.json');
+    const scanFile = fs.existsSync(closeCheckFile()) ? fs.readFileSync(closeCheckFile(), 'utf8') : null;
+    const own = await checkAndSave({ configRepo: null, repo, all: true, selfPid: 101, saveTo: ownFile }, deps());
+    eq('TCK-2193: --save-to writes the same to its own file, with the Chief marked, and leaves the file of the scan alone', [own.savedTo, JSON.parse(fs.readFileSync(ownFile, 'utf8')).sessions.filter((x) => x.self).map((x) => x.pid), (fs.existsSync(closeCheckFile()) ? fs.readFileSync(closeCheckFile(), 'utf8') : null) === scanFile], [ownFile, [101], true]);
+    { const a = parseArgs(['check', '--all', '--save-to', '/f']); let err = null; try { parseArgs(['check', '--save-to']); } catch (e) { err = e.message; } eq('TCK-2193: --save-to takes a file, and is a save', [a.save, a.saveTo, err], [true, '/f', '--save-to needs a file']); }
     eq('sessionOfPid reads ~/.claude/sessions/<pid>.json first, then claude agents', [(() => { write(path.join(cfg, 'sessions', '104.json'), JSON.stringify({ sessionId: sid(4) })); return sessionOfPid(104, deps()); })(), sessionOfPid(103, deps())], [sid(4), sid(3)]);
 
     // A session with no ticket that said yes is still "maybe": only it can confirm, and its words are shown.
@@ -2418,6 +2425,7 @@ export function parseArgs(argv) {
     else if (a === '--prove-read-only') args.proveReadOnly = true;
     else if (a === '--by-message') args.byMessage = true;
     else if (a === '--save') args.save = true;
+    else if (a === '--save-to') { args.saveTo = val(); if (!args.saveTo) throw new Error('--save-to needs a file'); args.save = true; }
     else if (a === '--session') args.session = val();
     else if (a === '--pid') args.pid = Number(val());
     else if (a === '--self-pid') args.selfPid = Number(val());
@@ -2435,7 +2443,7 @@ export function parseArgs(argv) {
   return args;
 }
 
-const USAGE = 'usage: coord-close.mjs ask --session <id> [--by-message] [--closed <file>] [--json] | close --session <id> [--closed <file>] [--json] | gone --session <id> [--agents <file>] [--json] | check [--session <id> | --pid <pid> | --all [--save]] [--closed <file>] [--repo <main checkout>] [--space <name|id|default> [--profiles <file>]] [--agents <file>] [--json] [--prove-read-only] | record (--pid <pid> | --session <id>) --verdict yes|no [--left <text>]... | candidates [--self-pid <pid>] [--json] [--prove-read-only] | --selftest';
+const USAGE = 'usage: coord-close.mjs ask --session <id> [--by-message] [--closed <file>] [--json] | close --session <id> [--closed <file>] [--json] | gone --session <id> [--agents <file>] [--json] | check [--session <id> | --pid <pid> | --all [--save | --save-to <file>]] [--closed <file>] [--repo <main checkout>] [--space <name|id|default> [--profiles <file>]] [--agents <file>] [--json] [--prove-read-only] | record (--pid <pid> | --session <id>) --verdict yes|no [--left <text>]... | candidates [--self-pid <pid>] [--json] [--prove-read-only] | --selftest';
 
 /**
  * The Claude Code process this script runs under: CLAUDE_PID when Claude Code set it (TCK-1907; on Windows the parent

@@ -1258,10 +1258,11 @@ describe('the scan watcher ships in this package (TCK-1890)', () => {
   const template = fs.readFileSync(path.join(__dirname, '..', 'skill-templates', 'noesis-chief.md'), 'utf8');
 
   it('scripts/coord-watch.mjs passes its own selftest from here', () => {
-    const r = spawnSync(process.execPath, [watcher, '--selftest'], { encoding: 'utf8', timeout: 60_000 });
+    // A guard against a hang, no speed check: it takes about 5 s, and it took more than 60 s once on an overloaded computer.
+    const r = spawnSync(process.execPath, [watcher, '--selftest'], { encoding: 'utf8', timeout: 240_000 });
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stdout).toMatch(/(\d+)\/\1 passed/);
-  });
+  }, 250_000);
 
   // Each read costs a request (TCK-2200). The selftest above pins one read a tick; these pin how often a tick comes.
   it('the watcher ticks every 10 s or less often, and the factory every 20 s or less often', async () => {
@@ -1269,7 +1270,7 @@ describe('the scan watcher ships in this package (TCK-1890)', () => {
     const factory = await import('../scripts/coord-factory.mjs');
     expect(watch.TICK_MS).toBeGreaterThanOrEqual(10_000);
     expect(factory.TICK_MS).toBeGreaterThanOrEqual(20_000);
-  });
+  }, 60_000); // the import alone takes more than the usual 5 s on an overloaded computer
 
   it('wakes the Chief by exiting, never by typing (TCK-2000), and the template starts it the way it parses', async () => {
     const mod = await import('../scripts/coord-watch.mjs');
