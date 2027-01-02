@@ -2233,13 +2233,17 @@ describe('TCK-1890: the Chief of Staff — inbox, pause flag, heartbeat, warn-on
     expect(beatCalls()[0].body).toEqual({
       session_id: HOOK_SID, state: 'idle', machine: os.hostname(), computer: 'Hook Test PC', machine_id: 'hook-test-pc', cwd: '/work/md-manager-tck-12', ticket: 'TCK-12',
     });
-    expect(inboxCalls()).toHaveLength(0);
+    // TCK-2193: it reads the pause first, and takes no message from the inbox.
+    expect(inboxCalls().map((c) => c.url)).toEqual([`/api/mcp/coordination/inbox?session=${HOOK_SID}&since=0&limit=1&chats=1`]);
     expect(await stateOf(home, stop({ background_tasks: [{ type: 'subagent', status: 'running' }] }))).toEqual(['running']);
     expect(await stateOf(home, stop({ background_tasks: [{ type: 'shell', status: 'completed' }, { type: 'subagent', status: 'failed' }] }))).toEqual(['idle']);
     expect(await stateOf(home, stop({ session_crons: [{ id: 'w1' }] }))).toEqual(['running']);
     // While the owner's pause stands, every report says paused, the turn end too.
     writeState(home, { ...readState(home), paused: true, pause: { message_id: 3, since: 't', body: 'lid' } });
+    const noPause = box;
+    box = { ...box, pause: { paused: true, since: 't', message_id: 3, body: 'lid' } };
     expect(await stateOf(home, stop({ background_tasks: [{ type: 'subagent', status: 'running' }] }))).toEqual(['paused']);
+    box = noPause;
     writeState(home, { ...readState(home), paused: false });
     delete (readState(home) as Record<string, unknown>).pause;
     expect(await stateOf(home, { hook_event_name: 'SessionEnd', reason: 'prompt_input_exit', cwd: '/w' })).toEqual(['gone']);
@@ -2335,6 +2339,257 @@ describe('TCK-1890: the Chief of Staff — inbox, pause flag, heartbeat, warn-on
     const stop = await run(home, { hook_event_name: 'Stop', cwd: '/tmp', background_tasks: [], session_crons: [] }, ON);
     expect(stop.ms).toBeLessThan(1500);
   }, 40000);
+
+  describe('TCK-2193: the pause at a turn end', () => {
+    const stop = (extra: Record<string, unknown> = {}) => ({ hook_event_name: 'Stop', cwd: '/tmp', background_tasks: [], session_crons: [], ...extra });
+    const states = () => beatCalls().map((c) => c.body.state);
+    const pausedBy = (message_id: number, paused = true) => ({ messages: [], cursor: 0, pause: { paused, since: '2027-01-02T04:00:00Z', message_id, body: paused ? 'Pause at a safe point.' : 'Continue.' } });
+    /** A home whose session has just read its inbox: no pause, or the pause #3. */
+    const readHome = async (paused: boolean) => {
+      const home = boundHome();
+      box = paused ? pausedBy(3) : { messages: [], cursor: 0, pause: { paused: false, since: null, message_id: null, body: null } };
+      await run(home, read, ON);
+      requests.length = 0;
+      return home;
+    };
+
+    it('RED: a turn that ends just after "Pause all" reports paused, and the session hears of the pause at its next step', async () => {
+      const home = await readHome(false);
+      box = { ...pausedBy(3), messages: [msg(8, 'A message that waits.')], cursor: 8 };
+      await run(home, stop(), ON);
+      expect(states()).toEqual(['paused']);
+      expect(cursorOf(home) ?? 0, 'its messages stay unread').toBe(0);
+      // Less than a minute since its last read, and still it reads at once.
+      const next = await run(home, prompt, ON);
+      expect(next.ctx).toContain('[coord] PAUSED by the owner since 2027-01-02T04:00:00Z: Pause at a safe point.');
+      expect(next.ctx).toContain('A message that waits.');
+      expect(states()).toEqual(['paused']); // the same state is not sent again
+    });
+
+    it('RED: a turn that ends just after "Continue all" does not report paused, and the session hears that it may go on, once', async () => {
+      const home = await readHome(true);
+      box = pausedBy(4, false);
+      await run(home, stop(), ON);
+      expect(states()).toEqual(['idle']);
+      requests.length = 0;
+      const next = await run(home, prompt, ON);
+      expect(next.ctx).toContain('[coord] The owner ended the pause: continue where you stopped.');
+      expect(states(), 'never paused again').toEqual(['running']);
+      expect((await run(home, read, ON)).ctx).not.toContain('[coord]');
+      expect(readState(home).pauseOver).toBeUndefined();
+    });
+
+    it('an older continue, a failed read and a pause that stands change nothing', async () => {
+      const home = await readHome(true);
+      box = pausedBy(2, false); // older than the pause #3, and the only answer: no pause stands any more
+      await run(home, stop(), ON);
+      expect(states()).toEqual(['idle']);
+      const other = await readHome(true);
+      await run(other, stop({ background_tasks: [{ type: 'shell', status: 'running', description: 'x' }] }), ON);
+      expect(states()).toEqual(['paused']);
+      for (const paused of [true, false]) {
+        const h = await readHome(paused);
+        const before = respond;
+        respond = (method, url, ...rest) => (url.startsWith('/api/mcp/coordination/inbox') ? { status: 500, body: {} } : before(method, url, ...rest));
+        await run(h, stop(), ON);
+        respond = before;
+        expect(states(), String(paused)).toEqual([paused ? 'paused' : 'idle']);
+      }
+    });
+
+    it('both ids of a resumed session are asked: a pause sent to one of them counts, and a continue for one ends it only when it is newer', async () => {
+      const home = boundHome(BOUND); // bound under another id
+      await run(home, read, ON);
+      requests.length = 0;
+      const answers: Record<string, Record<string, unknown>> = { [HOOK_SID]: { paused: false, message_id: 2 }, [BOUND_SID]: { paused: true, message_id: 5, since: 't', body: 'Wait.' } };
+      const before = respond;
+      respond = (method, url, ...rest) => {
+        const sid = url.startsWith('/api/mcp/coordination/inbox') ? new URL(url, 'http://x').searchParams.get('session')! : null;
+        return sid ? { status: 200, body: { messages: [], cursor: 0, pause: answers[sid] } } : before(method, url, ...rest);
+      };
+      await run(home, stop(), ON);
+      expect(states()).toEqual(['paused']);
+      requests.length = 0;
+      answers[HOOK_SID] = { paused: false, message_id: 4 };
+      await run(home, stop(), ON);
+      expect(states(), 'a continue older than the pause').toEqual(['paused']);
+      requests.length = 0;
+      answers[HOOK_SID] = { paused: false, message_id: 6 };
+      await run(home, stop(), ON);
+      expect(states()).toEqual(['idle']);
+      respond = before;
+    });
+
+    /** The inbox answers of a session with two ids; an id without an answer gets a 500. */
+    const twoIds = (answers: Record<string, Record<string, unknown> | undefined>) => {
+      const before = respond;
+      respond = (method, url, ...rest) => {
+        const sid = url.startsWith('/api/mcp/coordination/inbox') ? new URL(url, 'http://x').searchParams.get('session')! : null;
+        if (!sid) return before(method, url, ...rest);
+        return answers[sid] ? { status: 200, body: { messages: [], cursor: 0, pause: answers[sid] } } : { status: 500, body: {} };
+      };
+      return () => { respond = before; };
+    };
+    const P5 = { paused: true, message_id: 5, since: 't', body: 'Wait.' };
+
+    it('RED: an end that was seen stays seen: later turn ends whose read fails, or answers for one id only, never report paused again', async () => {
+      const home = boundHome(BOUND);
+      const answers: Record<string, Record<string, unknown> | undefined> = { [HOOK_SID]: P5, [BOUND_SID]: P5 };
+      const back = twoIds(answers);
+      await run(home, read, ON);
+      answers[HOOK_SID] = { paused: false, message_id: 6 };
+      await run(home, stop(), ON); // sees the end
+      requests.length = 0;
+      answers[HOOK_SID] = undefined;
+      await run(home, stop(), ON); // the other id still carries the old pause, which is no new one
+      answers[BOUND_SID] = undefined;
+      await run(home, stop(), ON); // no answer at all
+      expect(states()).toEqual(['idle', 'idle']);
+      // The next step, with one answer only: the session may go on, and it is not told to pause again.
+      answers[BOUND_SID] = P5;
+      requests.length = 0;
+      const next = await run(home, prompt, ON);
+      expect(next.ctx).toContain('[coord] The owner ended the pause: continue where you stopped.');
+      expect(next.ctx).not.toContain('PAUSED');
+      expect(states()).toEqual(['running']);
+      expect(readState(home).paused).toBe(false);
+      back();
+    });
+
+    it('an end that was seen hides no new pause: at a turn end, and at the next step with one answer', async () => {
+      const answers: Record<string, Record<string, unknown> | undefined> = { [HOOK_SID]: P5, [BOUND_SID]: P5 };
+      const back = twoIds(answers);
+      for (const where of ['turn end', 'next step']) {
+        const home = boundHome(BOUND);
+        Object.assign(answers, { [HOOK_SID]: P5, [BOUND_SID]: P5 });
+        await run(home, read, ON);
+        answers[HOOK_SID] = { paused: false, message_id: 6 };
+        await run(home, stop(), ON);
+        requests.length = 0;
+        Object.assign(answers, { [HOOK_SID]: { ...P5, message_id: 7, body: 'Again.' }, [BOUND_SID]: undefined });
+        if (where === 'turn end') {
+          await run(home, stop(), ON);
+          expect(states(), where).toEqual(['paused']);
+          expect(readState(home), where).toMatchObject({ paused: true, pause: { message_id: 7 } });
+          expect(readState(home).pauseOver, where).toBeUndefined();
+        }
+        const next = await run(home, prompt, ON);
+        expect(next.ctx, where).toContain('[coord] PAUSED by the owner since t: Again.');
+        expect(states().at(-1), where).toBe('paused');
+      }
+      // Every id answers, and the same pause stands after all: it holds the session.
+      const home = boundHome(BOUND);
+      Object.assign(answers, { [HOOK_SID]: P5, [BOUND_SID]: P5 });
+      await run(home, read, ON);
+      writeState(home, { ...readState(home), pauseOver: true, readNow: true });
+      requests.length = 0;
+      await run(home, stop(), ON);
+      expect(states()).toEqual(['paused']);
+      writeState(home, { ...readState(home), pauseOver: true, readNow: true });
+      expect((await run(home, prompt, ON)).ctx).toContain('[coord] PAUSED by the owner since t: Wait.');
+      back();
+    });
+
+    it('one id of two without an answer never ends a pause at a turn end, and an older pause never replaces the newer one', async () => {
+      const home = boundHome(BOUND);
+      const answers: Record<string, Record<string, unknown> | undefined> = { [HOOK_SID]: { paused: false, message_id: 2 }, [BOUND_SID]: P5 };
+      const back = twoIds(answers);
+      await run(home, read, ON);
+      requests.length = 0;
+      answers[BOUND_SID] = undefined; // the id that carries the pause
+      await run(home, stop(), ON);
+      answers[HOOK_SID] = { ...P5, message_id: 3, body: 'Old.' };
+      await run(home, stop(), ON);
+      expect(states()).toEqual(['paused', 'paused']);
+      expect(readState(home).pause).toMatchObject({ message_id: 5, body: 'Wait.' });
+      back();
+    });
+
+    it('RED: the time of the last inbox read stays: the scan reads it to tell which answers the session has read', async () => {
+      for (const paused of [false, true]) {
+        const home = await readHome(paused);
+        const at = readState(home).inboxAt;
+        box = pausedBy(4, !paused);
+        await run(home, stop(), ON);
+        expect(readState(home).inboxAt, String(paused)).toBe(at);
+        // Only the next step reads again, and only once.
+        requests.length = 0;
+        await run(home, read, ON);
+        await run(home, read, ON);
+        expect(inboxCalls(), String(paused)).toHaveLength(1);
+        expect(readState(home).inboxAt, String(paused)).toBeGreaterThan(at);
+      }
+    });
+
+    it('a turn end asks only for what is new, and the end of a session asks nothing', async () => {
+      const home = boundHome();
+      box = { messages: [msg(8, 'x')], cursor: 8, pause: { paused: false, since: null, message_id: null, body: null } };
+      await run(home, read, ON);
+      requests.length = 0;
+      await run(home, stop(), ON);
+      expect(inboxCalls().map((c) => new URL(c.url, 'http://x').searchParams.get('since'))).toEqual(['8']);
+      requests.length = 0;
+      await run(home, { hook_event_name: 'SessionEnd', reason: 'other', cwd: '/tmp' }, ON);
+      expect([inboxCalls().length, states()]).toEqual([0, ['gone']]);
+    });
+
+    it('a slow server costs a turn end at most two short waits', async () => {
+      const home = boundHome();
+      respond = () => 'hang';
+      const r = await run(home, stop(), ON);
+      expect(r.ms).toBeLessThan(5500);
+      expect(inboxCalls()).toHaveLength(1);
+    }, 20_000);
+
+    it('the local note says that the turn has ended and what still works, by its description only; the next step takes it away', async () => {
+      const home = boundHome();
+      const tasks = [
+        { type: 'shell', status: 'running', description: 'Run the  tests', command: 'TOKEN=SECRET-1 npm test' },
+        { type: 'shell', status: 'completed', description: 'done already' },
+        { type: 'subagent', status: 'running' },
+        { status: 'running', command: 'curl SECRET-2' },
+        { type: 'shell', status: 'running', description: 'curl -H SECRET-3  x', command: 'curl -H SECRET-3 x' },
+        { type: 'shell', status: 'running', description: 'curl -H SECRET-4…', command: 'curl -H SECRET-4 https://example.test' },
+        ...Array.from({ length: 12 }, (_, i) => ({ type: 'shell', status: 'running', description: `t${i}` })),
+      ];
+      const t0 = Date.now();
+      await run(home, stop({ background_tasks: tasks, session_crons: [{ id: 'a' }] }), ON);
+      const turn = readState(home).turn;
+      expect(turn.tasks.slice(0, 6)).toEqual(['Run the tests', 'a subagent task', 'a background task', 'a shell task', 'a shell task', 't0']);
+      expect([turn.tasks.length, turn.crons]).toEqual([10, 1]);
+      expect(turn.endedAt).toBeGreaterThanOrEqual(t0);
+      expect(JSON.stringify(readState(home))).not.toContain('SECRET');
+      // A subagent's tool call is not the session's next step.
+      await run(home, { ...read, agent_id: 'a1' }, ON);
+      expect(readState(home).turn).toBeDefined();
+      await run(home, read, ON);
+      expect(readState(home).turn).toBeUndefined();
+      // Written also when the server is down.
+      respond = () => ({ status: 500, body: {} });
+      for (let i = 0; i < 2; i++) {
+        await run(home, stop(), ON); // the second time, the failed heartbeat of the first one is a moment old
+        expect(readState(home).turn.tasks, String(i)).toEqual([]);
+        await run(home, prompt, ON);
+        expect(readState(home).turn, String(i)).toBeUndefined();
+      }
+    });
+
+    it('after a dialog that ended during a pause, the next step says paused again: the server had called the session running', async () => {
+      const home = await readHome(true);
+      expect(readState(home).beatState).toBe('paused');
+      const before = respond;
+      let cleared = true;
+      respond = (method, url, ...rest) => (url.endsWith('/wait') ? { status: 200, body: { session: { waiting: { since: '2027-01-02T04:05:00.000Z' } } } } : url.endsWith('/wait/clear') ? { status: 200, body: { cleared } } : before(method, url, ...rest));
+      for (const [was, want] of [[true, ['paused']], [false, []]] as const) {
+        cleared = was;
+        await run(home, { hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'ls' }, cwd: '/tmp' }, { ...ON, COORD_WAIT_WATCH: 'off' });
+        requests.length = 0;
+        await run(home, read, ON);
+        expect(states(), String(was)).toEqual(want);
+      }
+      respond = before;
+    });
+  });
 
   it('TCK-2000: a prompt more than a minute after an idle turn end reports running at once, not 5 minutes later', async () => {
     const home = boundHome();
@@ -3427,6 +3682,9 @@ describe('TCK-2193: a session whose question stands only in its reply', () => {
       ['a subagent', home(), stop(ASK, { agent_id: 'a1' }), ON],
     ];
     for (const [name, h, payload, env] of cases) expect((await run(h, payload, env)).json, name).toBeNull();
+    // A pause whose end the last turn end has seen holds nothing any more.
+    fs.writeFileSync(path.join(paused, '.claude', 'coord-inbox', `${HOOK_SID}.json`), JSON.stringify({ paused: true, pauseOver: true, pause: { message_id: 3 } }));
+    expect((await run(paused, stop(ASK), ON)).json?.decision, 'a pause that is over').toBe('block');
     // 11 minutes ago, no owner in the transcript, or no transcript: it is stopped.
     for (const t of [transcript(11), transcript(null), '/no/such/file']) expect((await run(home(), stop(ASK, { transcript_path: t }), ON)).json?.decision, t).toBe('block');
   });
@@ -4399,11 +4657,11 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
       if (url.endsWith('/poll')) at.push(Date.now());
       return before(method, url, ...rest);
     };
-    // 400 ms stand for the hour, 700 ms for the minute. Fast polls, two slow ones, a failure, the answer at once after it.
+    // 1200 ms stand for the hour (enough polls also on a busy computer), 700 ms for the minute. Fast polls, two slow ones, a failure, the answer at once after it.
     polls = [...Array.from({ length: 30 }, () => ({ status: 'open' }))];
     const start = Date.now();
-    const r = await runHold(home, askQ(), { ...FAST, COORD_HOLD_POLL_MS: '50', COORD_HOLD_SLOW_AFTER_MS: '400', COORD_HOLD_SLOW_POLL_MS: '700', COORD_HOLD_MAX_MS: '60000', COORD_HOLD_LOST_MS: '5000' }, undefined, () => {
-      setTimeout(() => { polls = ['fail', answered]; }, 2000);
+    const r = await runHold(home, askQ(), { ...FAST, COORD_HOLD_POLL_MS: '50', COORD_HOLD_SLOW_AFTER_MS: '1200', COORD_HOLD_SLOW_POLL_MS: '700', COORD_HOLD_MAX_MS: '60000', COORD_HOLD_LOST_MS: '5000' }, undefined, () => {
+      setTimeout(() => { polls = ['fail', answered]; }, 3000);
     });
     expect(r.json?.hookSpecificOutput?.permissionDecision).toBe('allow');
     const gaps = at.slice(1).map((t, i) => t - at[i]);

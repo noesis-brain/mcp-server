@@ -1289,6 +1289,8 @@ const pre = (fields) => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', ..
 
 // ── Chief of Staff (TCK-1890): the inbox, the pause flag, the heartbeat and the warn-only guard ──
 
+/** TCK-2193: the read of the pause at a turn's end waits at most this long. */
+const END_READ_MS = 1500;
 const COORD_INBOX_MS = 60 * 1000;
 const COORD_HEARTBEAT_MS = 5 * 60 * 1000;
 const COORD_BODY_MAX = 800;
@@ -1388,6 +1390,81 @@ export function stopState(p, st) {
   return 'idle';
 }
 
+/** One name for each background task that still works at a turn's end: its description, never its command (it may hold a secret). */
+const liveTasks = (p) => (Array.isArray(p.background_tasks) ? p.background_tasks : [])
+  .filter((t) => t && !FINISHED_TASK.test(String(t.status)))
+  .map((t) => {
+    // Claude Code shows the command in place of a description that the session did not give, maybe cut at its end.
+    const [said, command] = [String(t.description ?? ''), String(t.command ?? '')].map((x) => x.replace(/\s+/g, ' ').trim());
+    const own = said && !(command && command.startsWith(said.replace(/(…|\.\.\.)$/, '').trim()));
+    return (own && clean(said, 80)) || `a ${clean(t.type, 20) || 'background'} task`;
+  });
+
+/** Whether a pause holds the session, as far as it knows: one whose end a turn's end has seen does not (TCK-2193). */
+const isPaused = (st) => Boolean(st) && st.paused === true && st.pauseOver !== true;
+
+/** What a session keeps of the pause that stands. */
+const pauseRecord = (pause) => ({ message_id: pause.message_id, since: oneLine(pause.since, 40), body: oneLine(pause.body, COORD_BODY_MAX), ...(pause.by === 'chief' ? { by: 'chief' } : {}) });
+
+/** The newest pause or continue in these inbox answers: either id of the session may have been sent it. */
+function newestPause(boxes) {
+  let pause = null;
+  for (const box of boxes) {
+    const p = box && box.pause && typeof box.pause === 'object' ? box.pause : null;
+    if (p && Number.isInteger(p.message_id) && (!pause || p.message_id > pause.message_id)) pause = p;
+  }
+  return pause;
+}
+
+const storedPause = (st) => (st.pause && typeof st.pause === 'object' ? st.pause : null);
+
+/**
+ * What these inbox answers say about the pause: 'on', 'off', or 'unknown' (what the session knew stands).
+ * The pause ends only on evidence: every read answered and none reports one (an older pause that another id carries, after the
+ * set of ids changed, is still a pause), or an answer carries a continue newer than the pause. A read that failed may be the
+ * one that carries the pause. An end that a turn's end has seen is such evidence too: it came from an id that may not answer
+ * now, so the same pause from the other id says nothing new.
+ */
+function pauseSays(st, pause, allAnswered) {
+  const known = storedPause(st)?.message_id || 0;
+  const on = Boolean(pause) && pause.paused === true;
+  if (on && pause.message_id > known) return 'on';
+  if (st.pauseOver === true && !allAnswered) return 'off';
+  if (on && pause.message_id === known) return 'on';
+  if (pause && pause.paused === false && pause.message_id > known) return 'off';
+  return allAnswered && !on ? 'off' : 'unknown';
+}
+
+/**
+ * The pause as it stands at a turn's end (TCK-2193). Between two of its reads (a minute) a session whose turn ends would
+ * report the old state for as long as it stays idle: still working after "Pause all", still paused after "Continue all".
+ * A pause found here is kept, and the session hears of it, or of its end, at its next prompt or tool call. Without an
+ * answer, what the session knew stands.
+ */
+async function pausedAtEnd(cfg, ids, st) {
+  const cursors = st.cursors && typeof st.cursors === 'object' ? st.cursors : {};
+  const since = (id) => (Number.isInteger(cursors[id]) && cursors[id] >= 0 ? cursors[id] : 0);
+  const reads = await Promise.allSettled(ids.map((id) => api(cfg, 'GET', `/api/mcp/coordination/inbox?session=${encodeURIComponent(id)}&since=${since(id)}&limit=1&chats=1`, undefined, END_READ_MS)));
+  const boxes = reads.filter((r) => r.status === 'fulfilled' && r.value && typeof r.value === 'object').map((r) => r.value);
+  if (!boxes.length) return isPaused(st);
+  const pause = newestPause(boxes);
+  const says = pauseSays(st, pause, boxes.length === ids.length);
+  if (says === 'on') {
+    if (st.paused !== true || storedPause(st)?.message_id !== pause.message_id) {
+      st.paused = true;
+      st.pause = pauseRecord(pause);
+      st.readNow = true; // the next check reads, and tells the session
+    }
+    delete st.pauseOver;
+    return true;
+  }
+  if (!isPaused(st)) return false;
+  if (says === 'unknown') return true;
+  st.pauseOver = true; // the next check reads, and tells the session that it may go on
+  st.readNow = true;
+  return false;
+}
+
 /** A heartbeat failed less than a minute ago: the reports sent at once wait, so a down or hanging server costs one try a minute. */
 const beatFailedRecently = (st, now) => typeof st.beatFailAt === 'number' && now - st.beatFailAt < COORD_INBOX_MS && now >= st.beatFailAt;
 
@@ -1412,7 +1489,8 @@ async function sendBeat(cfg, sessionId, st, body, now) {
 
 /**
  * Reports a state now, at a turn's end or a session's end (TCK-2000): `gone` at a SessionEnd, except a /clear. A turn's
- * end sends nothing while a heartbeat failed less than a minute ago; a session's end always tries once.
+ * end sends nothing while a heartbeat failed less than a minute ago; a session's end always tries once. TCK-2193: a turn's
+ * end reads the pause first (pausedAtEnd).
  */
 async function reportEnd(p, entry, now = Date.now()) {
   const ids = sessionIds(p.session_id, entry);
@@ -1422,8 +1500,16 @@ async function reportEnd(p, entry, now = Date.now()) {
   if (!cfg) return;
   const st = readCoord(p.session_id);
   const ending = p.hook_event_name === 'SessionEnd';
-  if (!ending && beatFailedRecently(st, now)) return;
-  await sendBeat(cfg, p.session_id, st, heartbeatBody(ids, p.cwd, entry, st, ending ? 'gone' : stopState(p, st)), now);
+  if (!ending) {
+    // TCK-2193: the Chief's watcher on this computer reads here that the turn has ended and what still works. The next
+    // prompt or tool call takes the note away, also when another hook refused this end.
+    const crons = Array.isArray(p.session_crons) ? p.session_crons.length : 0;
+    st.turn = { endedAt: now, tasks: liveTasks(p).slice(0, 10), crons };
+    writeCoord(p.session_id, st);
+    if (beatFailedRecently(st, now)) return;
+  }
+  const paused = ending ? false : await pausedAtEnd(cfg, ids, st);
+  await sendBeat(cfg, p.session_id, st, heartbeatBody(ids, p.cwd, entry, st, ending ? 'gone' : stopState(p, { paused })), now);
 }
 
 /**
@@ -1438,9 +1524,13 @@ async function coordCheck(sessionId, cwd, entry, now = Date.now()) {
   const ids = sessionIds(sessionId, entry);
   if (process.env.COORD_INBOX === 'off' || !ids.length) return null;
   const st = readCoord(sessionId);
+  if (st.turn) {
+    delete st.turn; // TCK-2193: the session works again
+    writeCoord(sessionId, st);
+  }
   // At a prompt or a tool call the session works, or waits at the owner's pause (TCK-2000).
-  const want = st.paused === true ? 'paused' : 'running';
-  const throttled = typeof st.inboxAt === 'number' && now - st.inboxAt < COORD_INBOX_MS && now >= st.inboxAt;
+  const want = isPaused(st) ? 'paused' : 'running';
+  const throttled = st.readNow !== true && typeof st.inboxAt === 'number' && now - st.inboxAt < COORD_INBOX_MS && now >= st.inboxAt;
   if (throttled && (st.beatState === want || beatFailedRecently(st, now))) return null;
   const cfg = loadConfig(cwd);
   if (!cfg) return null;
@@ -1449,7 +1539,8 @@ async function coordCheck(sessionId, cwd, entry, now = Date.now()) {
     await sendBeat(cfg, sessionId, st, heartbeatBody(ids, cwd, entry, st, want), now);
     return null;
   }
-  st.inboxAt = now;
+  st.inboxAt = now; // coord-scan.mjs reads it too: when the session last read its inbox
+  delete st.readNow;
   writeCoord(sessionId, st);
   const beat =
     st.beatState === want && typeof st.beatAt === 'number' && now - st.beatAt < COORD_HEARTBEAT_MS && now >= st.beatAt
@@ -1465,7 +1556,6 @@ async function coordCheck(sessionId, cwd, entry, now = Date.now()) {
     ...ids.map((id) => api(cfg, 'GET', `/api/mcp/coordination/inbox?session=${encodeURIComponent(id)}&since=${since(id)}&chats=1`)),
   ]);
   const seen = new Map();
-  let pause = null;
   let more = false;
   let answered = 0;
   boxes.forEach((r, i) => {
@@ -1475,16 +1565,16 @@ async function coordCheck(sessionId, cwd, entry, now = Date.now()) {
     for (const m of Array.isArray(box.messages) ? box.messages : []) if (m && Number.isInteger(m.id) && m.kind === 'message') seen.set(m.id, m);
     if (box.more === true) more = true;
     if (Number.isInteger(box.cursor) && box.cursor > since(ids[i])) cursors[ids[i]] = box.cursor;
-    // The pause flag is the newest pause or continue either id was sent.
-    const p = box.pause && typeof box.pause === 'object' ? box.pause : null;
-    if (p && Number.isInteger(p.message_id) && (!pause || p.message_id > pause.message_id)) pause = p;
   });
+  const pause = newestPause(boxes.map((r) => (r.status === 'fulfilled' ? r.value : null)));
   st.cursors = cursors;
   if (!answered) {
     writeCoord(sessionId, st);
     return null;
   }
   const allAnswered = answered === ids.length;
+  const says = pauseSays(st, pause, allAnswered);
+  delete st.pauseOver;
   const lines = [];
   const messages = [...seen.values()].sort((a, b) => a.id - b.id);
   if (messages.length) {
@@ -1492,23 +1582,19 @@ async function coordCheck(sessionId, cwd, entry, now = Date.now()) {
     for (const m of messages) lines.push(messageLine(m));
     if (more) lines.push('More messages wait: read them with mcp__noesis__coord_inbox.');
   }
-  // The pause ends only on evidence: every read answered, or an answer carries a continue newer than the
-  // pause. A read that failed may be the one that carries the pause, so until then the pause stands.
   // TCK-2000: the line names who paused or continued: the owner, or the Chief of Staff (the server's pause.by).
   const sender = (by) => (by === 'chief' ? 'the Chief of Staff' : 'the owner');
   const pausedLine = (pp) =>
     `[coord] PAUSED by ${sender(pp.by)}${pp.since ? ` since ${oneLine(pp.since, 40)}` : ''}: ${oneLine(pp.body || 'pause at a safe point', COORD_BODY_MAX)} ` +
     'Finish the step you are in, save the loop state, start nothing new (no commit, push, publish or long run), and wait: read mcp__noesis__coord_inbox again until a continue arrives.';
-  const stored = st.pause && typeof st.pause === 'object' ? st.pause : null;
-  if (pause && pause.paused === true && !(stored && stored.message_id > pause.message_id)) {
+  if (says === 'on') {
     lines.push(pausedLine(pause));
     st.paused = true;
-    st.pause = { message_id: pause.message_id, since: oneLine(pause.since, 40), body: oneLine(pause.body, COORD_BODY_MAX), ...(pause.by === 'chief' ? { by: 'chief' } : {}) };
+    st.pause = pauseRecord(pause);
   } else if (st.paused) {
+    const stored = storedPause(st);
     const continued = pause && pause.paused === false && pause.message_id > ((stored && stored.message_id) || 0);
-    // Every read answering ends the pause only when none of them still reports one (an older pause
-    // that another id carries, after the set of ids changed, is still a pause).
-    if (continued || (allAnswered && !(pause && pause.paused === true))) {
+    if (says === 'off') {
       const who = continued ? sender(pause.by) : 'the owner';
       lines.push(`[coord] ${who.charAt(0).toUpperCase()}${who.slice(1)} ended the pause: continue where you stopped.`);
       st.paused = false;
@@ -2145,7 +2231,10 @@ async function clearWait(sessionId, since, cwd, drop = true) {
   const cfg = loadConfig(cwd);
   if (!cfg) return;
   // A pending wait has no start that the server gave: the report may have arrived without its answer, so any wait ends.
-  await api(cfg, 'POST', `/api/mcp/coordination/sessions/${encodeURIComponent(sessionId)}/wait/clear`, since.startsWith(PENDING) ? {} : { since });
+  const r = await api(cfg, 'POST', `/api/mcp/coordination/sessions/${encodeURIComponent(sessionId)}/wait/clear`, since.startsWith(PENDING) ? {} : { since });
+  // TCK-2193: the server calls a session whose wait ended "running". During a pause, its next report says "paused" again.
+  const st = readCoord(sessionId);
+  if (r && r.cleared === true && st.beatState && st.beatState !== 'running') writeCoord(sessionId, { ...st, beatState: 'running' });
 }
 
 /** Any other event: the same actor moved on, or the turn or the session ended. */
@@ -3070,7 +3159,7 @@ function plainAskBlock(p) {
   if (process.env.PLAIN_ASK_CHECK === 'off' || process.env.COORD_REQUESTS === 'off') return null;
   const sid = p.session_id;
   if (!openEntry(readCache(sid)) && !readClosed(sid)) return null;
-  if (fs.existsSync(chiefPath(sid)) || readCoord(sid).paused === true) return null;
+  if (fs.existsSync(chiefPath(sid)) || isPaused(readCoord(sid))) return null;
   const question = asksOwner(p.last_assistant_message);
   if (!question || readNote(sid, 'asked') !== null || ownerIsHere(p)) return null;
   writeNote(sid, 'asked', { at: Date.now() });
