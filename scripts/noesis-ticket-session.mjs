@@ -2063,6 +2063,14 @@ function spawnWatcher(sessionId, since, cwd) {
   }
 }
 
+/** A wait that the server does not know yet (TCK-2193): its report failed, and the watcher sends it again. */
+const PENDING = 'pending-';
+const sendWait = (cfg, sid, body) => api(cfg, 'POST', `/api/mcp/coordination/sessions/${encodeURIComponent(sid)}/wait`, body);
+const waitSince = (res) => {
+  const since = res && res.session && res.session.waiting && res.session.waiting.since;
+  return typeof since === 'string' ? since : null;
+};
+
 /** PermissionRequest: report the wait. Never a decision. */
 async function reportWait(p, sw) {
   if (process.env.COORD_INBOX === 'off' || process.env.COORD_WAITS === 'off') return;
@@ -2073,27 +2081,37 @@ async function reportWait(p, sw) {
   if (!cfg) return;
   const agent = p.agent_id ? clean(p.agent_type || 'subagent', 100) || 'subagent' : null;
   const report = { ...waitOf(p), ...(agent ? { agent } : {}) };
-  const send = (body) => api(cfg, 'POST', `/api/mcp/coordination/sessions/${encodeURIComponent(sid)}/wait`, body);
   const held = agent ? null : takeHeld(sid, report.kind);
-  let res;
+  const body = held ? { ...report, request_id: held } : report;
+  let since;
+  let again = null;
   try {
-    res = await send(held ? { ...report, request_id: held } : report);
+    let res;
+    try {
+      res = await sendWait(cfg, sid, body);
+    } catch (e) {
+      if (!held || !e || e.status !== 400) throw e;
+      res = await sendWait(cfg, sid, report); // a server older than TCK-2074 refuses the field: the wait is reported without it
+    }
+    since = waitSince(res);
   } catch (e) {
-    if (!held || !e || e.status !== 400) throw e;
-    res = await send(report); // a server older than TCK-2074 refuses the field: the wait is reported without it
+    if (e && e.status >= 400 && e.status < 500) throw e;
+    // TCK-2193: the server was lost, perhaps the reason that this dialog is here. The watcher reports it when it is back.
+    since = `${PENDING}${process.pid}-${Date.now()}`;
+    again = body;
   }
-  const since = res && res.session && res.session.waiting && res.session.waiting.since;
-  if (typeof since !== 'string') return;
-  writeWait(sid, { since, agent_id: p.agent_id ? String(p.agent_id) : null });
+  if (!since) return;
+  writeWait(sid, { since, agent_id: p.agent_id ? String(p.agent_id) : null, ...(again ? { report: again } : {}) });
   if (process.env.COORD_WAIT_WATCH !== 'off') spawnWatcher(sid, since, p.cwd);
 }
 
 /** The wait ended: the file goes first (the watcher stops), then the server clears that wait only. */
-async function clearWait(sessionId, since, cwd) {
-  dropWait(sessionId);
+async function clearWait(sessionId, since, cwd, drop = true) {
+  if (drop) dropWait(sessionId);
   const cfg = loadConfig(cwd);
   if (!cfg) return;
-  await api(cfg, 'POST', `/api/mcp/coordination/sessions/${encodeURIComponent(sessionId)}/wait/clear`, { since });
+  // A pending wait has no start that the server gave: the report may have arrived without its answer, so any wait ends.
+  await api(cfg, 'POST', `/api/mcp/coordination/sessions/${encodeURIComponent(sessionId)}/wait/clear`, since.startsWith(PENDING) ? {} : { since });
 }
 
 /** Any other event: the same actor moved on, or the turn or the session ended. */
@@ -2154,6 +2172,26 @@ async function pingWait(cfg, sessionId, since) {
 async function watchWait(sessionId, since, cwd, pid) {
   const cfg = loadConfig(cwd || undefined);
   const started = Date.now();
+  // TCK-2193: a report that failed is sent again until the server takes it, the dialog ends, or the session closes.
+  while (since.startsWith(PENDING)) {
+    await sleep(WAIT_PING_MS);
+    const w = readWait(sessionId);
+    if (!cfg || !w || w.since !== since || !w.report) return;
+    if (Date.now() - started > WAIT_MAX_MS) return;
+    if (pid && !alive(pid)) return dropWait(sessionId);
+    let real;
+    try {
+      real = waitSince(await sendWait(cfg, sessionId, w.report));
+    } catch (e) {
+      if (e && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429) return; // refused: no later try is better
+      continue;
+    }
+    if (!real) return;
+    const now = readWait(sessionId);
+    if (!now || now.since !== since) return void (await clearWait(sessionId, real, cwd || undefined, false)); // the dialog ended in that moment
+    writeWait(sessionId, { since: real, agent_id: w.agent_id ?? null });
+    since = real;
+  }
   let seenWaiting = false;
   let listed = false;
   let pings = !!cfg;
@@ -2193,11 +2231,12 @@ async function watchWait(sessionId, since, cwd, pid) {
 }
 
 // --- Requests (TCK-1926): a ticket session's question or plan approval waits for the Chief of Staff or the owner. ---
-// `--hold` runs from its own PreToolUse entry (AskUserQuestion|ExitPlanMode, timeout 3600 s, with a statusMessage),
+// `--hold <seconds>` runs from its own PreToolUse entry (AskUserQuestion|ExitPlanMode, with a statusMessage), whose timeout
+// is the same number: 24 hours since TCK-2193 (`--hold` alone is the hour of an older setup),
 // so the session shows no dialog while it waits. The server decides whether there is a request at all (a ticket
 // bound, the kind not switched off, not a Ticket or Waiting question, not the Chief's own session; TCK-2000 AC12: or,
 // with no ticket, the hook's own Ticket question sent with a ticket_moment) and who may answer it. The hook polls it
-// every 6 s:
+// every 6 s, and once a minute after the first hour:
 //  - a question's answer: allow, with the answers (and the owner's notes) in the tool's input;
 //  - a plan's answer: no decision here. The decision goes to a local file, and PermissionRequest, which fires next,
 //    approves the plan in the mode the session had before plan mode, or sends it back with the owner's note;
@@ -2209,38 +2248,59 @@ async function watchWait(sessionId, since, cwd, pid) {
 // TCK-2200: each poll is a request the server pays for, and a held hour made 1800 of them. 6 s still shows an
 // answer to the session within 10 s.
 const HOLD_POLL_MS = Number(process.env.COORD_HOLD_POLL_MS) || 6000;
-// The hook's timeout is 3600 s: it lets go a minute before, so the dialog shows instead of a killed hook.
-const HOLD_MAX_MS = Number(process.env.COORD_HOLD_MAX_MS) || 3540 * 1000;
-// The server marks a request gone after 20 s without a poll: with no reply for 18 s, the hook lets go first. A poll
-// has a timeout of its own (5 s), so one hung poll between two sleeps (6 + 5 + 6 = 17 s) is no lost server.
-const HOLD_LOST_MS = Number(process.env.COORD_HOLD_LOST_MS) || 18 * 1000;
+// TCK-2193: after an hour it asks once a minute, as the report of an open dialog does. The server gives such a request
+// 150 s between two polls (REQUEST_GONE_SLOW_SECONDS).
+const HOLD_SLOW_AFTER_MS = Number(process.env.COORD_HOLD_SLOW_AFTER_MS) || 60 * 60 * 1000;
+const HOLD_SLOW_POLL_MS = Number(process.env.COORD_HOLD_SLOW_POLL_MS) || 60 * 1000;
+/**
+ * TCK-2193: the seconds that Claude Code gives this hook. setup writes the same number as the entry's `timeout` and behind
+ * `--hold`, so the two never differ. An entry from before TCK-2193 has no number: an hour.
+ */
+const HOLD_HOUR_S = 3600;
+export const holdSeconds = (argv = process.argv) => (argv[2] === '--hold' && /^[1-9]\d{3,6}$/.test(argv[3] ?? '') ? Math.max(HOLD_HOUR_S, Number(argv[3])) : HOLD_HOUR_S);
+const HOLD_LONG = holdSeconds() > HOLD_HOUR_S;
+// The hook lets go a minute before its timeout, so the dialog shows instead of a killed hook.
+const HOLD_MAX_MS = Number(process.env.COORD_HOLD_MAX_MS) || (holdSeconds() - 60) * 1000;
+// With no reply for this long, the server is lost, and the dialog opens in the terminal. A poll has a timeout of its own
+// (5 s), so one hung poll between two sleeps (6 + 5 + 6 = 17 s) is no lost server. TCK-2193: a long hold waits 10 minutes,
+// because it can open its request again when the server is back. Only the time in which the computer was awake counts.
+const HOLD_LOST_MS = Number(process.env.COORD_HOLD_LOST_MS) || (HOLD_LONG ? 10 * 60 : 18) * 1000;
 const HOLD_POLL_CALL_MS = Number(process.env.COORD_HOLD_POLL_CALL_MS) || 5 * 1000;
-// A hold has an hour, so its create call waits up to 10 s, not the 2.5 s of the hook's other calls (its polls wait
+// TCK-2193: with no reply for longer than this, the server may have dropped the request (it does after 20 s, or 150 s in the
+// slow pace), and nobody could answer it for a while.
+const HOLD_GAP_MS = Number(process.env.COORD_HOLD_GAP_MS) || 18 * 1000;
+const HOLD_SLOW_GAP_MS = Number(process.env.COORD_HOLD_SLOW_GAP_MS) || 145 * 1000;
+// A hold has time, so its create call waits up to 10 s, not the 2.5 s of the hook's other calls (its polls wait
 // 5 s, above). The create takes about 1 s on a warm server (measured on the test stack), longer on a cold one; a timed-out create
 // leaves a request nobody polls, which the server marks gone after 20 s.
 const HOLD_CALL_MS = Number(process.env.COORD_HOLD_CALL_MS) || 10 * 1000;
-/** The hold's timings, for the tests: it lets go before the hook's 3600 s timeout, and polls well inside the 20 s gone rule. */
-export const HOLD_TIMES = { pollMs: HOLD_POLL_MS, maxMs: HOLD_MAX_MS, lostMs: HOLD_LOST_MS, callMs: HOLD_CALL_MS, pollCallMs: HOLD_POLL_CALL_MS };
 /** A plan's decision applies only to the PermissionRequest that follows at once. */
 const PLAN_DECISION_MS = 60 * 1000;
 
 // ── A question that nobody answers (TCK-2177) ───────────────────────────────────────────
 // Off by default. With `"goOnAfterMinutes": 59` in ~/.claude/noesis-ticket.json, a held question that nobody has answered
-// at the time limit ends with its recommended option, in place of the terminal's dialog. Every condition must hold, and
-// each doubt means: the dialog opens, as without the setting.
+// after 59 minutes ends with its recommended option. Every condition must hold, and each doubt means: the question waits
+// on, as without the setting (TCK-2193: on the page, until the hold's own time limit opens the dialog). The 59 minutes are
+// time in which the owner could answer: they start again after a gap in the hold (the computer slept) and after a pause.
 //  - each question of the call ends with GO_ON_SENTENCE, so the owner could read what will happen;
 //  - each one has exactly one recommended option;
 //  - no text of the call names something that is always the owner's (OWNER_ONLY_RE), and every letter is Latin: the word
 //    list knows no other script;
 //  - it is no Ship, Ticket, Close or Waiting question, and no plan;
-//  - the server still holds the request open and does not call it the owner's alone, read at the time limit and again after
+//  - the server still holds the request open and does not call it the owner's alone, read at that moment and again after
 //    the release: the Chief can hand a question to the owner at any moment until then;
 //  - the owner does not talk with this session, and no pause stands, asked from the server at that moment;
 //  - the server confirms that the request was still open. An answer that came at the same moment wins.
 // The session gets the answer with a line that says "Nobody answered", so it never takes the choice for the owner's.
 
-/** The minutes that the sentence names. The hold ends then (HOLD_MAX_MS), so there is no other value. */
+/** The minutes that the sentence names. An hour-long hold ends then too, so there is no other value. */
 export const GO_ON_MINUTES = 59;
+const GO_ON_MS = Number(process.env.COORD_GO_ON_MS) || Math.min(GO_ON_MINUTES * 60 * 1000, HOLD_MAX_MS);
+/** The hold's timings, for the tests: it lets go before the hook's own timeout, and polls well inside the server's gone rules. */
+export const HOLD_TIMES = {
+  pollMs: HOLD_POLL_MS, slowAfterMs: HOLD_SLOW_AFTER_MS, slowPollMs: HOLD_SLOW_POLL_MS, maxMs: HOLD_MAX_MS, lostMs: HOLD_LOST_MS, gapMs: HOLD_GAP_MS,
+  slowGapMs: HOLD_SLOW_GAP_MS, goOnMs: GO_ON_MS, callMs: HOLD_CALL_MS, pollCallMs: HOLD_POLL_CALL_MS,
+};
 /** Word for word the sentence of references/standing-answers.md in the owner's configuration. */
 export const GO_ON_SENTENCE = `Without an answer in ${GO_ON_MINUTES} minutes, I go on with the recommended option.`;
 const RECOMMENDED_RE = /\(recommended\)\s*$/i;
@@ -2545,7 +2605,8 @@ let watching = null;
 /** The release in flight: the process waits for it before it exits, whichever path gets there first. */
 let releasing = null;
 
-function releaseHeld() {
+/** Releases the request. `ended` (TCK-2193): the time limit ('limit') or a lost server ('lost') ended the hold; the page says so. */
+function releaseHeld(ended = null) {
   const h = holding;
   holding = null;
   // A last look, also without a request yet: the owner may have typed just before Esc or the time limit.
@@ -2553,7 +2614,12 @@ function releaseHeld() {
   if (h) {
     dropNote(h.sid, 'holding');
     if (typed) releaseTyped(h);
-    else releasing = api(h.cfg, 'POST', `/api/mcp/coordination/requests/${h.id}/release`, { session_id: h.sid }).catch(() => null);
+    else {
+      const send = (body) => api(h.cfg, 'POST', `/api/mcp/coordination/requests/${h.id}/release`, body);
+      releasing = send({ session_id: h.sid, ...(ended ? { ended } : {}) })
+        .catch((e) => (ended && e && e.status === 400 ? send({ session_id: h.sid }) : null)) // a server older than TCK-2193 refuses the field
+        .catch(() => null);
+    }
   }
   return releasing || Promise.resolve(null);
 }
@@ -2727,7 +2793,28 @@ async function holdRequest({ p, kind, sid, cfg, ask, talk, words, goOn = null, e
   if (talk.talking && words.look() === null) dropNote(sid, 'talking'); // the server has it now; a text typed since then marks the next one
   holding = { cfg, id, sid };
   const session = claudePid();
-  const poll = () => api(cfg, 'POST', `/api/mcp/coordination/requests/${id}/poll`, { session_id: sid }, HOLD_POLL_CALL_MS).then((r) => r.request);
+  const started = Date.now();
+  let answerable = started; // since when somebody could answer without a break: the 59 minutes of TCK-2177 count from here
+  let lastReply = started;
+  let revive = true;
+  /**
+   * Asks for the request. TCK-2193: one that the server dropped (the computer slept, the network failed) is open again. Every
+   * reply that says so, or that comes after a gap in which the server may have dropped it, starts the 59 minutes again: the
+   * reply that said "open again" may be the one that was lost.
+   */
+  const poll = async () => {
+    const send = (body) => api(cfg, 'POST', `/api/mcp/coordination/requests/${id}/poll`, body, HOLD_POLL_CALL_MS);
+    const r = await send({ session_id: sid, ...(revive ? { revive: true } : {}) }).catch((e) => {
+      if (!revive || !e || e.status !== 400) throw e;
+      revive = false; // a server older than TCK-2193 refuses the field
+      return send({ session_id: sid });
+    });
+    const now = Date.now();
+    const gap = lastReply - started > HOLD_SLOW_AFTER_MS ? HOLD_SLOW_GAP_MS : HOLD_GAP_MS;
+    if (r.revived === true || now - lastReply > gap) answerable = now;
+    lastReply = now;
+    return r.request;
+  };
   /** The session gets the owner's typed text. */
   const talked = () => applyTalk(p, kind, id, 'terminal', words.text);
   /** With no answer the dialog opens now, and it is the same wait. A text typed in the last moment comes first. */
@@ -2746,10 +2833,25 @@ async function holdRequest({ p, kind, sid, cfg, ask, talk, words, goOn = null, e
     return applyAnswer(p, kind, cur, words.look());
   };
 
-  const started = Date.now();
-  let lastReply = started;
+  /** The hold ends without an answer. TCK-2193: an answer since the last poll, up to a minute ago, still reaches the session. */
+  const letGo = async (why) => {
+    const r = await releaseHeld(why);
+    if (r !== true && !(r && r.released === true)) {
+      revive = false; // never open it again now
+      const cur = await poll().catch(() => null);
+      if (cur && cur.status === 'answered') return ended(cur);
+    }
+    return toTerminal();
+  };
+
+  let silent = 0; // how long the server has not answered, without the time in which the computer slept
+  let turn = started;
   while (holding) {
-    await Promise.race([sleep(HOLD_POLL_MS), words.found]);
+    const held = Date.now() - started;
+    // While the server does not answer, the hook asks at the fast pace again: the answer may wait there. The last pause
+    // ends with the hold, so the release comes well before the hook's own timeout.
+    const pause = Math.min(silent === 0 && held > HOLD_SLOW_AFTER_MS ? HOLD_SLOW_POLL_MS : HOLD_POLL_MS, Math.max(0, HOLD_MAX_MS - held) + 20);
+    await Promise.race([sleep(pause), words.found]);
     if (!holding) return null;
     if (words.text !== null) {
       const h = holding;
@@ -2759,21 +2861,23 @@ async function holdRequest({ p, kind, sid, cfg, ask, talk, words, goOn = null, e
       return cur && cur.status === 'answered' ? ended(cur) : talked();
     }
     // A session that was killed waits for nothing. Its hold is a process of its own: it would keep polling, and ring the
-    // owner for up to an hour.
+    // owner for up to a day.
     if (!alive(session)) {
       await releaseHeld();
       return null;
     }
-    if (Date.now() - started > HOLD_MAX_MS) {
-      if (goOn && words.look() === null && (await noPause(cfg, sid, entry)) && holding) {
+    const over = Date.now() - started > HOLD_MAX_MS;
+    if (over || (goOn && Date.now() - answerable > GO_ON_MS)) {
+      if (goOn && Date.now() - answerable > GO_ON_MS && words.look() === null && (await noPause(cfg, sid, entry)) && holding) {
         // A read before the release: the server drops a request that nobody asked about for a while (the computer slept), and
-        // then nobody could answer it.
+        // then nobody could answer it. TCK-2193: it is open again now, and the 59 minutes start again.
+        const asked = answerable;
         const now = await poll().catch(() => null);
         if (holding && now && now.status === 'answered') {
           holding = null;
           return ended(now);
         }
-        if (holding && words.look() === null && mayGoOn(now, 'open')) {
+        if (holding && words.look() === null && answerable === asked && mayGoOn(now, 'open')) {
           const h = holding;
           holding = null;
           if (await releaseStillOpen(h)) {
@@ -2785,12 +2889,16 @@ async function holdRequest({ p, kind, sid, cfg, ask, talk, words, goOn = null, e
             return mayGoOn(after, 'released') ? applyGoOn(p, goOn) : toTerminal();
           }
           const cur = await poll().catch(() => null); // an answer came first, or the server cannot be reached
-          return cur && cur.status === 'answered' ? ended(cur) : toTerminal();
+          if (cur && cur.status === 'answered') return ended(cur);
+          if (over || (cur && cur.status !== 'open')) return toTerminal();
+          holding = h; // TCK-2193: the release did not arrive, and there is time: the question waits on
         }
       }
       if (!holding) return null; // Esc while the pause was asked
-      await releaseHeld();
-      return toTerminal();
+      if (over) return letGo('limit');
+      // TCK-2193: it may not go on by itself now (a pause stands, the Chief gave the question to the owner, a read failed).
+      // The question waits on, and the 59 minutes start again: after a pause, the owner has the whole time once more.
+      answerable = Date.now();
     }
     let cur = null;
     try {
@@ -2804,14 +2912,15 @@ async function holdRequest({ p, kind, sid, cfg, ask, talk, words, goOn = null, e
       }
     }
     if (!holding) return null;
+    const before = turn;
+    turn = Date.now();
     if (!cur || typeof cur.status !== 'string') {
-      if (words.text === null && Date.now() - lastReply > HOLD_LOST_MS) {
-        await releaseHeld();
-        return toTerminal();
-      }
+      // A turn that took much longer than its sleep and its call: the computer slept, which is no silence of the server.
+      silent += Math.min(turn - before, pause + HOLD_POLL_CALL_MS + 1000);
+      if (words.text === null && silent > HOLD_LOST_MS) return letGo('lost');
       continue; // the owner's words end the hold at the top of the loop
     }
-    lastReply = Date.now();
+    silent = 0;
     if (cur.status === 'open') continue;
     holding = null;
     return ended(cur);

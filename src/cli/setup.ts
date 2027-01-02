@@ -479,11 +479,13 @@ const TICKET_HOOK_EVENTS: ReadonlyArray<{ event: string; matcher: string; hold?:
   { event: 'Stop', matcher: '' },
   { event: 'SessionEnd', matcher: '' },
   // TCK-1926: a bound session's question or plan approval waits here for the Chief of Staff or the owner, with no
-  // dialog; the spinner says so. Its own entry: the hour-long timeout must not cover the hook's other steps.
+  // dialog; the spinner says so. Its own entry: the day-long timeout must not cover the hook's other steps.
   { event: 'PreToolUse', matcher: 'AskUserQuestion|ExitPlanMode', hold: true },
 ];
-const HOLD_ARG = '--hold';
-const HOLD_TIMEOUT_S = 3600;
+/** TCK-2193: a question or plan waits for an answer on the page for up to 24 hours. The hook reads its limit from its own
+ *  command, so the number there is always the entry's timeout. Before, both were an hour, and the command had no number. */
+const HOLD_TIMEOUT_S = 24 * 60 * 60;
+const HOLD_ARG = `--hold ${HOLD_TIMEOUT_S}`;
 const HOLD_STATUS = 'Waiting for the Chief of Staff or you. Type here to talk to this session first…';
 /** The hook's per-computer switch. Missing means the hook does nothing at all; setup writes this
  *  default so an installed hook keeps working, and the owner lists repos in it for the checkpoint. */
@@ -503,13 +505,13 @@ const TICKET_TOOLS_ALLOW = [
   'mcp__noesis__backlog_spaces',
 ];
 
-/** The exact command we register: the copied script, absolute, forward slashes (`--hold` for the hold entry). */
+/** The exact command we register: the copied script, absolute, forward slashes (and `--hold <seconds>` for the hold entry). */
 function ticketHookCommand(hold = false): string {
   return `node "${TICKET_HOOK_PATH.replace(/\\/g, '/')}"${hold ? ` ${HOLD_ARG}` : ''}`;
 }
 
-const HOLD_SUFFIX_RE = /\s+--hold\s*$/;
-/** The hold entry's command ends with `--hold`; every other entry's does not. */
+const HOLD_SUFFIX_RE = /\s+--hold(?:\s+\d+)?\s*$/;
+/** The hold entry's command ends with `--hold`, with or without its seconds; every other entry's does not. */
 const isHoldCommand = (cmd: unknown): boolean => typeof cmd === 'string' && HOLD_SUFFIX_RE.test(cmd);
 
 /** The script a `node <path>` command runs, with ~ expanded, for comparing two spellings. */
@@ -648,7 +650,7 @@ function registerTicketHook(install: boolean, dryRun: boolean): { settings: Bloc
     if (settings.hooks[event] == null) settings.hooks[event] = [];
     const arr = settings.hooks[event] as any[];
     const want = ticketHookCommand(hold);
-    // The hold entry's extra fields: an hour to wait, and the spinner text.
+    // The hold entry's extra fields: a day to wait, and the spinner text.
     const extra = hold ? { timeout: HOLD_TIMEOUT_S, statusMessage: HOLD_STATUS } : null;
     let found = false;
     for (const g of arr) {
@@ -668,6 +670,9 @@ function registerTicketHook(install: boolean, dryRun: boolean): { settings: Bloc
         found = true;
         if (!isCanonicalTicketCommand(cmd)) {
           h.command = want; // a legacy hook or a stale path, replaced in place
+          changed = true;
+        } else if (hold && !cmd.endsWith(` ${HOLD_ARG}`)) {
+          h.command = cmd.replace(HOLD_SUFFIX_RE, ` ${HOLD_ARG}`); // another limit: the user's spelling of the path stays
           changed = true;
         }
         if (extra && (h.timeout !== extra.timeout || h.statusMessage !== extra.statusMessage)) {

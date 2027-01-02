@@ -42,7 +42,9 @@ const writeSettings = (s: unknown) => {
 const canonical = () => `node "${hookPath().replace(/\\/g, '/')}"`;
 /** TCK-1926: the second PreToolUse entry, where a question or plan waits for the Chief of Staff or the owner. */
 const HOLD_MATCHER = 'AskUserQuestion|ExitPlanMode';
-const holdHook = (command = `${canonical()} --hold`) => ({ type: 'command', command, timeout: 3600, statusMessage: 'Waiting for the Chief of Staff or you. Type here to talk to this session first…' });
+/** TCK-2193: 24 hours. The seconds stand in the command too, and the hook takes its limit from there. */
+const DAY = 86400;
+const holdHook = (command = `${canonical()} --hold ${DAY}`) => ({ type: 'command', command, timeout: DAY, statusMessage: 'Waiting for the Chief of Staff or you. Type here to talk to this session first…' });
 const holdGroup = (command?: string) => ({ matcher: HOLD_MATCHER, hooks: [holdHook(command)] });
 
 async function setup(...args: string[]): Promise<string> {
@@ -141,7 +143,7 @@ describe('--with-ticket-hook', () => {
     expect(s.hooks.Stop).toEqual([{ matcher: '', hooks: [{ type: 'command', command: canonical() }] }]);
     // Another tool's SessionEnd hook stays, beside ours, in the same group.
     expect(commands(s, 'SessionEnd')).toEqual(['node /x/other-hook.mjs', canonical()]);
-    expect(commands(s, 'PreToolUse')).toEqual([canonical(), `${canonical()} --hold`]);
+    expect(commands(s, 'PreToolUse')).toEqual([canonical(), `${canonical()} --hold ${DAY}`]);
     // Removing the ticket hook removes all seven, and leaves the other hook.
     await setup('--no-ticket-hook');
     const after = readSettings();
@@ -229,7 +231,7 @@ describe('--with-ticket-hook', () => {
     writeSettings({
       hooks: {
         UserPromptSubmit: [{ matcher: '', hooks: [{ type: 'command', command: tilde }] }],
-        PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: tilde }] }, holdGroup(`${tilde} --hold`)],
+        PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: tilde }] }, holdGroup(`${tilde} --hold ${DAY}`)],
         PostToolUse: [{ matcher: POST_MATCHER, hooks: [{ type: 'command', command: tilde }] }],
         SessionStart: [{ matcher: START_MATCHER, hooks: [{ type: 'command', command: tilde }] }],
         PermissionRequest: [{ matcher: '*', hooks: [{ type: 'command', command: tilde }] }],
@@ -241,7 +243,33 @@ describe('--with-ticket-hook', () => {
     const line = await setup('--with-ticket-hook');
     expect(line).toMatch(/settings unchanged, script created/);
     for (const e of ['UserPromptSubmit', 'PostToolUse', 'SessionStart', 'PermissionRequest', 'Stop', 'SessionEnd']) expect(commands(readSettings(), e)).toEqual([tilde]);
-    expect(commands(readSettings(), 'PreToolUse')).toEqual([tilde, `${tilde} --hold`]);
+    expect(commands(readSettings(), 'PreToolUse')).toEqual([tilde, `${tilde} --hold ${DAY}`]);
+  });
+
+  it('TCK-2193: an entry with the old hour gets 24 hours in its command and its timeout; nothing else changes, and a second run finds nothing to do', async () => {
+    const tilde = 'node ~/.claude/hooks/noesis-ticket-session.mjs';
+    for (const script of [canonical(), tilde]) {
+      for (const [old, timeout] of [['--hold', 3600], ['--hold', DAY], ['--hold 3600', 3600], ['--hold 7200', DAY]] as const) {
+        await setup('--with-ticket-hook');
+        const s0 = readSettings();
+        s0.model = 'opus';
+        s0.hooks.PreToolUse = [
+          { matcher: 'Read', hooks: [{ type: 'command', command: 'node guard.js', timeout: 3600 }] },
+          { matcher: '*', hooks: [{ type: 'command', command: script }] },
+          { matcher: HOLD_MATCHER, hooks: [{ type: 'command', command: 'node other.js --hold' }, { ...holdHook(`${script} ${old}`), timeout }] },
+        ];
+        writeSettings(s0);
+        expect(await setup('--with-ticket-hook'), `${script} ${old}`).toMatch(/settings upgraded/);
+        const want = structuredClone(s0);
+        want.hooks.PreToolUse[2].hooks[1] = holdHook(`${script} --hold ${DAY}`); // the spelling of the path stays
+        expect(readSettings(), `${script} ${old}`).toEqual(want);
+        expect(await setup('--with-ticket-hook')).toMatch(/settings unchanged/);
+      }
+    }
+    // The uninstall knows the new command too.
+    await setup('--no-ticket-hook');
+    expect(JSON.stringify(readSettings())).not.toContain('noesis-ticket-session');
+    expect(JSON.stringify(readSettings())).toContain('node other.js --hold');
   });
 
   it("replaces the owner's legacy tck-session.js in place, keeping the other hooks of a shared group", async () => {
@@ -272,7 +300,7 @@ describe('--with-ticket-hook', () => {
     expect(JSON.stringify(s)).not.toContain('tck-session.js');
   });
 
-  it('TCK-1926: the hold entry gets back its hour and its spinner text, and a --hold command under another matcher moves to its own', async () => {
+  it('TCK-1926: the hold entry gets back its time and its spinner text, and a --hold command under another matcher moves to its own', async () => {
     await setup('--with-ticket-hook');
     const s0 = readSettings();
     // An older hold entry without its fields, and a stray --hold copy in the '*' group.
@@ -285,14 +313,14 @@ describe('--with-ticket-hook', () => {
     expect(readSettings().hooks.PreToolUse).toEqual([{ matcher: '*', hooks: [{ type: 'command', command: canonical() }] }, holdGroup()]);
     expect(await setup('--with-ticket-hook')).toMatch(/settings unchanged/);
     // Each field alone is refreshed: the right timeout with an old text, and the right text with a short timeout.
-    for (const stale of [{ timeout: 3600, statusMessage: 'Waiting…' }, { timeout: 600, statusMessage: 'Waiting for the Chief of Staff or you. Type here to talk to this session first…' }, { timeout: 3600, statusMessage: 'Waiting for the Chief of Staff or the owner…' }]) {
+    for (const stale of [{ timeout: DAY, statusMessage: 'Waiting…' }, { timeout: 600, statusMessage: 'Waiting for the Chief of Staff or you. Type here to talk to this session first…' }, { timeout: DAY, statusMessage: 'Waiting for the Chief of Staff or the owner…' }]) {
       const s1 = readSettings();
       s1.hooks.PreToolUse[1].hooks[0] = { type: 'command', command: `${canonical()} --hold`, ...stale };
       writeSettings(s1);
       expect(await setup('--with-ticket-hook'), JSON.stringify(stale)).toMatch(/settings upgraded/);
       expect(readSettings().hooks.PreToolUse[1], JSON.stringify(stale)).toEqual(holdGroup());
     }
-    // Only the hold entry has the hour: the other entries keep no timeout.
+    // Only the hold entry has the long time: the other entries keep no timeout.
     for (const e of ['UserPromptSubmit', 'PostToolUse', 'PermissionRequest']) {
       for (const g of readSettings().hooks[e]) for (const h of g.hooks) expect(h.timeout, e).toBeUndefined();
     }
@@ -370,7 +398,7 @@ describe('--all', () => {
     expect(md).toMatch(/<!-- noesis-mcp-server:restructure-on-sync:start v\d+ -->/);
     const s = readSettings();
     expect(commands(s, 'SessionEnd').some((c) => c.includes('noesis-capture-session-end'))).toBe(true);
-    expect(commands(s, 'PreToolUse')).toEqual([canonical(), `${canonical()} --hold`]);
+    expect(commands(s, 'PreToolUse')).toEqual([canonical(), `${canonical()} --hold ${DAY}`]);
     expect(fs.existsSync(hookPath())).toBe(true);
   });
 
@@ -381,7 +409,7 @@ describe('--all', () => {
     const s = readSettings();
     // No capture hook; the ticket hook's own SessionEnd (TCK-1926) stays.
     expect(commands(s, 'SessionEnd')).toEqual([canonical()]);
-    expect(commands(s, 'PreToolUse')).toEqual([canonical(), `${canonical()} --hold`]);
+    expect(commands(s, 'PreToolUse')).toEqual([canonical(), `${canonical()} --hold ${DAY}`]);
   });
 
   it('--all --no-ticket-hook leaves the ticket hook out', async () => {

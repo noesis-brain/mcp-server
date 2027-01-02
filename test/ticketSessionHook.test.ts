@@ -2965,6 +2965,14 @@ describe('TCK-1926: the sessions that wait for the owner', () => {
     expect(r.code).toBe(0);
     expect(r.json).toBeNull();
     expect(waitCalls()).toHaveLength(1);
+    // TCK-2193: the failed report is kept for the watcher. The next event ends it, and any wait that arrived after all.
+    expect(JSON.parse(fs.readFileSync(waitPath(home), 'utf8'))).toEqual({ since: expect.stringMatching(/^pending-\d+-\d+$/), agent_id: null, report: { kind: 'permission', detail: 'Bash' } });
+    await run(home, { hook_event_name: 'Stop', cwd: '/tmp' }, ON);
+    expect(clearCalls().map((c) => c.body)).toEqual([{}]);
+    expect(fs.existsSync(waitPath(home))).toBe(false);
+    // A report that the server refuses is no failure of the network: nothing is kept.
+    waitStatus = 403;
+    await run(home, ask('Bash', { command: 'ls' }), ON);
     expect(fs.existsSync(waitPath(home))).toBe(false);
   });
 
@@ -3224,6 +3232,70 @@ describe('TCK-1926: the sessions that wait for the owner', () => {
     expect(await until(() => clearCalls().length === 1)).toBe(true);
   }, 20_000);
 
+  it('TCK-2193: a report that fails is sent again until the server takes it; then the wait is told and ends as any other', async () => {
+    const agents = fakeAgents();
+    agents.set([{ sessionId: HOOK_SID, status: 'waiting' }]);
+    answerPing(() => ({ status: 200, body: { waiting: true } }));
+    const session = fakeSession();
+    const home = boundHome();
+    waitStatus = 500;
+    await run(home, ask('AskUserQuestion', { questions: [{ header: 'Order', question: 'Which first?' }] }), { ...FAST_WATCH, COORD_AGENTS_CMD: agents.cmd, CLAUDE_PID: session.pid });
+    expect(await until(() => waitCalls().length >= 3)).toBe(true);
+    // "Too many requests" is no refusal: it tries again.
+    waitStatus = 429;
+    const before = waitCalls().length;
+    expect(await until(() => waitCalls().length >= before + 2)).toBe(true);
+    expect(pingCalls()).toHaveLength(0);
+    waitStatus = 200;
+    expect(await until(() => pingCalls().length >= 1)).toBe(true);
+    expect(new Set(waitCalls().map((c) => JSON.stringify(c.body)))).toEqual(new Set([JSON.stringify({ kind: 'question', detail: 'Order: Which first?' })]));
+    expect(JSON.parse(fs.readFileSync(waitPath(home), 'utf8'))).toEqual({ since: sinceOf(1), agent_id: null });
+    expect(pingCalls()[0].body).toEqual({ since: sinceOf(1) });
+    const sent = waitCalls().length;
+    agents.set([{ sessionId: HOOK_SID, status: 'busy' }]);
+    expect(await until(() => clearCalls().length === 1)).toBe(true);
+    expect(clearCalls()[0].body).toEqual({ since: sinceOf(1) });
+    expect(waitCalls()).toHaveLength(sent);
+    // The dialog ends while its report is on its way: that wait is ended on the server too.
+    requests.length = 0;
+    waitStatus = 500;
+    agents.set([{ sessionId: HOOK_SID, status: 'waiting' }]);
+    const late = boundHome();
+    await run(late, ask('Bash', { command: 'ls' }), { ...FAST_WATCH, COORD_AGENTS_CMD: agents.cmd, CLAUDE_PID: session.pid });
+    const plain = respond;
+    respond = (method, url, ...rest) => {
+      const res = plain(method, url, ...rest);
+      if (!url.endsWith('/wait') || res === 'hang' || res.status !== 200) return res;
+      fs.rmSync(waitPath(late), { force: true }); // the next event of the session took the note away in this moment
+      return { ...res, delayMs: 200 };
+    };
+    waitStatus = 200;
+    expect(await until(() => clearCalls().length === 1)).toBe(true);
+    expect(clearCalls()[0].body).toEqual({ since: sinceOf(n) });
+    expect(fs.existsSync(waitPath(late))).toBe(false);
+    respond = plain;
+    // A dialog that ends, or a session that is killed, before the server is back is never reported.
+    for (const end of ['event', 'kill'] as const) {
+      requests.length = 0;
+      waitStatus = 500;
+      const other = fakeSession();
+      const h = boundHome();
+      await run(h, ask('Bash', { command: 'ls' }), { ...FAST_WATCH, COORD_AGENTS_CMD: agents.cmd, CLAUDE_PID: other.pid });
+      expect(await until(() => waitCalls().length >= 2), end).toBe(true);
+      if (end === 'event') await run(h, { hook_event_name: 'Stop', cwd: '/tmp' }, ON);
+      else await other.kill();
+      expect(await until(() => !fs.existsSync(waitPath(h))), end).toBe(true);
+      waitStatus = 200;
+      await new Promise((r) => setTimeout(r, 400));
+      const after = waitCalls().length;
+      await new Promise((r) => setTimeout(r, 500));
+      expect(waitCalls(), end).toHaveLength(after);
+      expect(fs.existsSync(waitPath(h)), end).toBe(false);
+      if (end === 'event') await other.kill();
+    }
+    await session.kill();
+  }, 30_000);
+
   it('TCK-2074: without CLAUDE_PID the watcher still ends and tells the wait from the list, and never takes its parent for the session', async () => {
     const agents = fakeAgents();
     const flag = path.join(path.dirname(agents.cmd), 'fail.flag');
@@ -3321,7 +3393,7 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
   });
 
   /** The hook with `--hold`; `kill` sends SIGTERM after that many ms (Esc while held). */
-  function runHold(home: string, payload: Record<string, unknown>, extraEnv: Record<string, string | undefined> = {}, kill?: number): Promise<Run> {
+  function runHold(home: string, payload: Record<string, unknown>, extraEnv: Record<string, string | undefined> = {}, kill?: number, onStart?: (pid: number) => void): Promise<Run> {
     return new Promise((resolve) => {
       const env: Record<string, string | undefined> = { ...process.env, HOME: home, USERPROFILE: home, NOESIS_API_URL: baseUrl(), NOESIS_API_TOKEN: 'noe_test_token', ...extraEnv };
       for (const k of ['TCK_SESSION_HOOK', 'TCK_BINDINGS_DIR', 'NOESIS_TICKET_CONFIG', 'COORD_STATE_DIR', 'COORD_REQUESTS', 'COORD_HOLD_MAX_MS']) if (!(k in extraEnv)) delete env[k];
@@ -3329,6 +3401,7 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
       for (const k of Object.keys(env)) if (env[k] === undefined) delete env[k];
       const started = Date.now();
       const child = spawn(process.execPath, [HOOK, '--hold'], { env: env as NodeJS.ProcessEnv });
+      onStart?.(child.pid!);
       let out = '';
       child.stdout.on('data', (c) => (out += c));
       if (kill !== undefined) setTimeout(() => child.kill('SIGTERM'), kill);
@@ -3537,7 +3610,7 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
     const lost = await runHold(home, askQ(), { ...FAST, COORD_HOLD_LOST_MS: '300' });
     expect(lost.json).toBeNull();
     expect(lost.ms).toBeLessThan(5000);
-    expect(releaseCalls().map((c) => c.body)).toEqual([{ session_id: HOOK_SID }]);
+    expect(releaseCalls().map((c) => c.body)).toEqual([{ session_id: HOOK_SID, ended: 'lost' }]);
   });
 
   it('the time limit releases the request and lets go (the hook never runs into its own timeout)', async () => {
@@ -3545,7 +3618,7 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
     const r = await runHold(home, askQ(), { ...FAST, COORD_HOLD_MAX_MS: '300' });
     expect(r.json).toBeNull();
     expect(pollCalls().length).toBeGreaterThan(0);
-    expect(releaseCalls().map((c) => c.url)).toEqual(['/api/mcp/coordination/requests/41/release']);
+    expect(releaseCalls().map((c) => [c.url, c.body])).toEqual([['/api/mcp/coordination/requests/41/release', { session_id: HOOK_SID, ended: 'limit' }]]);
     expect(fs.existsSync(notePath(home, 'talking'))).toBe(false); // nobody typed: the next question is not the owner's alone (TCK-2074)
   });
 
@@ -3759,6 +3832,159 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
       expect(String(r.json?.hookSpecificOutput?.permissionDecisionReason)).toContain('Oldest first, please');
     });
 
+    describe('TCK-2193: the hold is longer than the 59 minutes', () => {
+      /** 300 ms stand for the 59 minutes, `COORD_HOLD_MAX_MS` for the 24 hours. */
+      const LONG = { ...FAST, COORD_GO_ON_MS: '300', COORD_HOLD_MAX_MS: '1500' };
+      const inboxCalls = () => requests.filter((q) => q.url.startsWith('/api/mcp/coordination/inbox'));
+
+      it('RED: it goes on after the 59 minutes, long before the hold ends', async () => {
+        const r = await runHold(onHome(), askLook(), { ...LONG, COORD_HOLD_MAX_MS: '20000' });
+        expect(r.json.hookSpecificOutput.updatedInput.answers).toEqual({ [LOOK[0].question]: 'Newest first (Recommended)', [LOOK[1].question]: 'A pen (Recommended)' });
+        expect(r.ms).toBeLessThan(5000);
+        expect(releaseCalls().map((c) => c.body)).toEqual([{ session_id: HOOK_SID }]); // the session has its answer: no reason for a dialog
+      });
+
+      it('RED: a question without the rule waits on after the 59 minutes, and its answer arrives', async () => {
+        view = null;
+        const answered = { status: 'answered', answered_by: 'owner', answer: { answers: { 'Which file first?': 'UpNext.tsx', 'Which checks?': 'tsc' }, notes: {} } };
+        polls = [...Array.from({ length: 12 }, () => ({ status: 'open' })), answered];
+        const r = await runHold(onHome(), askQ(), { ...LONG, COORD_HOLD_MAX_MS: '20000', COORD_HOLD_POLL_MS: '60' });
+        expect(r.ms).toBeGreaterThan(600);
+        expect(r.json.hookSpecificOutput.updatedInput.answers).toEqual({ 'Which file first?': 'UpNext.tsx', 'Which checks?': 'tsc' });
+        expect([releaseCalls().length, inboxCalls().length]).toEqual([0, 0]);
+      });
+
+      it('with a pause at the 59 minutes, or a question that the Chief gave to the owner, it waits on until the hold ends; nothing is released before', async () => {
+        for (const set of [() => { pause = { paused: true, since: null, message_id: 7, body: 'wait' }; }, () => { view = { before: { status: 'open', why_owner: 'chief-handed-over' }, after: { status: 'released', why_owner: 'chief-handed-over' } }; }]) {
+          requests.length = 0;
+          pause = { paused: false, since: null, message_id: null, body: null };
+          set();
+          const r = await runHold(onHome(), askLook(), LONG);
+          expect(r.json).toBeNull();
+          expect(r.ms).toBeGreaterThanOrEqual(1500);
+          expect(releaseCalls().map((c) => c.body)).toEqual([{ session_id: HOOK_SID, ended: 'limit' }]);
+          // It looks again after another 59 minutes, not on every poll.
+          expect(inboxCalls().length).toBeGreaterThanOrEqual(2);
+          expect(inboxCalls().length).toBeLessThanOrEqual(5);
+        }
+      }, 30_000);
+
+      it('when the pause ends, the owner has the whole 59 minutes again, and then it goes on', async () => {
+        pause = { paused: true, since: null, message_id: 7, body: 'wait' };
+        let ended = 0;
+        const before = respond;
+        respond = (method, url, ...rest) => {
+          const res = before(method, url, ...rest);
+          if (url.startsWith('/api/mcp/coordination/inbox') && !ended) {
+            ended = Date.now();
+            pause = { paused: false, since: null, message_id: 8, body: null };
+          }
+          return res;
+        };
+        const r = await runHold(onHome(), askLook(), { ...LONG, COORD_GO_ON_MS: '600', COORD_HOLD_MAX_MS: '20000' });
+        expect(wentOn(r)).toBe(true);
+        expect(Date.now() - ended).toBeGreaterThanOrEqual(600);
+        expect(inboxCalls()).toHaveLength(2);
+      }, 30_000);
+
+      it('RED: after the sleep of the computer the 59 minutes start again: nobody could answer while the request was gone', async () => {
+        let revivedAt = 0;
+        const before = respond;
+        respond = (method, url, ...rest) => {
+          const res = before(method, url, ...rest);
+          // The 59 minutes passed during the sleep: the poll at that moment opens the request again.
+          if (url === POLL && !revivedAt && inboxCalls().length && res !== 'hang') {
+            revivedAt = Date.now();
+            return { ...res, body: { ...(res.body as object), revived: true } };
+          }
+          return res;
+        };
+        const r = await runHold(onHome(), askLook(), { ...LONG, COORD_HOLD_MAX_MS: '20000' });
+        expect(wentOn(r)).toBe(true);
+        expect(Date.now() - revivedAt).toBeGreaterThanOrEqual(300);
+        expect(inboxCalls()).toHaveLength(2);
+      }, 30_000);
+
+      it('RED: a gap restarts the 59 minutes, also when the reply that said "open again" was lost; one failed poll does not', async () => {
+        // The server does not answer for a while (a sleep, and the first reply after it is lost), then it says only "open".
+        for (const [quietMs, restarts] of [[700, true], [100, false]] as const) {
+          requests.length = 0;
+          const before = respond;
+          let start = 0; // the first poll: a busy computer starts the hook late
+          let backAt = 0;
+          respond = (method, url, ...rest) => {
+            if (url === POLL && !start) start = Date.now();
+            const at = Date.now() - start;
+            if (url === POLL && !releaseCalls().length && at > 500 && at < 500 + quietMs) return { status: 500, body: {} };
+            if (url === POLL && at >= 500 + quietMs && !backAt) backAt = Date.now();
+            return before(method, url, ...rest);
+          };
+          const r = await runHold(onHome(), askLook(), { ...LONG, COORD_GO_ON_MS: '3000', COORD_HOLD_MAX_MS: '20000', COORD_HOLD_LOST_MS: '10000', COORD_HOLD_GAP_MS: '400', COORD_HOLD_SLOW_GAP_MS: '60000' });
+          respond = before;
+          expect(wentOn(r), String(quietMs)).toBe(true);
+          if (restarts) expect(Date.now() - backAt).toBeGreaterThanOrEqual(3000);
+          else expect(Date.now() - backAt).toBeLessThan(2950); // about 2400
+        }
+      }, 30_000);
+
+      it('RED: a gap that ends with the 59 minutes restarts them too: the first reply after it may be the one that decides', async () => {
+        const before = respond;
+        let start = 0; // the first poll: a busy computer starts the hook late
+        let backAt = 0;
+        respond = (method, url, ...rest) => {
+          // No reply from 500 ms on, until the hook asks for the pause: the next poll is the one before "go on".
+          if (url.startsWith('/api/mcp/coordination/inbox') && !backAt) backAt = Date.now();
+          if (url === POLL && !start) start = Date.now();
+          if (url === POLL && !backAt && Date.now() - start > 500) return { status: 500, body: {} };
+          return before(method, url, ...rest);
+        };
+        const r = await runHold(onHome(), askLook(), { ...LONG, COORD_GO_ON_MS: '1400', COORD_HOLD_MAX_MS: '20000', COORD_HOLD_LOST_MS: '10000', COORD_HOLD_GAP_MS: '400', COORD_HOLD_SLOW_GAP_MS: '60000' });
+        expect(wentOn(r)).toBe(true);
+        expect(Date.now() - backAt).toBeGreaterThanOrEqual(1400);
+        expect(inboxCalls()).toHaveLength(2);
+      }, 30_000);
+
+      it('the slow pace is no gap: its pauses never restart the 59 minutes', async () => {
+        const r = await runHold(onHome(), askLook(), { ...LONG, COORD_GO_ON_MS: '1500', COORD_HOLD_MAX_MS: '9000', COORD_HOLD_SLOW_AFTER_MS: '200', COORD_HOLD_SLOW_POLL_MS: '400', COORD_HOLD_GAP_MS: '250', COORD_HOLD_SLOW_GAP_MS: '5000' });
+        expect(wentOn(r)).toBe(true);
+        expect(r.ms).toBeLessThan(4000);
+      }, 30_000);
+
+      it('the end of the hold is no reason to go on: the 59 minutes after a sleep must be over then too', async () => {
+        const before = respond;
+        let start = 0; // the first poll: a busy computer starts the hook late
+        let revived = false;
+        respond = (method, url, ...rest) => {
+          const res = before(method, url, ...rest);
+          if (url === POLL && !start) start = Date.now();
+          if (url === POLL && !revived && Date.now() - start > 900 && res !== 'hang') {
+            revived = true;
+            return { ...res, body: { ...(res.body as object), revived: true } };
+          }
+          return res;
+        };
+        const r = await runHold(onHome(), askLook(), { ...LONG, COORD_GO_ON_MS: '1400', COORD_HOLD_MAX_MS: '1600' });
+        expect(revived).toBe(true);
+        expect(r.json).toBeNull();
+        expect(releaseCalls().map((c) => c.body)).toEqual([{ session_id: HOOK_SID, ended: 'limit' }]);
+      }, 30_000);
+
+      it('a release that did not arrive does not open the dialog while there is time: the question waits on', async () => {
+        release = 'fail';
+        let tries = 0;
+        const before = respond;
+        respond = (method, url, ...rest) => {
+          if (url === '/api/mcp/coordination/requests/41/release' && ++tries === 2) release = { released: true };
+          // Still open until a release arrived.
+          if (url === POLL && tries < 2) return { status: 200, body: { request: { id: 41, kind: 'question', status: 'open', why_owner: null } } };
+          return before(method, url, ...rest);
+        };
+        const r = await runHold(onHome(), askLook(), { ...LONG, COORD_HOLD_MAX_MS: '20000' });
+        expect(wentOn(r)).toBe(true);
+        expect(tries).toBe(2);
+      }, 30_000);
+    });
+
     it('Esc at the time limit prints nothing', async () => {
       const before = respond;
       respond = (method, url, ...rest) => {
@@ -3849,7 +4075,7 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
     try {
       const { pathToFileURL } = await import('node:url');
       const { HOLD_TIMES } = await import(`${pathToFileURL(HOOK).href}?defaults=${Date.now()}`);
-      expect(HOLD_TIMES).toEqual({ pollMs: 6000, maxMs: 3540_000, lostMs: 18_000, callMs: 10_000, pollCallMs: 5000 });
+      expect(HOLD_TIMES).toEqual({ pollMs: 6000, slowAfterMs: 3600_000, slowPollMs: 60_000, maxMs: 3540_000, lostMs: 18_000, gapMs: 18_000, slowGapMs: 145_000, goOnMs: 3540_000, callMs: 10_000, pollCallMs: 5000 });
       // The last poll after the limit still ends before Claude Code's 3600 s timeout kills the hook.
       expect(HOLD_TIMES.maxMs + HOLD_TIMES.pollMs + HOLD_TIMES.callMs).toBeLessThan(3600_000);
       // A slow poll plus the sleep stays inside the server's 20 s; the hook lets go before the server says gone.
@@ -3861,6 +4087,124 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
       for (const [k, v] of Object.entries(saved)) if (v !== undefined) process.env[k] = v;
     }
   });
+
+  /** The hook's own timings when Claude Code starts it with these words behind `--hold`. */
+  async function timesWith(...words: string[]) {
+    const { pathToFileURL } = await import('node:url');
+    const code = `process.argv = ['node', '/nowhere.mjs', ...${JSON.stringify(words)}]; const m = await import(${JSON.stringify(pathToFileURL(HOOK).href)}); console.log(JSON.stringify(m.HOLD_TIMES));`;
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('COORD_')));
+    return JSON.parse((await import('node:child_process')).execFileSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', env }));
+  }
+
+  it('TCK-2193: the hold lasts as long as its entry says, less a minute; an entry with no number keeps the hour', async () => {
+    const day = await timesWith('--hold', '86400');
+    expect(day).toEqual({ pollMs: 6000, slowAfterMs: 3600_000, slowPollMs: 60_000, maxMs: 86_340_000, lostMs: 600_000, gapMs: 18_000, slowGapMs: 145_000, goOnMs: 3540_000, callMs: 10_000, pollCallMs: 5000 });
+    // What follows the limit still ends before Claude Code's own timeout: the pause question, a poll, two releases, a last
+    // poll. The pause before the limit ends with it (the next test).
+    expect(day.maxMs + day.callMs + day.pollCallMs + 2 * day.callMs + day.pollCallMs).toBeLessThan(86_400_000);
+    // A gap in which the server may have dropped the request (20 s, 150 s) is longer than one failed poll makes it.
+    expect([2 * day.pollMs + day.pollCallMs < day.gapMs, day.gapMs < 20_000, 2 * day.slowPollMs + day.pollCallMs < day.slowGapMs, day.slowGapMs < 150_000]).toEqual([true, true, true, true]);
+    // One slow poll that hangs, and the fast one after it, stay inside the 150 s that the server gives an old request.
+    expect(2 * day.slowPollMs + day.pollCallMs).toBeLessThan(150_000);
+    for (const words of [['--hold'], ['--hold', ''], ['--hold', 'x'], ['--hold', '60'], ['--hold', '0'], ['--hold', '-86400'], ['--hold', '99999999'], ['--watch-wait', '86400']]) {
+      const t = await timesWith(...words);
+      expect([t.maxMs, t.lostMs], words.join(' ')).toEqual([3540_000, 18_000]);
+    }
+  }, 30_000);
+
+  it('TCK-2193: the last pause ends with the hold, also at the slow pace', async () => {
+    const r = await runHold(boundHome(), askQ(), { ...FAST, COORD_HOLD_SLOW_AFTER_MS: '200', COORD_HOLD_SLOW_POLL_MS: '20000', COORD_HOLD_MAX_MS: '1200' });
+    expect(r.json).toBeNull();
+    expect(r.ms).toBeGreaterThanOrEqual(1200);
+    expect(r.ms).toBeLessThan(4000);
+    expect(releaseCalls().map((c) => c.body)).toEqual([{ session_id: HOOK_SID, ended: 'limit' }]);
+  }, 30_000);
+
+  it('TCK-2193: an answer that arrived after the last poll still reaches the session when the hold ends', async () => {
+    const answered = { status: 'answered', answered_by: 'owner', answer: { answers: { 'Which file first?': 'UpNext.tsx', 'Which checks?': 'tsc' }, notes: {} } };
+    for (const [name, env, before] of [
+      ['the time limit', { COORD_HOLD_MAX_MS: '600' }, { status: 'open' }],
+      ['a lost server', { COORD_HOLD_LOST_MS: '300' }, 'fail'],
+    ] as const) {
+      requests.length = 0;
+      const old = respond;
+      // The page took the answer: the release finds the request no longer open, and only the poll after it has the answer.
+      respond = (method, url, ...rest) => {
+        if (url.endsWith('/41/release')) return { status: 200, body: { released: false } };
+        if (url.endsWith('/41/poll')) polls = [releaseCalls().length ? answered : before];
+        return old(method, url, ...rest);
+      };
+      const r = await runHold(boundHome(), askQ(), { ...FAST, ...env });
+      respond = old;
+      expect(r.json?.hookSpecificOutput?.updatedInput?.answers, name).toEqual({ 'Which file first?': 'UpNext.tsx', 'Which checks?': 'tsc' });
+      expect(releaseCalls(), name).toHaveLength(1);
+      // The last look never opens the request again.
+      expect(pollCalls().at(-1)!.body, name).toEqual({ session_id: HOOK_SID });
+    }
+  }, 30_000);
+
+  it('TCK-2193: after its first hour the hold asks at the slow pace, and at the fast one again while the server does not answer', async () => {
+    const home = boundHome();
+    const answered = { status: 'answered', answered_by: 'owner', answer: { answers: { 'Which file first?': 'UpNext.tsx', 'Which checks?': 'tsc' }, notes: {} } };
+    const at: number[] = [];
+    const before = respond;
+    respond = (method, url, ...rest) => {
+      if (url.endsWith('/poll')) at.push(Date.now());
+      return before(method, url, ...rest);
+    };
+    // 400 ms stand for the hour, 700 ms for the minute. Fast polls, two slow ones, a failure, the answer at once after it.
+    polls = [...Array.from({ length: 30 }, () => ({ status: 'open' }))];
+    const start = Date.now();
+    const r = await runHold(home, askQ(), { ...FAST, COORD_HOLD_POLL_MS: '50', COORD_HOLD_SLOW_AFTER_MS: '400', COORD_HOLD_SLOW_POLL_MS: '700', COORD_HOLD_MAX_MS: '60000', COORD_HOLD_LOST_MS: '5000' }, undefined, () => {
+      setTimeout(() => { polls = ['fail', answered]; }, 2000);
+    });
+    expect(r.json?.hookSpecificOutput?.permissionDecision).toBe('allow');
+    const gaps = at.slice(1).map((t, i) => t - at[i]);
+    const slow = gaps.filter((g) => g >= 600);
+    expect(gaps.filter((g) => g < 400).length, `${gaps}`).toBeGreaterThanOrEqual(3);
+    expect(slow.length, `${gaps}`).toBeGreaterThanOrEqual(2);
+    expect(gaps.at(-1), 'the poll after the failed one').toBeLessThan(600);
+    expect(Date.now() - start).toBeLessThan(10_000);
+  }, 30_000);
+
+  it('TCK-2193: each poll asks to open a dropped request again; a server that refuses the field is asked without it', async () => {
+    const answered = { status: 'answered', answered_by: 'owner', answer: { answers: { 'Which file first?': 'UpNext.tsx', 'Which checks?': 'tsc' }, notes: {} } };
+    polls = [{ status: 'open' }, answered];
+    await runHold(boundHome(), askQ(), FAST);
+    expect(pollCalls().map((c) => c.body)).toEqual([{ session_id: HOOK_SID, revive: true }, { session_id: HOOK_SID, revive: true }]);
+    requests.length = 0;
+    polls = [{ status: 'open' }, { status: 'open' }, answered];
+    const before = respond;
+    respond = (method, url, body, ...rest) =>
+      (url.endsWith('/poll') || url.endsWith('/release')) && (body?.revive !== undefined || body?.ended !== undefined)
+        ? { status: 400, body: { error_code: 'VALIDATION' } }
+        : before(method, url, body, ...rest);
+    const r = await runHold(boundHome(), askQ(), FAST);
+    expect(r.json?.hookSpecificOutput?.permissionDecision).toBe('allow');
+    // Refused once, and never sent again.
+    expect(pollCalls().map((c) => c.body.revive ?? null)).toEqual([true, null, null, null]);
+    requests.length = 0;
+    polls = [{ status: 'open' }];
+    expect((await runHold(boundHome(), askQ(), { ...FAST, COORD_HOLD_MAX_MS: '200' })).json).toBeNull();
+    expect(releaseCalls().map((c) => c.body)).toEqual([{ session_id: HOOK_SID, ended: 'limit' }, { session_id: HOOK_SID }]);
+  }, 30_000);
+
+  it('TCK-2193: the sleep of the computer is no silence of the server', async () => {
+    const home = boundHome();
+    const answered = { status: 'answered', answered_by: 'owner', answer: { answers: { 'Which file first?': 'UpNext.tsx', 'Which checks?': 'tsc' }, notes: {} } };
+    polls = [{ status: 'open' }];
+    // Stopped for 3 s (the sleep), then the network is not back at once. 2 s without an answer would be a lost server.
+    const r = await runHold(home, askQ(), { ...FAST, COORD_HOLD_POLL_CALL_MS: '200', COORD_HOLD_LOST_MS: '2000' }, undefined, (pid) => {
+      setTimeout(() => process.kill(pid, 'SIGSTOP'), 600);
+      setTimeout(() => {
+        polls = ['fail', 'fail', answered];
+        process.kill(pid, 'SIGCONT');
+      }, 3600);
+    });
+    expect(r.ms).toBeGreaterThan(3000);
+    expect(r.json?.hookSpecificOutput?.permissionDecision).toBe('allow');
+    expect(releaseCalls()).toEqual([]);
+  }, 30_000);
 
   it('TCK-2200: a poll that hangs has its own short timeout, so it is no lost server: the answer still applies', async () => {
     const home = boundHome();
@@ -3889,6 +4233,16 @@ describe('TCK-1926: a question or plan waits for the Chief of Staff or the owner
     expect(r.json?.hookSpecificOutput?.permissionDecision).toBe('allow');
     expect(releaseCalls()).toEqual([]);
   });
+
+  it('TCK-2193: many short failures with answers between them are no lost server', async () => {
+    const home = boundHome();
+    const answered = { status: 'answered', answered_by: 'owner', answer: { answers: { 'Which file first?': 'UpNext.tsx', 'Which checks?': 'tsc' }, notes: {} } };
+    polls = [...Array.from({ length: 14 }, () => ['fail' as const, { status: 'open' }]).flat(), answered];
+    const r = await runHold(home, askQ(), { ...FAST, COORD_HOLD_POLL_MS: '50', COORD_HOLD_LOST_MS: '400' });
+    expect(r.ms).toBeGreaterThan(1200);
+    expect(r.json?.hookSpecificOutput?.permissionDecision).toBe('allow');
+    expect(releaseCalls()).toEqual([]);
+  }, 30_000);
 
   it('the mode before plan mode is kept before the ticket is bound: in a listed repo, and on the prompt that hands it over', async () => {
     const listed = sandbox({ enabled: true, repos: [{ remote: 'git@github.com:noesis-owner/notes-app.git', deployBranch: 'main' }] });
